@@ -863,7 +863,8 @@ def _render_search_tab():
                 results = search_files_global(svc, root_id, name_query=current_query)
                 st.session_state["_last_search_results"] = results
             except Exception as e:
-                st.error(f"❌ Lỗi tìm kiếm: {e}")
+                st.session_state.drive_service = None
+                st.error(f"❌ Lỗi tìm kiếm (đã làm mới kết nối, vui lòng thử lại): {e}")
                 return
 
     # Lấy dữ liệu từ session state để hiển thị kết quả

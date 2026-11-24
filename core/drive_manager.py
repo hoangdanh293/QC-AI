@@ -14,7 +14,10 @@ import os
 import io
 import json
 import mimetypes
+import ssl
+import time
 import traceback
+from http import client as http_client
 from pathlib import Path
 
 # ─────────────────────────────────────────────────
@@ -158,8 +161,80 @@ def authenticate_drive(cfg: dict = None):
             with open(token_file, "w") as f:
                 f.write(creds.to_json())
 
-    service = build("drive", "v3", credentials=creds)
+    try:
+        import httplib2
+        from google_auth_httplib2 import AuthorizedHttp
+        authed_http = AuthorizedHttp(creds, http=httplib2.Http(timeout=30))
+        service = build("drive", "v3", http=authed_http, cache_discovery=False)
+    except Exception:
+        service = build("drive", "v3", credentials=creds, cache_discovery=False)
     return service
+
+
+# ══════════════════════════════════════════════════════════
+#  Connection Resilience & Retry Helpers
+# ══════════════════════════════════════════════════════════
+
+def _is_transient_connection_error(exc: Exception) -> bool:
+    """Return True if exc is a stale-socket / transient network error (e.g. WinError 10054)."""
+    transient_types = (
+        ConnectionResetError,
+        ConnectionAbortedError,
+        BrokenPipeError,
+        TimeoutError,
+        ssl.SSLError,
+        http_client.HTTPException,
+    )
+    if isinstance(exc, transient_types):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054, 10060):
+        return True
+
+    msg = str(exc).lower()
+    keywords = (
+        "10054",
+        "10053",
+        "10060",
+        "forcibly closed",
+        "remotedisconnected",
+        "connection reset",
+        "broken pipe",
+        "eof occurred",
+        "timed out",
+    )
+    return any(kw in msg for kw in keywords)
+
+
+def _reset_service_connections(service) -> None:
+    """Close and clear cached httplib2 connections so the next request opens a fresh socket."""
+    http_obj = getattr(service, "_http", None)
+    if http_obj is None:
+        return
+    inner_http = getattr(http_obj, "http", http_obj)
+    conns = getattr(inner_http, "connections", None)
+    if isinstance(conns, dict):
+        for conn in list(conns.values()):
+            try:
+                conn.close()
+            except Exception:
+                pass
+        conns.clear()
+
+
+def _execute_with_retry(service, make_request, max_retries: int = 3):
+    """Execute a Google Drive API request, resetting stale sockets on transient errors."""
+    last_err = None
+    for attempt in range(max_retries):
+        try:
+            return make_request().execute()
+        except Exception as exc:
+            last_err = exc
+            if _is_transient_connection_error(exc) and attempt < max_retries - 1:
+                _reset_service_connections(service)
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            raise
+    raise last_err
 
 
 # ══════════════════════════════════════════════════════════
@@ -191,7 +266,7 @@ def list_folders(service, parent_id: str = "root") -> list[dict]:
         if page_token:
             params["pageToken"] = page_token
 
-        resp = service.files().list(**params).execute()
+        resp = _execute_with_retry(service, lambda p=params: service.files().list(**p))
         results.extend(resp.get("files", []))
         page_token = resp.get("nextPageToken")
         if not page_token:
@@ -211,10 +286,10 @@ def create_folder(service, name: str, parent_id: str = "root") -> dict:
         "mimeType": "application/vnd.google-apps.folder",
         "parents": [parent_id]
     }
-    folder = service.files().create(
-        body=metadata,
-        fields="id, name"
-    ).execute()
+    folder = _execute_with_retry(
+        service,
+        lambda: service.files().create(body=metadata, fields="id, name"),
+    )
     return folder
 
 
@@ -230,10 +305,10 @@ def get_folder_path(service, folder_id: str) -> list[dict]:
     while fid and fid != "root" and fid not in visited:
         visited.add(fid)
         try:
-            meta = service.files().get(
-                fileId=fid,
-                fields="id, name, parents"
-            ).execute()
+            meta = _execute_with_retry(
+                service,
+                lambda f_id=fid: service.files().get(fileId=f_id, fields="id, name, parents"),
+            )
             path.insert(0, {"id": meta["id"], "name": meta["name"]})
             parents = meta.get("parents", [])
             fid = parents[0] if parents else None
@@ -278,7 +353,7 @@ def list_files(service, folder_id: str, name_query: str = "") -> list[dict]:
         if page_token:
             params["pageToken"] = page_token
 
-        resp = service.files().list(**params).execute()
+        resp = _execute_with_retry(service, lambda p=params: service.files().list(**p))
         results.extend(resp.get("files", []))
         page_token = resp.get("nextPageToken")
         if not page_token:
@@ -301,10 +376,10 @@ def _is_descendant(service, folder_id: str, target_root_id: str) -> bool:
         parents = _FOLDER_PARENTS_CACHE[folder_id]
     else:
         try:
-            meta = service.files().get(
-                fileId=folder_id,
-                fields="parents"
-            ).execute()
+            meta = _execute_with_retry(
+                service,
+                lambda f_id=folder_id: service.files().get(fileId=f_id, fields="parents"),
+            )
             parents = meta.get("parents", [])
             _FOLDER_PARENTS_CACHE[folder_id] = parents
         except Exception:
@@ -356,7 +431,7 @@ def search_files_global(
         if page_token:
             params["pageToken"] = page_token
 
-        resp = service.files().list(**params).execute()
+        resp = _execute_with_retry(service, lambda p=params: service.files().list(**p))
         batch = resp.get("files", [])
 
         # Lọc chỉ lấy file nằm trong root_folder_id nếu có
@@ -382,10 +457,13 @@ def search_files_global(
 
 def get_file_metadata(service, file_id: str) -> dict:
     """Lấy metadata của file."""
-    return service.files().get(
-        fileId=file_id,
-        fields="id, name, mimeType, size, createdTime, modifiedTime, webViewLink, webContentLink, parents"
-    ).execute()
+    return _execute_with_retry(
+        service,
+        lambda: service.files().get(
+            fileId=file_id,
+            fields="id, name, mimeType, size, createdTime, modifiedTime, webViewLink, webContentLink, parents",
+        ),
+    )
 
 
 def download_file(service, file_id: str) -> bytes:
@@ -398,22 +476,28 @@ def download_file(service, file_id: str) -> bytes:
     meta = get_file_metadata(service, file_id)
     mime = meta.get("mimeType", "")
 
-    # Google Docs → export docx
-    if mime == "application/vnd.google-apps.document":
-        request = service.files().export_media(
-            fileId=file_id,
-            mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        )
-    else:
-        request = service.files().get_media(fileId=file_id)
+    for attempt in range(3):
+        try:
+            if mime == "application/vnd.google-apps.document":
+                request = service.files().export_media(
+                    fileId=file_id,
+                    mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            else:
+                request = service.files().get_media(fileId=file_id)
 
-    buf = io.BytesIO()
-    downloader = MediaIoBaseDownload(buf, request)
-    done = False
-    while not done:
-        _, done = downloader.next_chunk()
-
-    return buf.getvalue()
+            buf = io.BytesIO()
+            downloader = MediaIoBaseDownload(buf, request)
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
+            return buf.getvalue()
+        except Exception as exc:
+            if _is_transient_connection_error(exc) and attempt < 2:
+                _reset_service_connections(service)
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            raise
 
 
 def upload_file(
@@ -439,20 +523,22 @@ def upload_file(
         "name": file_name,
         "parents": [folder_id]
     }
-    media = MediaIoBaseUpload(io.BytesIO(file_bytes), mimetype=mime_type)
 
-    uploaded = service.files().create(
-        body=metadata,
-        media_body=media,
-        fields="id, name, webViewLink"
-    ).execute()
+    uploaded = _execute_with_retry(
+        service,
+        lambda: service.files().create(
+            body=metadata,
+            media_body=MediaIoBaseUpload(io.BytesIO(file_bytes), mimetype=mime_type),
+            fields="id, name, webViewLink",
+        ),
+    )
 
     return uploaded
 
 
 def delete_file(service, file_id: str):
     """Xóa file (chuyển vào thùng rác)."""
-    service.files().delete(fileId=file_id).execute()
+    _execute_with_retry(service, lambda: service.files().delete(fileId=file_id))
 
 
 # ══════════════════════════════════════════════════════════
