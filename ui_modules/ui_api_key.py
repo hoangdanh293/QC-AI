@@ -59,11 +59,11 @@ def _render_update_tab() -> None:
     st.markdown("")
     col_chk, col_rst = st.columns([2, 1])
     with col_chk:
-        if st.button("🔍 Kiểm tra phiên bản mới trên GitHub", type="primary", use_container_width=True, key="btn_check_upd_tab"):
+        if st.button("🔍 Kiểm tra phiên bản mới trên GitHub", type="primary", width="stretch", key="btn_check_upd_tab"):
             with st.spinner("Đang kết nối GitHub..."):
                 st.session_state["upd_check_result"] = updater.check_for_updates()
     with col_rst:
-        if st.button("🔁 Nạp lại ứng dụng", type="secondary", use_container_width=True, key="btn_restart_only_tab"):
+        if st.button("🔁 Nạp lại ứng dụng", type="secondary", width="stretch", key="btn_restart_only_tab"):
             updater.trigger_restart()
             st.info("Đang khởi động lại hệ thống...")
             st.stop()
@@ -95,7 +95,7 @@ def _render_update_tab() -> None:
                     f"- **Commit mới:** `{chk.get('remote_short_sha')}` — {msg_display}\n"
                     f"- **Tác giả:** {chk.get('author') or '—'} | **Thời gian:** {chk.get('commit_date') or '—'}"
                 )
-                if st.button("⬇️ Tải & Cập nhật ngay", type="primary", use_container_width=True, key="btn_apply_upd_tab"):
+                if st.button("⬇️ Tải & Cập nhật ngay", type="primary", width="stretch", key="btn_apply_upd_tab"):
                     status_box = st.empty()
                     res = updater.apply_update(
                         remote_info=chk,
@@ -141,7 +141,7 @@ def _render_update_tab() -> None:
             )
             c_save, c_del = st.columns([2, 1])
             with c_save:
-                if st.form_submit_button("💾 Lưu Token", type="primary", use_container_width=True):
+                if st.form_submit_button("💾 Lưu Token", type="primary", width="stretch"):
                     if not tok_input.strip():
                         st.warning("Vui lòng nhập chuỗi Token trước khi lưu.")
                     else:
@@ -150,7 +150,7 @@ def _render_update_tab() -> None:
                         st.success("✅ Đã lưu GitHub Token cục bộ!")
                         st.rerun()
             with c_del:
-                if st.form_submit_button("🗑️ Xóa Token", type="secondary", use_container_width=True):
+                if st.form_submit_button("🗑️ Xóa Token", type="secondary", width="stretch"):
                     updater.clear_github_token()
                     st.session_state.pop("upd_check_result", None)
                     st.info("Đã xóa GitHub Token.")
@@ -160,7 +160,7 @@ def _render_update_tab() -> None:
 def _render_manager() -> None:
     f = key_manager._get_fernet()
     model_config = load_model_config()
-    key_data = load_api_keys(fernet=f)
+    key_data = load_api_keys()
     keys_list = key_data.get("keys", [])
     active_count = sum(1 for k in keys_list if k.get("is_active"))
     total_models = sum(len(v) for v in model_config.values() if isinstance(v, list))

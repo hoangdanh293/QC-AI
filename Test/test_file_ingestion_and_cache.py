@@ -9,15 +9,22 @@ import base64
 import io
 import os
 import struct
+import sys
 import tempfile
 import unittest
 import zlib
 from unittest.mock import patch
 
 import docx
+import fitz
 
 from core.cache_utils import clean_print_cache, get_safe_cache_path
 from core.doc_processor import prepare_file_for_ai
+from core.processing.file_ingestion import (
+    extract_pdf_pages_text,
+    inspect_pdf_content,
+    render_pdf_pages_to_images,
+)
 
 
 class _FakeUpload:
@@ -93,6 +100,57 @@ class TestPrepareFileForAI(unittest.TestCase):
         items = prepare_file_for_ai([_FakeUpload("scan_page.JPG", b"\xff\xd8\xff\xe0dummy")])
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["mime_type"], "image/jpeg")
+
+    def test_pymupdf_text_extraction_scanned_pdf_detection_and_page_rendering(self):
+        # 1. Text PDF (>= 40 chars)
+        text_doc = fitz.open()
+        p1 = text_doc.new_page()
+        p1.insert_text((72, 72), "USP Monograph Potassium Sorbate Assay 98.0% - 102.0% Loss on drying NMT 1.0%")
+        text_pdf_bytes = text_doc.tobytes()
+        text_doc.close()
+
+        info_text = inspect_pdf_content(text_pdf_bytes)
+        self.assertFalse(info_text["is_scanned"])
+        self.assertEqual(info_text["page_count"], 1)
+        self.assertIn("Potassium Sorbate", info_text["text"])
+
+        pages = extract_pdf_pages_text(text_pdf_bytes, file_name="usp.pdf")
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(pages[0]["file"], "usp.pdf")
+        self.assertIn("Assay", pages[0]["text"])
+
+        # Default prepare_file_for_ai keeps application/pdf for Gemini multimodal
+        raw_items = prepare_file_for_ai([_FakeUpload("usp.pdf", text_pdf_bytes)])
+        self.assertEqual(len(raw_items), 1)
+        self.assertEqual(raw_items[0]["mime_type"], "application/pdf")
+
+        # extract_pdf_text=True uses PyMuPDF to return text/plain for text PDF
+        txt_items = prepare_file_for_ai([_FakeUpload("usp.pdf", text_pdf_bytes)], extract_pdf_text=True)
+        self.assertEqual(len(txt_items), 1)
+        self.assertEqual(txt_items[0]["mime_type"], "text/plain")
+        self.assertIn("Potassium Sorbate", base64.b64decode(txt_items[0]["data"]).decode("utf-8"))
+
+        # 2. Scanned PDF (< 40 chars text) -> detected as scanned and rendered to PNG without easyocr
+        scan_doc = fitz.open()
+        for _ in range(2):
+            scan_doc.new_page()
+        scan_pdf_bytes = scan_doc.tobytes()
+        scan_doc.close()
+
+        info_scan = inspect_pdf_content(scan_pdf_bytes)
+        self.assertTrue(info_scan["is_scanned"])
+        self.assertEqual(info_scan["page_count"], 2)
+
+        rendered = render_pdf_pages_to_images(scan_pdf_bytes, max_pages=6, dpi=100, file_name="scan.pdf")
+        self.assertEqual(len(rendered), 2)
+        self.assertEqual(rendered[0]["mime_type"], "image/png")
+        self.assertTrue(base64.b64decode(rendered[0]["data"]).startswith(b"\x89PNG"))
+
+        with patch.dict(sys.modules, {"easyocr": None}):
+            scan_items = prepare_file_for_ai([_FakeUpload("scan.pdf", scan_pdf_bytes)], extract_pdf_text=True)
+        self.assertEqual(len(scan_items), 2)
+        self.assertTrue(all(it["mime_type"] == "image/png" for it in scan_items))
+        self.assertEqual(scan_items[0]["file_name"], "scan.pdf::page_1.png")
 
 
 class TestCacheUtils(unittest.TestCase):

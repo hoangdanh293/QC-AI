@@ -293,6 +293,7 @@
         let dragEl = null;
         let dragOverEl = null;
         let canDrag = false;
+        const expandedIds = new Set();
         const list = document.getElementById("list");
         const status = document.getElementById("status");
 
@@ -363,6 +364,7 @@
                     }
                     if (!tagsHtml) tagsHtml = '<div class="kw-none">Chưa cấu hình thuộc tính</div>';
 
+                    const isExp = expandedIds.has(String(item.id));
                     li.innerHTML = `
                         ${handleHtml}
                         <div class="card-content">
@@ -374,10 +376,10 @@
                                 <div class="card-actions">
                                     <button class="action-btn edit-btn" data-id="${escapeHtml(item.id)}">✏️ Sửa</button>
                                     <button class="action-btn delete-btn" data-id="${escapeHtml(item.id)}">🗑️ Xóa</button>
-                                    <button class="action-btn toggle-btn" data-index="${index}">👁️ Chi tiết</button>
+                                    <button class="action-btn toggle-btn" data-index="${index}" data-id="${escapeHtml(item.id)}">${isExp ? '👇 Đóng' : '👁️ Chi tiết'}</button>
                                 </div>
                             </div>
-                            <div class="card-expanded-content" id="expanded-${index}" style="display: none;">
+                            <div class="card-expanded-content" id="expanded-${index}" style="display: ${isExp ? 'flex' : 'none'};">
                                 <div class="method-split-row">
                                     <div class="kw-section">
                                         <div class="section-label">Từ khóa nhận diện:</div>
@@ -399,29 +401,33 @@
                     // Attach handlers for buttons
                     li.querySelector('.edit-btn').addEventListener('click', (e) => {
                         e.stopPropagation();
-                        const id = e.target.dataset.id;
+                        const id = e.currentTarget.dataset.id;
                         sendValue({ action: "edit", id: id });
                     });
 
                     li.querySelector('.delete-btn').addEventListener('click', (e) => {
                         e.stopPropagation();
-                        const id = e.target.dataset.id;
+                        const id = e.currentTarget.dataset.id;
                         if (confirm(`Bạn có chắc chắn muốn xóa phương pháp '${id}' không?`)) {
+                            expandedIds.delete(String(id));
                             sendValue({ action: "delete", id: id });
                         }
                     });
 
                     li.querySelector('.toggle-btn').addEventListener('click', (e) => {
                         e.stopPropagation();
-                        const idx = e.target.dataset.index;
+                        const btn = e.currentTarget;
+                        const idx = btn.dataset.index;
+                        const id = btn.dataset.id;
                         const expEl = document.getElementById(`expanded-${idx}`);
-                        const btn = e.target;
                         if (expEl.style.display === "none") {
                             expEl.style.display = "flex";
                             btn.textContent = "👇 Đóng";
+                            if (id !== undefined) expandedIds.add(String(id));
                         } else {
                             expEl.style.display = "none";
                             btn.textContent = "👁️ Chi tiết";
+                            if (id !== undefined) expandedIds.delete(String(id));
                         }
                         setTimeout(setFrameHeight, 30);
                     });
@@ -475,6 +481,7 @@
                         ? `<code>${escapeHtml(item.bang_di_kem)}</code>` 
                         : '<span class="kw-none">Không có</span>';
  
+                    const isExp = expandedIds.has(String(item.id));
                     li.innerHTML = `
                         ${handleHtml}
                         <div class="card-content">
@@ -488,10 +495,10 @@
                                 <div class="card-actions">
                                     <button class="action-btn edit-btn" data-id="${escapeHtml(item.id)}">✏️ Sửa</button>
                                     <button class="action-btn delete-btn" data-id="${escapeHtml(item.id)}">🗑️ Xóa</button>
-                                    <button class="action-btn toggle-btn" data-index="${index}">👁️ Chi tiết</button>
+                                    <button class="action-btn toggle-btn" data-index="${index}" data-id="${escapeHtml(item.id)}">${isExp ? '👇 Đóng' : '👁️ Chi tiết'}</button>
                                 </div>
                             </div>
-                            <div class="card-expanded-content" id="expanded-${index}" style="display: none;">
+                            <div class="card-expanded-content" id="expanded-${index}" style="display: ${isExp ? 'flex' : 'none'};">
                                 <div class="method-split-row" style="margin-bottom: 8px;">
                                     <div class="kw-section">
                                         <div class="section-label">Ghi chú Từ điển / Dịch thuật:</div>
@@ -517,29 +524,33 @@
                     // Attach handlers for buttons
                     li.querySelector('.edit-btn').addEventListener('click', (e) => {
                         e.stopPropagation();
-                        const id = e.target.dataset.id;
+                        const id = e.currentTarget.dataset.id;
                         sendValue({ action: "edit", id: id });
                     });
 
                     li.querySelector('.delete-btn').addEventListener('click', (e) => {
                         e.stopPropagation();
-                        const id = e.target.dataset.id;
+                        const id = e.currentTarget.dataset.id;
                         if (confirm(`Bạn có chắc chắn muốn xóa chỉ tiêu '${id}' không?`)) {
+                            expandedIds.delete(String(id));
                             sendValue({ action: "delete", id: id });
                         }
                     });
 
                     li.querySelector('.toggle-btn').addEventListener('click', (e) => {
                         e.stopPropagation();
-                        const idx = e.target.dataset.index;
+                        const btn = e.currentTarget;
+                        const idx = btn.dataset.index;
+                        const id = btn.dataset.id;
                         const expEl = document.getElementById(`expanded-${idx}`);
-                        const btn = e.target;
                         if (expEl.style.display === "none") {
                             expEl.style.display = "flex";
                             btn.textContent = "👇 Đóng";
+                            if (id !== undefined) expandedIds.add(String(id));
                         } else {
                             expEl.style.display = "none";
                             btn.textContent = "👁️ Chi tiết";
+                            if (id !== undefined) expandedIds.delete(String(id));
                         }
                         setTimeout(setFrameHeight, 30);
                     });
@@ -550,6 +561,7 @@
                         ? item.tu_khoa.map(kw => `<span class="kw-tag">${escapeHtml(kw)}</span>`).join('') 
                         : '<span class="kw-none">Không có từ khóa</span>';
 
+                    const isExp = expandedIds.has(String(item.id));
                     li.innerHTML = `
                         ${handleHtml}
                         <div class="card-content">
@@ -561,10 +573,10 @@
                                 <div class="card-actions">
                                     <button class="action-btn edit-btn" data-id="${escapeHtml(item.id)}">✏️ Sửa</button>
                                     <button class="action-btn delete-btn" data-id="${escapeHtml(item.id)}">🗑️ Xóa</button>
-                                    <button class="action-btn toggle-btn" data-index="${index}">👁️ Chi tiết</button>
+                                    <button class="action-btn toggle-btn" data-index="${index}" data-id="${escapeHtml(item.id)}">${isExp ? '👇 Đóng' : '👁️ Chi tiết'}</button>
                                 </div>
                             </div>
-                            <div class="card-expanded-content" id="expanded-${index}" style="display: none;">
+                            <div class="card-expanded-content" id="expanded-${index}" style="display: ${isExp ? 'flex' : 'none'};">
                                 <div class="kw-section">
                                     <div class="section-label">Từ khóa nhận diện tự động:</div>
                                     <div class="kw-list">${tuKhoaHtml}</div>
@@ -580,29 +592,33 @@
                     // Attach handlers for buttons
                     li.querySelector('.edit-btn').addEventListener('click', (e) => {
                         e.stopPropagation();
-                        const id = e.target.dataset.id;
+                        const id = e.currentTarget.dataset.id;
                         sendValue({ action: "edit", id: id });
                     });
 
                     li.querySelector('.delete-btn').addEventListener('click', (e) => {
                         e.stopPropagation();
-                        const id = e.target.dataset.id;
+                        const id = e.currentTarget.dataset.id;
                         if (confirm(`Bạn có chắc chắn muốn xóa SOP mẫu '${id}' không?`)) {
+                            expandedIds.delete(String(id));
                             sendValue({ action: "delete", id: id });
                         }
                     });
 
                     li.querySelector('.toggle-btn').addEventListener('click', (e) => {
                         e.stopPropagation();
-                        const idx = e.target.dataset.index;
+                        const btn = e.currentTarget;
+                        const idx = btn.dataset.index;
+                        const id = btn.dataset.id;
                         const expEl = document.getElementById(`expanded-${idx}`);
-                        const btn = e.target;
                         if (expEl.style.display === "none") {
                             expEl.style.display = "flex";
                             btn.textContent = "👇 Đóng";
+                            if (id !== undefined) expandedIds.add(String(id));
                         } else {
                             expEl.style.display = "none";
                             btn.textContent = "👁️ Chi tiết";
+                            if (id !== undefined) expandedIds.delete(String(id));
                         }
                         setTimeout(setFrameHeight, 30);
                     });
@@ -631,7 +647,8 @@
                 .replace(/&/g,"&amp;")
                 .replace(/</g,"&lt;")
                 .replace(/>/g,"&gt;")
-                .replace(/"/g,"&quot;");
+                .replace(/"/g,"&quot;")
+                .replace(/'/g,"&#39;");
         }
 
         // ---------- Drag handlers ----------

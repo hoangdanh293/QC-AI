@@ -1,12 +1,15 @@
+import ast
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 import zipfile
 from unittest.mock import patch
 
 from core import updater
+from core.version import APP_VERSION
 
 
 class TestNo2FA(unittest.TestCase):
@@ -656,6 +659,152 @@ class TestUpdaterRateLimitAndSecurity(unittest.TestCase):
             self.assertEqual(f.read(), "restart")
         leftover_tmps = [n for n in os.listdir(self.root) if n.startswith(".restart.txt.tmp_")]
         self.assertEqual(leftover_tmps, [])
+
+    def test_apply_update_staging_backup_and_full_rollback_on_permission_error(self):
+        # Pre-existing files in base_dir
+        main_py = os.path.join(self.root, "main.py")
+        locked_pyd = os.path.join(self.root, "core", "locked_ext.pyd")
+        os.makedirs(os.path.dirname(locked_pyd), exist_ok=True)
+        with open(main_py, "w", encoding="utf-8") as f:
+            f.write("# ORIGINAL MAIN")
+        with open(locked_pyd, "wb") as f:
+            f.write(b"ORIGINAL_PYD")
+
+        prefix = "hoangdanh293-QC-AI-rollback"
+        zip_bytes = self._build_zip_bytes(
+            {
+                f"{prefix}/aaa_new_file.py": "NEW_FILE = True\n",
+                f"{prefix}/main.py": "# CORRUPT HALF-UPDATED MAIN",
+                f"{prefix}/core/locked_ext.pyd": b"NEW_PYD",
+            }
+        )
+
+        real_copy2 = shutil.copy2
+
+        def fail_on_locked_pyd(src, dst, *args, **kwargs):
+            if os.path.basename(dst) == "locked_ext.pyd":
+                raise PermissionError("WinError 32: file locked by running process")
+            return real_copy2(src, dst, *args, **kwargs)
+
+        with patch("core.updater.shutil.copy2", side_effect=fail_on_locked_pyd):
+            res = updater.apply_update_from_archive_bytes(
+                zip_bytes=zip_bytes,
+                remote_info={"remote_sha": "deadbeef"},
+                base_dir=self.root,
+                install_deps=False,
+            )
+
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("rolled_back"))
+        # Overwritten file restored
+        with open(main_py, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "# ORIGINAL MAIN")
+        # Locked target untouched
+        with open(locked_pyd, "rb") as f:
+            self.assertEqual(f.read(), b"ORIGINAL_PYD")
+        # Newly created file deleted by rollback
+        self.assertFalse(os.path.exists(os.path.join(self.root, "aaa_new_file.py")))
+        # app_version.json must NOT be written on failed rollback
+        self.assertFalse(os.path.exists(os.path.join(self.root, updater.VERSION_FILE)))
+
+    def test_managed_files_manifest_pending_pip_flag_and_dpapi_protection(self):
+        with open(os.path.join(self.root, "api_key.dpapi"), "wb") as f:
+            f.write(b"LOCAL_DPAPI_BLOB")
+        with open(os.path.join(self.root, "requirements.txt"), "w", encoding="utf-8") as f:
+            f.write("requests~=2.33.0\n")
+
+        prefix = "hoangdanh293-QC-AI-v2"
+        zip_v1 = self._build_zip_bytes(
+            {
+                f"{prefix}/requirements.txt": "requests~=2.34.2\n",
+                f"{prefix}/core/mod_a.py": "A = 1\n",
+                f"{prefix}/core/mod_stale.py": "STALE = 1\n",
+                f"{prefix}/api_key.dpapi": b"SHOULD_NOT_OVERWRITE",
+                f"{prefix}/other_secret.dpapi": b"SHOULD_NOT_SEED",
+                f"{prefix}/pending_pip_install.flag": "{}",
+            }
+        )
+
+        class FailedPip:
+            returncode = 1
+            stderr = "ERROR: WinError 5 Access is denied"
+
+        with patch("core.updater.subprocess.run", return_value=FailedPip()):
+            res1 = updater.apply_update_from_archive_bytes(
+                zip_bytes=zip_v1,
+                remote_info={"remote_sha": "sha_v1"},
+                base_dir=self.root,
+                install_deps=True,
+            )
+
+        self.assertTrue(res1["ok"])
+        self.assertFalse(res1["deps_installed"])
+        flag_path = os.path.join(self.root, "pending_pip_install.flag")
+        self.assertTrue(os.path.isfile(flag_path), "pending_pip_install.flag must be created in base_dir")
+        # Never touch repo root pending_pip_install.flag if it didn't exist
+        repo_flag = os.path.join(updater.BASE_DIR, "pending_pip_install.flag")
+        self.assertFalse(os.path.exists(repo_flag))
+
+        # Verify api_key.dpapi preserved and .dpapi never seeded
+        with open(os.path.join(self.root, "api_key.dpapi"), "rb") as f:
+            self.assertEqual(f.read(), b"LOCAL_DPAPI_BLOB")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "other_secret.dpapi")))
+
+        # Verify app_version.json contains managed_files manifest & APP_VERSION
+        with open(os.path.join(self.root, updater.VERSION_FILE), "r", encoding="utf-8") as f:
+            ver_json = json.load(f)
+        self.assertEqual(ver_json["app_version"], APP_VERSION)
+        self.assertIn("core/mod_a.py", ver_json["managed_files"])
+        self.assertIn("core/mod_stale.py", ver_json["managed_files"])
+
+        # Subsequent update removes stale managed file while leaving protected files intact
+        zip_v2 = self._build_zip_bytes(
+            {
+                f"{prefix}/requirements.txt": "requests~=2.34.3\n",
+                f"{prefix}/core/mod_a.py": "A = 2\n",
+            }
+        )
+        with patch("core.updater.subprocess.run", return_value=type("OkPip", (), {"returncode": 0, "stderr": ""})()):
+            res2 = updater.apply_update_from_archive_bytes(
+                zip_bytes=zip_v2,
+                remote_info={"remote_sha": "sha_v2"},
+                base_dir=self.root,
+                install_deps=True,
+            )
+        self.assertTrue(res2["ok"])
+        self.assertTrue(res2["deps_installed"])
+        self.assertFalse(os.path.exists(flag_path))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "core", "mod_stale.py")))
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "api_key.dpapi")))
+
+    def test_protected_constants_gitignore_version_and_exception_hygiene(self):
+        self.assertIn("api_key.dpapi", updater.PROTECTED_EXACT)
+        self.assertIn("api_key.dpapi", updater.SECRET_NEVER_COPY_EXACT)
+        self.assertIn("pending_pip_install.flag", updater.PROTECTED_EXACT)
+        self.assertIn("pending_pip_install.flag", updater.SECRET_NEVER_COPY_EXACT)
+        self.assertTrue(updater._is_protected_file("anything.dpapi"))
+        self.assertTrue(updater._is_never_copy_secret("anything.dpapi"))
+
+        gi_path = os.path.join(updater.BASE_DIR, ".gitignore")
+        with open(gi_path, "r", encoding="utf-8") as f:
+            gi_lines = {ln.strip() for ln in f.read().splitlines() if ln.strip() and not ln.strip().startswith("#")}
+        self.assertIn("api_key.dpapi", gi_lines)
+        self.assertIn("*.dpapi", gi_lines)
+        self.assertIn("pending_pip_install.flag", gi_lines)
+
+        # core/version.py single source of truth
+        ver = updater.get_local_version(base_dir=self.root)
+        self.assertEqual(ver["app_version"], APP_VERSION)
+
+        # Zero bare except or silent except: pass in core/updater.py
+        up_path = os.path.join(updater.BASE_DIR, "core", "updater.py")
+        with open(up_path, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=up_path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                self.assertIsNotNone(node.type, f"Bare except at core/updater.py:{node.lineno}")
+                is_pass = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
+                self.assertFalse(is_pass, f"Silent except:pass at core/updater.py:{node.lineno}")
 
 
 if __name__ == "__main__":

@@ -311,6 +311,69 @@ class TestUiChiTieuReagentAndApiKey(unittest.TestCase):
             model_sb_after = at.selectbox(key="add_key_model")
             self.assertEqual(model_sb_after.options, ["gpt-4o", "gpt-4o-mini"])
 
+    def test_ui_api_key_render_manager_auto_migrates_legacy_enc_without_decrypt_failure(self):
+        from core import crypto_utils, key_manager
+
+        legacy_cipher = crypto_utils.encrypt_value(
+            crypto_utils._get_legacy_fernet(), "AIzaLegacyUiKey777", prefix="enc:"
+        )
+
+        def run_api_key_migration_page():
+            import os
+            import streamlit as st
+            from unittest.mock import patch
+            from core import key_manager as km
+            from ui_modules import ui_api_key
+
+            tmpdir = st.session_state["_ak_mig_tmpdir"]
+            with patch.object(km, "API_KEY_FILE", os.path.join(tmpdir, "api_key.json")), \
+                 patch.object(km, "MODEL_CONFIG_FILE", os.path.join(tmpdir, "model_config.json")), \
+                 patch("ui_modules.ui_api_key.updater.get_local_version", return_value={"commit_sha": "abc1234"}):
+                ui_api_key._render_manager()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            api_path = os.path.join(tmpdir, "api_key.json")
+            with open(api_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "last_cleared_month": "2026-12",
+                        "keys": [
+                            {
+                                "id": "legacy-ui-1",
+                                "provider": "Google API",
+                                "model": "gemini-3.8-flash",
+                                "owner": "LegacyUser",
+                                "key_string": legacy_cipher,
+                                "is_active": True,
+                            }
+                        ],
+                    },
+                    f,
+                )
+
+            at = AppTest.from_function(run_api_key_migration_page)
+            at.session_state["_ak_mig_tmpdir"] = tmpdir
+            at.run()
+
+            self.assertFalse(at.exception, f"Unexpected AppTest exception: {at.exception}")
+            rendered_texts = " ".join(
+                [getattr(m, "value", "") for m in at.markdown]
+                + [getattr(e, "value", "") for e in at.error]
+            )
+            self.assertNotIn("[GIẢI MÃ THẤT BẠI]", rendered_texts)
+
+            with open(api_path, "r", encoding="utf-8") as f:
+                migrated = json.load(f)
+            stored_ks = migrated["keys"][0]["key_string"]
+            self.assertTrue(stored_ks.startswith("dpapi:"), f"Expected dpapi: after migration, got {stored_ks!r}")
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "api_key.dpapi")))
+
+            with patch.object(key_manager, "API_KEY_FILE", api_path):
+                self.assertEqual(
+                    key_manager.get_active_keys("Google API", "gemini-3.8-flash"),
+                    ["AIzaLegacyUiKey777"],
+                )
+
 
 class TestStaticUiHygiene(unittest.TestCase):
     def test_paste_image_component_html_fixes(self):
@@ -332,6 +395,123 @@ class TestStaticUiHygiene(unittest.TestCase):
                 content = f.read()
             matches = pattern.findall(content)
             self.assertEqual(matches, [], f"Forbidden pattern in {os.path.basename(path)}: {matches}")
+
+    def test_phase2_ui_deprecations_component_consolidation_and_cross_imports(self):
+        ui_paths = sorted(glob.glob(os.path.join(ROOT_DIR, "ui_modules", "*.py")))
+        main_path = os.path.join(ROOT_DIR, "main.py")
+
+        # 0 st.components.v1.html / components.html and 0 use_container_width in ui_modules/*.py & main.py
+        for path in [main_path] + ui_paths:
+            with open(path, "r", encoding="utf-8") as f:
+                src = f.read()
+            rel = os.path.relpath(path, ROOT_DIR)
+            self.assertNotIn("use_container_width", src, f"Deprecated use_container_width in {rel}")
+            if path != main_path:
+                self.assertNotIn("components.v1.html", src, f"Deprecated components.v1.html in {rel}")
+                self.assertNotIn("components.html", src, f"Deprecated components.html in {rel}")
+
+        # 0 cross-UI imports in ui_modules/*.py (AST check)
+        for path in ui_paths:
+            with open(path, "r", encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertFalse(
+                            alias.name.startswith("ui_modules"),
+                            f"Cross-UI import {alias.name!r} in {os.path.basename(path)}",
+                        )
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertFalse(
+                        node.module.startswith("ui_modules"),
+                        f"Cross-UI import {node.module!r} in {os.path.basename(path)}",
+                    )
+
+        # Exactly 1 declare_component("drag_drop_reorder") across core/ and ui_modules/
+        decls = []
+        for folder in ("core", "ui_modules"):
+            for path in sorted(glob.glob(os.path.join(ROOT_DIR, folder, "*.py"))):
+                with open(path, "r", encoding="utf-8") as f:
+                    src = f.read()
+                for m in re.finditer(r'declare_component\s*\(\s*["\']([^"\']+)["\']', src):
+                    if m.group(1) == "drag_drop_reorder":
+                        decls.append(os.path.relpath(path, ROOT_DIR).replace(os.sep, "/"))
+        self.assertEqual(decls, ["core/custom_components.py"])
+
+        # 0 inline <style> in the 5 consolidated UI modules
+        for fname in (
+            "ui_chi_tieu.py",
+            "ui_quan_ly_ho_so.py",
+            "ui_reagent.py",
+            "ui_sop_library.py",
+            "ui_thu_vien.py",
+        ):
+            fpath = os.path.join(ROOT_DIR, "ui_modules", fname)
+            with open(fpath, "r", encoding="utf-8") as f:
+                src = f.read()
+            self.assertNotIn("<style", src.lower(), f"Inline <style> remaining in ui_modules/{fname}")
+
+    def test_phase2_ui_theme_drag_drop_html_and_cleanup(self):
+        from core.ui_theme import _THEME_CSS, render_kpi_card
+
+        # Zero Google Fonts @import and accessible muted color #525866
+        self.assertNotIn("fonts.googleapis.com", _THEME_CSS)
+        self.assertNotIn("@import", _THEME_CSS)
+        self.assertIn("#525866", _THEME_CSS)
+        self.assertIn("stColumn", _THEME_CSS)
+        self.assertIn(".qc-card", _THEME_CSS)
+
+        # render_kpi_card escapes HTML
+        card_html = render_kpi_card("<script>alert(1)</script>", '100" & <b>ok</b>', "sub's")
+        self.assertNotIn("<script>", card_html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", card_html)
+        self.assertIn("&quot;", card_html)
+        self.assertIn("&#x27;", card_html)
+
+        # drag_drop_component/index.html fixes
+        dd_dir = os.path.join(ROOT_DIR, "core", "drag_drop_component")
+        dd_html_path = os.path.join(dd_dir, "index.html")
+        with open(dd_html_path, "r", encoding="utf-8") as f:
+            dd_src = f.read()
+        self.assertIn("e.currentTarget.dataset", dd_src)
+        self.assertNotIn("e.target.dataset", dd_src)
+        self.assertIn("&#39;", dd_src)
+        self.assertIn("expandedIds", dd_src)
+
+        # 0 stray dev files in core/drag_drop_component/
+        for stray in ("inspect_template.py", "inspection.txt", "inspection_both.txt", "test_scaled.docx"):
+            self.assertFalse(os.path.exists(os.path.join(dd_dir, stray)), f"Stray dev file remains: {stray}")
+
+    def test_ui_ho_so_initializes_6_defaults_and_main_uses_app_version_and_hides_assistant(self):
+        from core.version import APP_VERSION
+        from ui_modules import ui_ho_so
+
+        state = _AttrSessionState()
+        with patch.object(ui_ho_so.st, "session_state", state):
+            ui_ho_so._ensure_ho_so_state()
+
+        for key in ("is_done", "translated_text", "extra_text_display", "json_data", "final_io", "file_name"):
+            self.assertIn(key, state, f"ui_ho_so._ensure_ho_so_state must initialize {key!r}")
+
+        main_path = os.path.join(ROOT_DIR, "main.py")
+        with open(main_path, "r", encoding="utf-8") as f:
+            main_src = f.read()
+
+        self.assertIn("from core.version import APP_VERSION", main_src)
+        self.assertNotIn('"v3.7"', main_src)
+        for legacy_default in ('st.session_state.is_done', 'st.session_state.translated_text', 'st.session_state.extra_text_display'):
+            self.assertNotIn(legacy_default, main_src)
+        self.assertIn('app_mode != "🔑 Quản Lý API Keys & Cấu hình"', main_src)
+        self.assertIn("render_floating_assistant(", main_src)
+
+        # Verify assistant fragment skips rendering when visible=False
+        from ui_modules import ui_tro_ly
+        with patch.object(ui_tro_ly, "_render_assistant_fragment") as mock_frag:
+            ui_tro_ly.render_floating_assistant(visible=False)
+        mock_frag.assert_not_called()
+
+        # Verify APP_VERSION matches expected non-empty string
+        self.assertTrue(isinstance(APP_VERSION, str) and bool(APP_VERSION.strip()))
 
 
 if __name__ == "__main__":

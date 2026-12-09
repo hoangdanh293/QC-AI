@@ -1,5 +1,4 @@
 import streamlit as st
-import streamlit.components.v1 as components
 import html
 import json
 import os
@@ -7,14 +6,26 @@ import time
 import traceback
 import uuid
 import pandas as pd
-import unicodedata
 import concurrent.futures
 
+from core.custom_components import _drag_drop_reorder
 from core.doc_processor import (
     tcnl_scan_criteria_and_limits,
     tcnl_generate_methods,
     tcnl_extract_monograph_name,
     safe_json_loads,
+)
+from core.processing.tcnl_ui_logic import (
+    _evaluate_comparison_decision,
+    _extract_relevant_snippets,
+    _find_matched_sop,
+    _highlight_keywords_in_text,
+    _load_master,
+    _match_name_to_master_tcnl,
+    _merge_criteria_union,
+    _normalize_name,
+    extract_raw_docs_pages,
+    load_sop_lib,
 )
 from core.word_exporter import node_4_generate_word
 from core.key_manager import load_model_config, get_default_model_for_task
@@ -57,776 +68,11 @@ def on_sop_change_tcnl(idx):
     sel_key = f"tcnl_override_sop_{idx}"
     val = st.session_state.get(sel_key)
     if val and val != "-- Chọn phương pháp mẫu để ghi đè --":
-        from ui_modules.ui_sop_library import load_sop_lib
         sop_library = load_sop_lib()
         if val in sop_library:
             st.session_state[f"tcnl_draft_pp_{idx}"] = sop_library[val].get("noi_dung_sop", "")
             # Reset selectbox to default
             st.session_state[sel_key] = "-- Chọn phương pháp mẫu để ghi đè --"
-
-# Khai báo component kéo thả (Module level để tránh đăng ký lại nhiều lần gây lỗi load asset)
-_parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_component_dir = os.path.join(_parent_dir, "core", "drag_drop_component")
-_drag_drop_reorder = components.declare_component("drag_drop_reorder", path=_component_dir)
-
-# =====================================================================
-# TIỆN ÍCH: Chuẩn hóa tên chỉ tiêu để so sánh fuzzy
-# =====================================================================
-def _normalize_name(s):
-    """Chuẩn hóa tên chỉ tiêu: lowercase, bỏ dấu, bỏ ký tự đặc biệt."""
-    if not s: return ""
-    import re
-    import unicodedata
-    
-    # Thay thế chữ đ/Đ thành d/D để tránh bị xóa khi loại bỏ ký tự không thuộc a-z
-    s = str(s).replace('đ', 'd').replace('Đ', 'd')
-    
-    nfkd = unicodedata.normalize('NFKD', s.lower().strip())
-    s_clean = "".join([c for c in nfkd if not unicodedata.combining(c)])
-    s_clean = re.sub(r'[^a-z0-9 ]', '', s_clean)
-    s_clean = re.sub(r'\s+', ' ', s_clean).strip()
-    
-    # Từ điển đồng nghĩa rộng rãi cho Dược điển và COA/MOA
-    synonyms = {
-        "ham luong": "dinh luong",
-        "assay": "dinh luong",
-        "mat khoi luong do lam kho": "mat khoi luong do say",
-        "mat khoi luong do say": "mat khoi luong do say",
-        "loss on drying": "mat khoi luong do say",
-        "drying": "mat khoi luong do say",
-        "loss on ignition": "mat khoi luong do nung",
-        "residue on ignition": "can sau nung",
-        "sulfated ash": "tro sulfat",
-        "heavy metals": "kim loai nang",
-        "related substances": "tap chat lien quan",
-        "related substance": "tap chat lien quan",
-        "tap chat": "tap chat lien quan",
-        "magnesi mg": "magnesium va kim loai kiem tho",
-        "magnesi": "magnesium va kim loai kiem tho",
-        "magnesium": "magnesium va kim loai kiem tho",
-        "ferocyanid": "ferrocyanide",
-        "ferocyanides": "ferrocyanide",
-        "bromides": "bromide",
-        "iodides": "iodide",
-        "iode": "iodide",
-        "iod": "iodide",
-        "acidity or alkalinity": "gioi han acid kiem",
-        "acid kiem": "gioi han acid kiem",
-        "iron": "sat",
-        "aluminium": "nhom",
-        "appearance": "tinh chat",
-        "characters": "tinh chat",
-        "cam quan": "tinh chat",
-        "ngoai quan": "tinh chat",
-        "mo ta": "tinh chat",
-        "description": "tinh chat",
-        "do trong va mau sac": "do trong va mau sac",
-        "do trong": "do trong va mau sac",
-        "mau sac": "do trong va mau sac",
-        "solubility": "do tan",
-        "identification": "dinh tinh",
-        "barium": "bari",
-        "ammonium": "amoni",
-        "sulfate": "sulfat",
-        "sulfates": "sulfat",
-        "sulphat": "sulfat",
-        "sulphate": "sulfat",
-        "sulphates": "sulfat",
-        "chloride": "clorid",
-        "arsenic": "asen",
-        "lead": "chi",
-        "zinc": "kem",
-        "phosphate": "phosphat",
-        "nitrite": "nitrit",
-        # ---- Vi sinh / Nhiễm khuẩn --- tất cả variant map về cùng chuỗi chuẩn ----
-        "microbial limits": "gioi han nhiem khuan vi sinh",
-        "microbial limit": "gioi han nhiem khuan vi sinh",
-        "microbiological purity": "gioi han nhiem khuan vi sinh",
-        "microbiological examination": "gioi han nhiem khuan vi sinh",
-        "microbial contamination": "gioi han nhiem khuan vi sinh",
-        "gioi han nhiem khuan": "gioi han nhiem khuan vi sinh",
-        "gioi han vi sinh": "gioi han nhiem khuan vi sinh",
-        "kiem tra vi sinh": "gioi han nhiem khuan vi sinh",
-        "nhiem khuan": "nhiem khuan vi sinh",
-        "vi sinh vat": "nhiem khuan vi sinh",
-    }
-    
-    for syn_key, syn_val in sorted(synonyms.items(), key=lambda x: len(x[0]), reverse=True):
-        if syn_key in s_clean:
-            s_clean = s_clean.replace(syn_key, syn_val)
-            
-    return s_clean.strip()
-
-def _split_combined(name):
-    """Tách chỉ tiêu gộp thành danh sách các chỉ tiêu đơn lẻ để đối chiếu."""
-    if not name: return [name]
-    import re
-    # Chuyển về chữ thường để dễ bóc tách
-    s = name.lower()
-    # Tách theo các liên từ: " và ", " and ", " hoặc ", " or ", "/", "+", " va "
-    parts = re.split(r'\bva\b|\band\b|\bhoac\b|\bor\b|/|\+', s)
-    return [p.strip() for p in parts if p.strip()]
-
-def _fuzzy_match_single(name1, name2):
-    norm1 = _normalize_name(name1)
-    norm2 = _normalize_name(name2)
-    
-    if not norm1 or not norm2:
-        return False
-        
-    if norm1 == norm2:
-        return True
-        
-    # Phân biệt rõ giữa chỉ tiêu chất rắn (tính chất/appearance) và chỉ tiêu dung dịch (appearance of solution / dung dịch)
-    is_sol_1 = "solution" in norm1 or "dung dich" in norm1 or "do trong" in norm1 or "clarity" in norm1
-    is_sol_2 = "solution" in norm2 or "dung dich" in norm2 or "do trong" in norm2 or "clarity" in norm2
-    if is_sol_1 != is_sol_2:
-        return False
-        
-    # Phân biệt rõ định tính và các chỉ tiêu giới hạn khác
-    is_id_1 = "dinh tinh" in norm1 or "identification" in norm1
-    is_id_2 = "dinh tinh" in norm2 or "identification" in norm2
-    if is_id_1 != is_id_2:
-        return False
-        
-    # Phân biệt rõ Định lượng chính (Assay) và Hàm lượng ion (Content of Ion)
-    is_assay_1 = ("dinh luong" in norm1 or "assay" in norm1) and not any(ion in norm1 for ion in ["kali", "potassium", "natri", "sodium", "calci", "sat", "nhom", "zinc", "kem"])
-    is_assay_2 = ("dinh luong" in norm2 or "assay" in norm2) and not any(ion in norm2 for ion in ["kali", "potassium", "natri", "sodium", "calci", "sat", "nhom", "zinc", "kem"])
-    if is_assay_1 != is_assay_2:
-        return False
-
-    # Định lượng chung không được khớp fuzzy với Định lượng bằng HPLC
-    if (norm1 == "dinh luong" and "hplc" in norm2) or (norm2 == "dinh luong" and "hplc" in norm1):
-        return False
-        
-    words1 = set(norm1.split())
-    words2 = set(norm2.split())
-    
-    # 1. Kiểm tra xung đột hậu tố chỉ định (a, b, c vs 1, 2, 3...)
-    sub_tests = {"a", "b", "c", "d", "e", "f", "g", "1", "2", "3", "4", "5", "i", "ii", "iii", "iv", "v"}
-    sub_tests_1 = words1 & sub_tests
-    sub_tests_2 = words2 & sub_tests
-    if sub_tests_1 != sub_tests_2:
-        return False
-        
-    # 2. Kiểm tra xung đột chất/ion (ví dụ: sắt vs nhôm, bromide vs iodide)
-    substances = {
-        "sat", "nhom", "barium", "calci", "magnesium", "kem", "chi", "asen", 
-        "bromide", "iodide", "chloride", "sulfate", "ammonium", "ferrocyanide",
-        "phosphate", "nitrite", "bari", "clorid", "sulfat", "amoni", "phat", "zinc",
-        "magnesi", "ferocyanid", "bromides", "iodides", "iron", "aluminium",
-        "kali", "potassium", "natri", "sodium"
-    }
-    subs_1 = words1 & substances
-    subs_2 = words2 & substances
-    if subs_1 and subs_2 and subs_1 != subs_2:
-        return False
-    if (subs_1 and not subs_2) or (subs_2 and not subs_1):
-        return False
-        
-    # 2.5. Kiểm tra xung đột giữa chỉ tiêu tro/nung và chỉ tiêu giới hạn thông thường
-    ash_words = {"tro", "ash", "ignition", "nung", "can"}
-    has_ash_1 = any(w in norm1 for w in ash_words)
-    has_ash_2 = any(w in norm2 for w in ash_words)
-    if has_ash_1 != has_ash_2:
-        return False
-        
-    # 3. Loại bỏ từ nhiễu để so sánh cốt lõi
-    def clean_noise(w_set):
-        noise = {"gioi", "han", "chi", "tieu", "phep", "thu", "do", "ve", "cua"}
-        return {w for w in w_set if w not in noise}
-        
-    core1 = clean_noise(words1)
-    core2 = clean_noise(words2)
-    
-    if not core1 or not core2:
-        return False
-        
-    if core1 == core2:
-        return True
-        
-    if core1.issubset(core2) or core2.issubset(core1):
-        return True
-        
-    overlap = len(core1 & core2)
-    max_len = max(len(core1), len(core2))
-    
-    return (overlap / max_len) >= 0.75
-
-def _fuzzy_match(name1, name2):
-    """
-    So sánh chính xác 2 tên chỉ tiêu để quyết định xem có gộp chúng làm một hay không.
-    Hỗ trợ cả trường hợp một bên là chỉ tiêu gộp (ví dụ: "Bromides và Iodides").
-    """
-    parts1 = _split_combined(name1)
-    parts2 = _split_combined(name2)
-    
-    if len(parts1) > 1 or len(parts2) > 1:
-        if len(parts1) > 1:
-            for p1 in parts1:
-                if _fuzzy_match_single(p1, name2):
-                    return True
-        if len(parts2) > 1:
-            for p2 in parts2:
-                if _fuzzy_match_single(name1, p2):
-                    return True
-        return False
-        
-    return _fuzzy_match_single(name1, name2)
-
-def _merge_related_substances_in_source(items):
-    """
-    Gộp các chỉ tiêu liên quan đến Tạp chất liên quan / Related substances 
-    trong cùng một nguồn dữ liệu thành một chỉ tiêu duy nhất.
-    """
-    if not items:
-        return []
-    new_items = []
-    related_items = []
-    for item in items:
-        ten = item.get("ten_chi_tieu", "").strip()
-        norm = _normalize_name(ten)
-        # Check if "tap chat lien quan" is in the normalized name
-        if "tap chat lien quan" in norm:
-            related_items.append(item)
-        else:
-            new_items.append(item)
-            
-    if related_items:
-        # Find a suitable unified name
-        unified_name = "Tạp chất liên quan"
-        # If any of the items is exactly "Tạp chất liên quan" or "Related substances", use that exact casing
-        for ri in related_items:
-            t_orig = ri.get("ten_chi_tieu", "").strip()
-            if t_orig.lower() in ["tạp chất liên quan", "related substances", "related substance", "tạp chất"]:
-                unified_name = t_orig
-                break
-        
-        if len(related_items) == 1:
-            # If there's only 1 related substances item, rename its field to the unified name
-            new_items.append({
-                "ten_chi_tieu": unified_name,
-                "gioi_han": related_items[0].get("gioi_han", "").strip()
-            })
-        else:
-            limit_lines = []
-            for ri in related_items:
-                t_orig = ri.get("ten_chi_tieu", "").strip()
-                lim_val = ri.get("gioi_han", "").strip()
-                
-                # Try to extract the sub-title (e.g. "Bất kỳ tạp chất đơn lẻ nào" from "Tạp chất liên quan - Bất kỳ tạp chất đơn lẻ nào")
-                sub_title = ""
-                for sep in [" - ", " -", "- ", "-", " : ", " :", ": ", ":"]:
-                    if sep in t_orig:
-                        parts = t_orig.split(sep, 1)
-                        if "tap chat" in _normalize_name(parts[0]) or "related" in _normalize_name(parts[0]):
-                            sub_title = parts[1].strip()
-                            break
-                if not sub_title:
-                    sub_title = t_orig
-                
-                if sub_title:
-                    sub_title = sub_title[0].upper() + sub_title[1:]
-                
-                limit_lines.append(f"- {sub_title}: {lim_val}")
-            
-            merged_limit = "\n".join(limit_lines)
-            new_items.append({
-                "ten_chi_tieu": unified_name,
-                "gioi_han": merged_limit
-            })
-            
-    return new_items
-
-def _merge_identifications_in_source(items):
-    """
-    Gộp toàn bộ các chỉ tiêu liên quan đến Định tính / Identification
-    (bao gồm Quy định nhóm thử Nhóm I/Nhóm II và các phép thử A, B, C, D...)
-    trong cùng một nguồn dữ liệu thành DUY NHẤT một chỉ tiêu.
-    """
-    if not items:
-        return []
-    new_items = []
-    id_items = []
-    for item in items:
-        ten = item.get("ten_chi_tieu", "").strip()
-        norm = _normalize_name(ten)
-        if "dinh tinh" in norm or "identification" in norm or "nhom dinh tinh" in norm or "quy dinh dinh tinh" in norm:
-            id_items.append(item)
-        else:
-            new_items.append(item)
-            
-    if id_items:
-        unified_name = "Định tính / Identification"
-        
-        if len(id_items) == 1:
-            new_items.append({
-                "ten_chi_tieu": unified_name,
-                "gioi_han": id_items[0].get("gioi_han", "").strip()
-            })
-        else:
-            import re
-            group_lines = []
-            test_items = []
-
-            for item in id_items:
-                t_orig = item.get("ten_chi_tieu", "").strip()
-                lim_val = item.get("gioi_han", "").strip()
-                norm_t = _normalize_name(t_orig)
-
-                # Nhận diện nếu là dòng quy định phân nhóm (First/Second identification, Nhóm I/II...)
-                if any(k in norm_t for k in ["quy dinh", "nhom", "first identification", "second identification", "group"]):
-                    group_text = lim_val if lim_val else t_orig
-                    if group_text and group_text not in group_lines:
-                        group_lines.append(group_text)
-                else:
-                    test_items.append(item)
-
-            def get_suffix(name):
-                m = re.search(r'(?i)(?:định tính|identification)\s+([a-g1-9])', name)
-                if m:
-                    return m.group(1).upper()
-                return name
-            
-            test_items_sorted = sorted(test_items, key=lambda x: get_suffix(x.get("ten_chi_tieu", "")))
-            
-            sub_lines = []
-            for item in test_items_sorted:
-                t_orig = item.get("ten_chi_tieu", "").strip()
-                lim_val = item.get("gioi_han", "").strip()
-                suffix = get_suffix(t_orig)
-                if len(suffix) == 1:
-                    sub_lines.append(f"- {suffix}: {lim_val}")
-                else:
-                    sub_lines.append(f"- {t_orig}: {lim_val}")
-            
-            full_parts = []
-            if group_lines:
-                full_parts.append("\n".join(group_lines))
-            if sub_lines:
-                full_parts.append("\n".join(sub_lines))
-                
-            merged_limit = "\n".join(full_parts)
-            new_items.append({
-                "ten_chi_tieu": unified_name,
-                "gioi_han": merged_limit
-            })
-            
-    return new_items
-
-
-def _merge_microbial_limits_in_source(items):
-    """
-    Gộp các chỉ tiêu liên quan đến Giới hạn nhiễm khuẩn / Vi sinh / Microbial limits
-    trong cùng một nguồn dữ liệu thành một chỉ tiêu duy nhất.
-    """
-    if not items:
-        return []
-    new_items = []
-    microbial_items = []
-    for item in items:
-        ten = item.get("ten_chi_tieu", "").strip()
-        norm = _normalize_name(ten)
-        # Check if any microbial keywords are in the normalized name
-        if "nhiem khuan" in norm or "vi sinh" in norm or "microbial" in norm or "microbiological" in norm:
-            microbial_items.append(item)
-        else:
-            new_items.append(item)
-            
-    if microbial_items:
-        # Luôn dùng tên chuẩn nhất quán để cross-source merge hoạt động
-        # Kiểm tra ngôn ngữ: nếu có song ngữ thì giữ song ngữ, không thì dùng tiếng Việt
-        has_bilingual = any("/" in mi.get("ten_chi_tieu", "") for mi in microbial_items)
-        if has_bilingual:
-            unified_name = "Giới hạn nhiễm khuẩn / Microbial limits"
-        else:
-            unified_name = "Giới hạn nhiễm khuẩn"
-        
-        if len(microbial_items) == 1:
-            new_items.append({
-                "ten_chi_tieu": unified_name,
-                "gioi_han": microbial_items[0].get("gioi_han", "").strip()
-            })
-        else:
-            limit_lines = []
-            for mi in microbial_items:
-                t_orig = mi.get("ten_chi_tieu", "").strip()
-                lim_val = mi.get("gioi_han", "").strip()
-                
-                # Try to extract the sub-title (e.g. "Tổng số vi khuẩn hiếu khí" from "Giới hạn nhiễm khuẩn - Tổng số vi khuẩn hiếu khí")
-                sub_title = ""
-                for sep in [" - ", " -", "- ", "-", " : ", " :", ": ", ":"]:
-                    if sep in t_orig:
-                        parts = t_orig.split(sep, 1)
-                        norm_part = _normalize_name(parts[0])
-                        if any(k in norm_part for k in ["nhiem khuan", "vi sinh", "microbial", "microbiological"]):
-                            sub_title = parts[1].strip()
-                            break
-                if not sub_title:
-                    sub_title = t_orig
-                
-                if sub_title:
-                    sub_title = sub_title[0].upper() + sub_title[1:]
-                
-                limit_lines.append(f"- {sub_title}: {lim_val}")
-            
-            merged_limit = "\n".join(limit_lines)
-            new_items.append({
-                "ten_chi_tieu": unified_name,
-                "gioi_han": merged_limit
-            })
-            
-    return new_items
-
-
-def _match_name_to_master_tcnl(name, master_data):
-    if not name: return None
-    norm_name = _normalize_name(name)
-
-    # 1. Từ điển Đồng nghĩa Dược học QC Chuẩn hóa (Pharma QC Synonym Thesaurus)
-    # Khớp tức thì các chỉ tiêu cốt lõi bất kể ngôn ngữ (Anh/Việt/Hoa/Viết tắt)
-    if norm_name in ["ph", "do ph", "acidity ph", "ph 2 2 3", "tinh acid ph", "do acid ph", "tinh acid va kiem ph"]:
-        return "Độ pH / pH"
-    if norm_name in ["mp", "melting point", "melting range", "nhiet do nong chay", "diem chay", "diem nong chay", "khoang nong chay"]:
-        return "Nhiệt độ nóng chảy / Melting point"
-    if norm_name in ["appearance", "description", "mo ta", "cam quan", "tinh chat", "ngoai quan"]:
-        return "Cảm quan / Appearance"
-    if norm_name in ["solubility", "do tan", "kha nang hoa tan"]:
-        return "Độ tan / Solubility"
-    if norm_name in ["loss on drying", "mat khoi luong do lam kho", "mat khoi luong do say", "do giam khoi luong do say"]:
-        return "Mất khối lượng do làm khô / Loss on drying"
-    if norm_name in ["sulfated ash", "residue on ignition", "tro sulfat", "can nung", "tro sunfat"]:
-        return "Tro sulfat / Sulfated ash"
-    if norm_name in ["related substances", "impurities", "organic volatile impurities", "tap chat lien quan", "tap chat", "tap chat huu co"]:
-        return "Tạp chất liên quan / Related substances"
-    if norm_name in ["residual solvents", "dung moi ton du", "dung moi"]:
-        return "Dung môi tồn dư / Residual solvents"
-    if norm_name in ["microbial limits", "microbiological purity", "gioi han nhiem khuan", "gioi han vi sinh", "do nhiem khuan"]:
-        return "Giới hạn nhiễm khuẩn / Microbial limits"
-
-    # 2. Phép thử hàm lượng ion/kim loại phụ (ví dụ: Hàm lượng Kali / Content of Potassium, Hàm lượng Natri)
-    # Tuyệt đối giữ riêng, không được gộp vào Định lượng chính
-    ion_keywords = ["kali", "potassium", "natri", "sodium", "calci", "calcium", "sat", "iron", "nhom", "aluminium", "zinc", "kem", "magnesi", "magnesium"]
-    if any(k in norm_name for k in ["ham luong", "content of"]) and any(ion in norm_name for ion in ion_keywords) and not ("sorbate" in norm_name or "hoat chat" in norm_name):
-        return name
-
-    # 3. Phép thử Định lượng chính (Assay / Content of [Active substance])
-    # Ví dụ: "Định lượng / Assay", "Định lượng (Hàm lượng Kali sorbat)", "Assay (Content of Potassium Sorbate)"
-    if norm_name in ["dinh luong", "assay"] or (any(a in norm_name for a in ["dinh luong", "assay", "content of"]) and any(s in norm_name for s in ["sorbat", "sorbate", "hoat chat", "potassium sorbate"])):
-        if "hplc" not in norm_name and "quang pho" not in norm_name:
-            if "dinh_luong" in master_data:
-                return master_data["dinh_luong"].get("ten_hien_thi", "Định lượng / Assay")
-            return "Định lượng / Assay"
-
-    # 4. Exact/Normalize match
-    for ma_id, config in master_data.items():
-        ten_hien_thi = config.get("ten_hien_thi", "")
-        if _normalize_name(ten_hien_thi) == norm_name or norm_name == _normalize_name(ma_id):
-            return config.get("ten_hien_thi", "")
-        if "/" in ten_hien_thi:
-            parts = [p.strip() for p in ten_hien_thi.split("/")]
-            for p in parts:
-                if _normalize_name(p) == norm_name:
-                    return config.get("ten_hien_thi", "")
-
-    # 5. Whole-Word matching (Tuyệt đối không so khớp substring chứa từ ngắn như 'ph' trong 'phòng')
-    ash_words = {"tro", "ash", "ignition", "nung", "can"}
-    has_ash_scanned = any(w in norm_name.split() for w in ash_words)
-    
-    substances = {
-        "sat", "nhom", "barium", "calci", "magnesium", "kem", "chi", "asen", 
-        "bromide", "iodide", "chloride", "sulfate", "ammonium", "ferrocyanide",
-        "phosphate", "nitrite", "bari", "clorid", "sulfat", "amoni", "phat", "zinc",
-        "magnesi", "ferocyanid", "bromides", "iodides", "iron", "aluminium",
-        "kali", "potassium", "natri", "sodium"
-    }
-    words_scanned = set(norm_name.split())
-    subs_scanned = words_scanned & substances
-
-    # Bỏ qua so khớp nếu chuỗi quét quá ngắn (dưới 3 ký tự hoặc chỉ 1 từ đơn) để tránh nhầm lẫn
-    if len(words_scanned) >= 2:
-        for ma_id, config in master_data.items():
-            ten_hien_thi = config.get("ten_hien_thi", "")
-            norm_master = _normalize_name(ten_hien_thi)
-            words_master = set(norm_master.split())
-            
-            is_id_scanned = "dinh tinh" in norm_name or "identification" in norm_name
-            is_id_master = "dinh tinh" in norm_master or "identification" in norm_master
-            if is_id_scanned != is_id_master:
-                continue
-                
-            if norm_name == "dinh luong" and "hplc" in norm_master:
-                continue
-
-            subs_master = words_master & substances
-            if subs_scanned != subs_master:
-                continue
-                
-            has_ash_master = any(w in words_master for w in ash_words)
-            if has_ash_scanned != has_ash_master:
-                continue
-
-            # Chỉ khớp nếu các từ cốt lõi bao hàm nhau hoàn toàn
-            if words_scanned == words_master or (len(words_scanned) >= 2 and words_scanned.issubset(words_master)):
-                return config.get("ten_hien_thi", "")
-            
-    # 6. Fuzzy matching using _fuzzy_match (Chỉ áp dụng cho tên từ 2 từ trở lên)
-    if len(words_scanned) >= 2:
-        for ma_id, config in master_data.items():
-            ten_hien_thi = config.get("ten_hien_thi", "")
-            if _fuzzy_match(name, ten_hien_thi):
-                return config.get("ten_hien_thi", "")
-    return None
-
-
-def _merge_criteria_union(source_data_dict):
-    """Gộp tất cả tên chỉ tiêu từ nhiều nguồn thành danh sách hợp nhất.
-    source_data_dict: {"Dược điển": [...], "COA": [...], ...}
-    
-    Trả về:
-    - unified_names: ["Tính chất", "Định tính", ...]
-    - source_map: {"Tính chất": {"Dược điển": "Bột trắng...", "COA": "White powder..."}}
-    """
-    unified_names = []
-    source_map = {}  # {unified_name: {source_label: gioi_han}}
-    
-    # Ưu tiên duyệt "Dược điển" trước để làm chuẩn
-    def sort_key(k):
-        kl = k.lower()
-        if "dược điển" in kl: return 0
-        if "tiêu chuẩn" in kl: return 1
-        if "coa" in kl: return 2
-        return 3
-        
-    sorted_sources = sorted(source_data_dict.keys(), key=sort_key)
-    
-    for source_label in sorted_sources:
-        criteria_list = _merge_related_substances_in_source(source_data_dict[source_label])
-        criteria_list = _merge_identifications_in_source(criteria_list)
-        criteria_list = _merge_microbial_limits_in_source(criteria_list)
-        for item in criteria_list:
-            ten = item.get("ten_chi_tieu", "").strip()
-            gioi_han = item.get("gioi_han", "").strip()
-            if not ten: continue
-            
-            # Tìm xem tên này đã có trong danh sách hợp nhất chưa (fuzzy match)
-            matched_names = []
-            for existing_name in unified_names:
-                if _fuzzy_match(ten, existing_name):
-                    matched_names.append(existing_name)
-            
-            if matched_names:
-                for matched_name in matched_names:
-                    # Ghi chú nếu tài liệu phụ gộp chỉ tiêu (ví dụ: Bromides và Iodides)
-                    is_gop = ("và" in ten.lower() or "and" in ten.lower() or "hoac" in ten.lower() or "or" in ten.lower() or "/" in ten or "+" in ten)
-                    if is_gop and len(matched_names) >= 1 and ten.lower() != matched_name.lower() and "dược điển" not in source_label.lower():
-                        source_map[matched_name][source_label] = f"{gioi_han} (Ghi chú {source_label} gộp: {ten})"
-                    else:
-                        source_map[matched_name][source_label] = gioi_han
-            else:
-                unified_names.append(ten)
-                source_map[ten] = {source_label: gioi_han}
-    
-    return unified_names, source_map
-
-
-def _evaluate_comparison_decision(dd_val, coa_val):
-    """
-    Đánh giá độ nghiêm ngặt và đề xuất quyết định giữa Dược điển vs COA.
-    Trả về tuple: (badge_text, recommendation_text, tightest_val, status_code)
-    """
-    dd_str = str(dd_val or "").strip()
-    coa_str = str(coa_val or "").strip()
-
-    if not dd_str and not coa_str:
-        return ("⚪ Không có dữ liệu", "Không có dữ liệu đối chiếu", "", "none")
-
-    if dd_str and not coa_str:
-        return (
-            "🔵 Chỉ có Dược điển",
-            "Chỉ tiêu quy định trong Dược điển nhưng thiếu trên COA. Bắt buộc kiểm nghiệm thêm tại Lab.",
-            dd_str,
-            "dd_only"
-        )
-
-    if coa_str and not dd_str:
-        return (
-            "🟣 Chỉ có COA",
-            "Chỉ tiêu kiểm soát riêng của Nhà sản xuất (không có trong Dược điển). Cân nhắc đưa vào TCCS.",
-            coa_str,
-            "coa_only"
-        )
-
-    # Cả hai bên đều có dữ liệu
-    norm_dd = _normalize_name(dd_str)
-    norm_coa = _normalize_name(coa_str)
-
-    if norm_dd == norm_coa or dd_str.lower() == coa_str.lower():
-        return (
-            "🟢 Tương đương",
-            "Mức tiêu chuẩn giữa Dược điển và COA đồng nhất.",
-            dd_str,
-            "equivalent"
-        )
-
-    # 1. Trích xuất khoảng phần trăm (vd: 98.0 - 102.0% vs 98.0 - 101.0% hoặc 98.0% đến 102.0%)
-    import re
-    nums_dd = [float(x.replace(',', '.')) for x in re.findall(r'\b\d+(?:[.,]\d+)?\b', dd_str)]
-    nums_coa = [float(x.replace(',', '.')) for x in re.findall(r'\b\d+(?:[.,]\d+)?\b', coa_str)]
-
-    if len(nums_dd) >= 2 and len(nums_coa) >= 2:
-        low_dd, high_dd = min(nums_dd[0], nums_dd[1]), max(nums_dd[0], nums_dd[1])
-        low_coa, high_coa = min(nums_coa[0], nums_coa[1]), max(nums_coa[0], nums_coa[1])
-
-        # Kiểm tra nếu là khoảng số định lượng/hàm lượng (ví dụ 90-110 hoặc 24-28)
-        if (low_dd > 1.0 and low_coa > 1.0) and abs(low_dd - low_coa) < 20:
-            if low_coa >= low_dd and high_coa <= high_dd and (low_coa > low_dd or high_coa < high_dd):
-                return (
-                    "🟡 COA nghiêm ngặt hơn",
-                    f"COA ({low_coa}–{high_coa}%) có khoảng hẹp hơn Dược điển ({low_dd}–{high_dd}%). Khuyến nghị chọn COA để nâng cao chất lượng.",
-                    coa_str,
-                    "coa_stricter"
-                )
-            elif low_coa <= low_dd and high_coa >= high_dd and (low_coa < low_dd or high_coa > high_dd):
-                return (
-                    "🔴 COA nới lỏng hơn",
-                    f"⚠️ CẢNH BÁO: COA ({low_coa}–{high_coa}%) rộng hơn Dược điển ({low_dd}–{high_dd}%)! Bắt buộc chọn mức Dược điển.",
-                    dd_str,
-                    "coa_looser"
-                )
-            elif low_coa == low_dd and high_coa == high_dd:
-                return (
-                    "🟢 Tương đương",
-                    f"Khoảng hàm lượng hai bên đồng nhất ({low_dd}–{high_dd}%).",
-                    dd_str,
-                    "equivalent"
-                )
-
-    # 2. Trích xuất mức giới hạn tối đa / tối thiểu (vd: <= 0.1% vs <= 0.15% hoặc NMT 10 ppm vs NMT 2 ppm)
-    max_pattern = r'(?:không quá|not more than|nmt|\u2264|<=|<)\s*(\d+(?:[.,]\d+)?)\s*(%|ppm|mg/kg|ug/g)?'
-    m_max_dd = re.findall(max_pattern, dd_str.lower())
-    m_max_coa = re.findall(max_pattern, coa_str.lower())
-
-    if m_max_dd and m_max_coa:
-        try:
-            val_dd = float(m_max_dd[0][0].replace(',', '.'))
-            val_coa = float(m_max_coa[0][0].replace(',', '.'))
-            unit_dd = m_max_dd[0][1]
-            unit_coa = m_max_coa[0][1]
-
-            if unit_dd == unit_coa or not unit_dd or not unit_coa:
-                if val_coa < val_dd:
-                    return (
-                        "🟡 COA nghiêm ngặt hơn",
-                        f"COA (≤ {val_coa}{unit_coa}) thấp hơn Dược điển (≤ {val_dd}{unit_dd}). Khuyến nghị chọn mức COA.",
-                        coa_str,
-                        "coa_stricter"
-                    )
-                elif val_coa > val_dd:
-                    return (
-                        "🔴 COA nới lỏng hơn",
-                        f"⚠️ CẢNH BÁO: COA cho phép mức tạp (≤ {val_coa}) cao hơn Dược điển (≤ {val_dd})! Bắt buộc chọn Dược điển.",
-                        dd_str,
-                        "coa_looser"
-                    )
-                elif val_coa == val_dd:
-                    return (
-                        "🟢 Tương đương",
-                        f"Mức giới hạn hai bên bằng nhau (≤ {val_dd}{unit_dd}).",
-                        dd_str,
-                        "equivalent"
-                    )
-        except Exception:
-            pass
-
-    return (
-        "🔍 Khác biệt mô tả",
-        "Có sự khác biệt trong cách diễn đạt hoặc điều kiện kèm theo. Vui lòng đối chiếu văn bản gốc.",
-        dd_str if dd_str else coa_str,
-        "diff_text"
-    )
-
-
-def _highlight_keywords_in_text(text, keywords):
-    """Làm nổi bật các từ khóa trong văn bản HTML."""
-    raw = str(text or "")
-    if not raw or not keywords:
-        return html.escape(raw, quote=True)
-
-    import re
-
-    valid_kws = [str(kw).strip() for kw in keywords if kw and len(str(kw).strip()) >= 2]
-    valid_kws = sorted(list(set(valid_kws)), key=lambda x: len(x), reverse=True)[:12]
-    if not valid_kws:
-        return html.escape(raw, quote=True)
-
-    pattern = re.compile("|".join(re.escape(kw) for kw in valid_kws), re.IGNORECASE)
-    parts = []
-    last = 0
-    for m in pattern.finditer(raw):
-        if m.start() > last:
-            parts.append(html.escape(raw[last:m.start()], quote=True))
-        parts.append(
-            "<mark style='background-color: #ffe066; color: #1d1d1f; font-weight: 600; padding: 1px 4px; border-radius: 3px;'>"
-            + html.escape(m.group(0), quote=True)
-            + "</mark>"
-        )
-        last = m.end()
-    if last < len(raw):
-        parts.append(html.escape(raw[last:], quote=True))
-    return "".join(parts)
-
-
-def _extract_relevant_snippets(text, keywords, max_snippets=2):
-    """
-    Trích xuất các đoạn văn bản trọng tâm liên quan đến keywords,
-    loại bỏ các dòng rác header/footer của Dược điển và OCR.
-    """
-    if not text:
-        return []
-    lines = text.split("\n")
-    cleaned_lines = []
-    
-    ignore_prefixes = (
-        "status:", "docid:", "doi:", "doi ref:", "©", "do not distribute",
-        "official date:", "document type:", "auxiliary information", "usp-nf",
-        "pharmacopeial forum", "expert committee", "reference standard",
-        "parsmatafs", "detcripriort", "fflbraflim"
-    )
-    
-    for l in lines:
-        l_str = l.strip()
-        if not l_str:
-            continue
-        l_low = l_str.lower()
-        if any(l_low.startswith(p) for p in ignore_prefixes):
-            continue
-        cleaned_lines.append(l_str)
-        
-    valid_kws = [kw.strip() for kw in keywords if kw and len(kw.strip()) >= 3]
-    if not valid_kws:
-        return ["\n".join(cleaned_lines[:5])] if cleaned_lines else []
-        
-    norm_kws = [_normalize_name(kw) for kw in valid_kws]
-    
-    matched_chunks = []
-    i = 0
-    while i < len(cleaned_lines):
-        line = cleaned_lines[i]
-        norm_l = _normalize_name(line)
-        if any(kw in norm_l for kw in norm_kws):
-            # Lấy context: 1 dòng trước và 3 dòng sau
-            start_idx = max(0, i - 1)
-            end_idx = min(len(cleaned_lines), i + 4)
-            chunk = "\n".join(cleaned_lines[start_idx:end_idx])
-            matched_chunks.append(chunk)
-            i = end_idx  # Skip forward to avoid overlapping chunks
-        else:
-            i += 1
-            
-    if not matched_chunks:
-        return ["\n".join(cleaned_lines[:4])] if cleaned_lines else []
-    return matched_chunks[:max_snippets]
 
 
 # =====================================================================
@@ -957,18 +203,6 @@ def _on_tcnl_apply_bulk_mode(mode: str):
 # =====================================================================
 # PHASE 2: BẢNG SO SÁNH ĐA NGUỒN
 # =====================================================================
-def _find_matched_sop(criteria_name, sop_library):
-    if not criteria_name or not sop_library:
-        return None
-    norm_name = _normalize_name(criteria_name)
-    for sop_id, sop_data in sop_library.items():
-        keywords = sop_data.get("tu_khoa_khoi_tao", [])
-        for kw in keywords:
-            norm_kw = _normalize_name(kw)
-            if norm_kw and norm_kw in norm_name:
-                return sop_id
-    return None
-
 def sync_comparison_editor_callback():
     ver = st.session_state.get("_tcnl_editor_ver", 0)
     editor_key = f"tcnl_comparison_editor_{ver}"
@@ -1059,7 +293,6 @@ def render_tcnl_phase_comparison():
     source_labels = st.session_state.tcnl_source_labels
 
     # Load SOP Library
-    from ui_modules.ui_sop_library import load_sop_lib
     sop_library = load_sop_lib()
 
     if not st.session_state.tcnl_chot_done:
@@ -1111,7 +344,7 @@ def render_tcnl_phase_comparison():
             st.button(
                 "⚡ Nghiêm ngặt nhất",
                 key="btn_tcnl_tightest",
-                use_container_width=True,
+                width="stretch",
                 help="Tự động áp dụng giới hạn có khoảng hẹp hơn / mức tạp thấp hơn giữa Dược điển và COA",
                 on_click=_on_tcnl_apply_bulk_mode,
                 args=("tightest",),
@@ -1120,7 +353,7 @@ def render_tcnl_phase_comparison():
             st.button(
                 "📘 Theo Dược điển",
                 key="btn_tcnl_all_dd",
-                use_container_width=True,
+                width="stretch",
                 help="Áp dụng toàn bộ giới hạn theo quy định Dược điển",
                 on_click=_on_tcnl_apply_bulk_mode,
                 args=("dd",),
@@ -1129,13 +362,13 @@ def render_tcnl_phase_comparison():
             st.button(
                 "📙 Theo COA",
                 key="btn_tcnl_all_coa",
-                use_container_width=True,
+                width="stretch",
                 help="Áp dụng toàn bộ giới hạn theo phiếu kiểm nghiệm COA",
                 on_click=_on_tcnl_apply_bulk_mode,
                 args=("coa",),
             )
         with b_c4:
-            if st.button("🔍 AI Quét bù chỉ tiêu sót", key="btn_tcnl_ai_audit", use_container_width=True, help="AI sẽ rà soát lại toàn bộ tài liệu gốc theo từng dòng để phát hiện và bổ sung bất kỳ chỉ tiêu nào bị bỏ sót"):
+            if st.button("🔍 AI Quét bù chỉ tiêu sót", key="btn_tcnl_ai_audit", width="stretch", help="AI sẽ rà soát lại toàn bộ tài liệu gốc theo từng dòng để phát hiện và bổ sung bất kỳ chỉ tiêu nào bị bỏ sót"):
                 _sync_comparison_editor_data()
                 with st.spinner("🔍 AI đang kiểm toán lại toàn bộ tài liệu gốc để tìm các chỉ tiêu bị bỏ sót..."):
                     try:
@@ -1283,7 +516,7 @@ KẾT QUẢ: Trả về JSON Array:
                         
                     new_add_final = st.text_area("Giới hạn chốt cho TCCS (* Bắt buộc):", key="tcnl_card_add_final_inp", placeholder="Nhập giới hạn chốt...")
                     
-                    if st.button("💾 Lưu & Thêm Chỉ Tiêu Này Vào Danh Sách", type="primary", use_container_width=True, key="btn_card_save_new_crit"):
+                    if st.button("💾 Lưu & Thêm Chỉ Tiêu Này Vào Danh Sách", type="primary", width="stretch", key="btn_card_save_new_crit"):
                         if not new_add_name.strip():
                             st.error("⚠️ Vui lòng nhập tên chỉ tiêu trước khi lưu!")
                         else:
@@ -1398,7 +631,7 @@ KẾT QUẢ: Trả về JSON Array:
                             st.button(
                                 "📘 Áp dụng DĐ",
                                 key=f"btn_get_dd_{row_id}",
-                                use_container_width=True,
+                                width="stretch",
                                 help="Lấy nguyên văn mức quy định của Dược điển",
                                 on_click=_on_tcnl_apply_single_limit,
                                 args=(row_id, dd_val),
@@ -1408,7 +641,7 @@ KẾT QUẢ: Trả về JSON Array:
                             st.button(
                                 "📙 Áp dụng COA",
                                 key=f"btn_get_coa_{row_id}",
-                                use_container_width=True,
+                                width="stretch",
                                 help="Lấy mức quy định của COA nhà sản xuất",
                                 on_click=_on_tcnl_apply_single_limit,
                                 args=(row_id, coa_val),
@@ -1417,7 +650,7 @@ KẾT QUẢ: Trả về JSON Array:
                         st.button(
                             "🗑️ Xóa",
                             key=f"btn_del_card_{row_id}",
-                            use_container_width=True,
+                            width="stretch",
                             help="Xóa chỉ tiêu này khỏi bảng",
                             on_click=_on_tcnl_delete_card,
                             args=(row_id,),
@@ -1446,7 +679,7 @@ KẾT QUẢ: Trả về JSON Array:
                 disabled=source_labels + (["Đánh giá & Khuyến nghị"] if "Đánh giá & Khuyến nghị" in display_cols else []),
                 num_rows="dynamic",
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
                 key=f"tcnl_comparison_editor_{editor_ver}",
                 on_change=sync_comparison_editor_callback,
             )
@@ -1516,7 +749,7 @@ KẾT QUẢ: Trả về JSON Array:
                             st.button(
                                 "📘 Chọn mức Dược điển",
                                 key=f"tcnl_pick_dd_{insp_row_id}",
-                                use_container_width=True,
+                                width="stretch",
                                 on_click=_on_tcnl_apply_single_limit,
                                 args=(insp_row_id, dd_limit),
                             )
@@ -1525,7 +758,7 @@ KẾT QUẢ: Trả về JSON Array:
                             st.button(
                                 "📙 Chọn mức COA",
                                 key=f"tcnl_pick_coa_{insp_row_id}",
-                                use_container_width=True,
+                                width="stretch",
                                 on_click=_on_tcnl_apply_single_limit,
                                 args=(insp_row_id, coa_limit),
                             )
@@ -1534,7 +767,7 @@ KẾT QUẢ: Trả về JSON Array:
                             st.button(
                                 "⚡ Chọn mức Nghiêm ngặt nhất",
                                 key=f"tcnl_pick_tight_{insp_row_id}",
-                                use_container_width=True,
+                                width="stretch",
                                 on_click=_on_tcnl_apply_single_limit,
                                 args=(insp_row_id, tight_limit),
                             )
@@ -1637,7 +870,7 @@ KẾT QUẢ: Trả về JSON Array:
 
         st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
         # Nút chuyển sang bước gán SOP mẫu
-        if st.button("➡️ Xác Nhận Chốt & Chọn Phương Pháp Mẫu", type="primary", use_container_width=True):
+        if st.button("➡️ Xác Nhận Chốt & Chọn Phương Pháp Mẫu", type="primary", width="stretch"):
             if tbl_view_mode != "📑 Xuống dòng đầy đủ (Xem chi tiết 100%)":
                 _sync_comparison_editor_data()
             df_to_save = _ensure_row_ids(st.session_state.tcnl_comparison_df).copy().reset_index(drop=True)
@@ -1703,11 +936,11 @@ KẾT QUẢ: Trả về JSON Array:
         
         c_back, c_next = st.columns(2)
         with c_back:
-            if st.button("⬅️ Quay lại Bước 2a: Chốt lại chỉ tiêu", use_container_width=True):
+            if st.button("⬅️ Quay lại Bước 2a: Chốt lại chỉ tiêu", width="stretch"):
                 st.session_state.tcnl_chot_done = False
                 st.rerun()
         with c_next:
-            if st.button("➡️ Xác Nhận Phương Pháp & Tiếp Tục Sắp Xếp", type="primary", use_container_width=True):
+            if st.button("➡️ Xác Nhận Phương Pháp & Tiếp Tục Sắp Xếp", type="primary", width="stretch"):
                 # Đồng bộ widgets giá trị về session state chính thức
                 for idx, row in sorted_df.iterrows():
                     ten_ct = row["Tên Chỉ Tiêu"]
@@ -1743,16 +976,16 @@ KẾT QUẢ: Trả về JSON Array:
         # Hiển thị bảng xem trước thứ tự (read-only)
         st.markdown("##### 👁️ Bảng xem trước thứ tự chỉ tiêu:")
         preview_df = sorted_df[["STT", "Tên Chỉ Tiêu", "Giới hạn chốt"]].copy()
-        st.dataframe(preview_df, use_container_width=True, hide_index=True)
+        st.dataframe(preview_df, width="stretch", hide_index=True)
         
         c_back, c_next = st.columns(2)
         with c_back:
-            if st.button("⬅️ Quay lại Bước 2ab: Chọn lại phương pháp mẫu", use_container_width=True):
+            if st.button("⬅️ Quay lại Bước 2ab: Chọn lại phương pháp mẫu", width="stretch"):
                 st.session_state.tcnl_sop_done = False
                 st.rerun()
                 
         with c_next:
-            if st.button("🚀 Bước 3: Chốt & Sinh Phương Phương Pháp Kiểm Nghiệm", type="primary", use_container_width=True):
+            if st.button("🚀 Bước 3: Chốt & Sinh Phương Phương Pháp Kiểm Nghiệm", type="primary", width="stretch"):
                 # Thu thập chỉ tiêu đã sắp xếp
                 selected_criteria = []
                 for _, row in sorted_df.iterrows():
@@ -1854,7 +1087,7 @@ def render_tcnl_phase_draft():
     with c_hdr_col:
         st.markdown("#### 📋 Danh sách chỉ tiêu (tối đa 50):")
     with c_trans_col:
-        if st.button(_tcnl_btn_label, type="secondary", use_container_width=True, help=_tcnl_btn_help):
+        if st.button(_tcnl_btn_label, type="secondary", width="stretch", help=_tcnl_btn_help):
             _def_p3, _def_m3 = get_default_model_for_task("fast", provider_preference=st.session_state.get("tcnl_p3"))
             p3 = st.session_state.get("tcnl_p3") or _def_p3
             m3 = st.session_state.get("tcnl_m3") or _def_m3
@@ -1958,7 +1191,6 @@ def render_tcnl_phase_draft():
                 height=150
             )
             # Thêm chọn lựa ghi đè nhanh bằng SOP mẫu ngay tại bản nháp
-            from ui_modules.ui_sop_library import load_sop_lib
             sop_library = load_sop_lib()
             
             sop_options_edit = ["-- Chọn phương pháp mẫu để ghi đè --"] + list(sop_library.keys())
@@ -1978,7 +1210,7 @@ def render_tcnl_phase_draft():
     
     st.divider()
     
-    if st.button("🚀 Bước 4: Xác Nhận & Xuất File Word", type="primary", use_container_width=True):
+    if st.button("🚀 Bước 4: Xác Nhận & Xuất File Word", type="primary", width="stretch"):
         ph_node = st.empty()
         draw_node(ph_node, "running", "Node 4: Kết xuất Word", "Đang nạp dữ liệu vào template...")
         
@@ -2058,10 +1290,10 @@ def render_tcnl_phase_download():
                 file_name=st.session_state.tcnl_file_name,
                 mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 type="primary",
-                use_container_width=True
+                width="stretch"
             )
         with col_rs:
-            if st.button("🔄 Làm mới để tạo TCNL khác", use_container_width=True):
+            if st.button("🔄 Làm mới để tạo TCNL khác", width="stretch"):
                 for key in list(st.session_state.keys()):
                     if key.startswith("tcnl_"):
                         del st.session_state[key]
@@ -2182,7 +1414,7 @@ def render_tcnl():
 
         st.markdown("<div style='margin-top: 20px;'></div>", unsafe_allow_html=True)
 
-        if st.button("🚀 Bước 1: Quét Chỉ Tiêu & Giới Hạn Từ Tất Cả Nguồn", type="primary", use_container_width=True):
+        if st.button("🚀 Bước 1: Quét Chỉ Tiêu & Giới Hạn Từ Tất Cả Nguồn", type="primary", width="stretch"):
             has_any = dd_files or coa_files or moa_files or tccs_files
             if not has_any:
                 st.error("Vui lòng tải lên ít nhất 1 tài liệu!")
@@ -2282,32 +1514,7 @@ def render_tcnl():
                 draw_node(ph_node, "running", "Node 2: Hợp nhất & Đối chiếu Ngữ nghĩa Bằng AI", f"Đã quét {sum(len(v) for v in source_results.values())} chỉ tiêu từ {len(source_results)} nguồn. AI đang phân tích ma trận...")
                 
                 # Trích xuất text thô theo trang để phục vụ Dual Document Inspector
-                raw_docs_text = {}
-                for label, files in source_buckets.items():
-                    doc_pages = []
-                    for f in files:
-                        fname = getattr(f, "name", "file")
-                        try:
-                            f.seek(0)
-                            content_bytes = f.read()
-                            f.seek(0)
-                            if fname.lower().endswith(".pdf"):
-                                import pypdf, io
-                                reader = pypdf.PdfReader(io.BytesIO(content_bytes))
-                                for p_idx, page in enumerate(reader.pages, 1):
-                                    p_txt = page.extract_text() or ""
-                                    if p_txt.strip():
-                                        doc_pages.append({"file": fname, "page": p_idx, "text": p_txt})
-                            elif fname.lower().endswith(".docx"):
-                                import docx, io
-                                doc = docx.Document(io.BytesIO(content_bytes))
-                                full_txt = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
-                                if full_txt.strip():
-                                    doc_pages.append({"file": fname, "page": 1, "text": full_txt})
-                        except Exception:
-                            pass
-                    raw_docs_text[label] = doc_pages
-                st.session_state.tcnl_raw_docs_text = raw_docs_text
+                st.session_state.tcnl_raw_docs_text = extract_raw_docs_pages(source_buckets)
 
                 # ── GỌI MODULE HỢP NHẤT NGỮ NGHĨA BẰNG AI (AI SEMANTIC RECONCILIATION) ──
                 from core.doc_processor import tcnl_ai_semantic_reconciliation
@@ -2358,7 +1565,6 @@ def render_tcnl():
                     comparison_df = pd.DataFrame(rows)
                 else:
                     # Fallback cục bộ quy tắc chuỗi chuẩn hóa
-                    from ui_modules.ui_ho_so import _load_master
                     master_data = _load_master()
                     
                     mapped_source_results = {}

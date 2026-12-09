@@ -1,11 +1,18 @@
 import copy
 import io
+import logging
 import re
+
 import docx
-from docxtpl import DocxTemplate, RichText
 from docx.oxml.ns import qn
+from docxtpl import DocxTemplate, RichText
+
+logger = logging.getLogger(__name__)
 
 _INLINE_TAG_RE = re.compile(r'<(/?)(red|b|strong|i|em|u|sub|sup)>', re.IGNORECASE)
+_SENTINEL_BLOCK_TOKEN = "LỖI_HỆ_THỐNG:"
+_SENTINEL_REPLACEMENT = "[Lỗi trích xuất - cần kiểm tra thủ công]"
+_INACTIVE_HSNL_MARKERS = {"", "XOA_HANG", "XOA_DONG"}
 
 _UNIT_RATIO_TOKENS = {
     "ml", "µl", "ul", "l", "mg", "g", "kg", "µg", "ug", "ng",
@@ -57,7 +64,6 @@ def _match_inline_tags(text):
                     match_pos = s_idx
                     break
             if match_pos is not None:
-                # Discard any unclosed inner tags as literal unmatched text
                 open_idx = open_stack[match_pos]
                 del open_stack[match_pos:]
                 tokens[open_idx]["matched"] = True
@@ -68,13 +74,16 @@ def _match_inline_tags(text):
     return tokens, pairs
 
 
-def add_formatted_text(rt, text, italic=False):
+def add_formatted_text(rt, text, italic=False, size=26):
     if not text:
         return
     text = str(text)
     tokens, _ = _match_inline_tags(text)
     if not any(tok["matched"] for tok in tokens):
-        rt.add(text, font='Times New Roman', size=26, italic=italic)
+        kwargs = {"font": "Times New Roman", "italic": italic}
+        if size is not None:
+            kwargs["size"] = size
+        rt.add(text, **kwargs)
         return
 
     counts = {"red": 0, "b": 0, "i": 0, "u": 0}
@@ -85,9 +94,10 @@ def add_formatted_text(rt, text, italic=False):
             return
         kwargs = {
             "font": "Times New Roman",
-            "size": 26,
             "italic": bool(italic or counts["i"] > 0),
         }
+        if size is not None:
+            kwargs["size"] = size
         if counts["b"] > 0:
             kwargs["bold"] = True
         if counts["u"] > 0:
@@ -129,14 +139,7 @@ def add_formatted_text(rt, text, italic=False):
 
 def smart_format_hskn_text(text):
     """
-    Bộ phân tích ngữ nghĩa và phân cấp thông minh chuyên biệt cho Hồ Sơ Kiểm Nghiệm (HSKN)
-    tuân thủ nghiêm ngặt theo chuẩn tài liệu mẫu của người dùng:
-    - In đậm tiêu đề chuyên luận và các mục lớn
-    - Định nghĩa dung dịch (Pha động:, Dung dịch A:, Dung dịch thử:, Dung dịch đối chiếu:...) in đậm nhãn, viết liền mạch, KHÔNG gắn dấu ✓
-    - Chỉ gắn dấu ✓ ở 5 nhóm danh mục chuẩn: Điều kiện sắc ký, Tính thích hợp hệ thống, Tính toán % tạp, Giới hạn tạp, Giới hạn nhiễm khuẩn
-    - Dòng kết quả chốt cuối cùng không gắn ✓
-    - Cặp checkbox Đúng ☐ / Không đúng ☐ được căn giữa đều đặn, không lặp
-    - Chuẩn hóa chỉ số dưới hóa học, biến số toán học, đơn vị đo lường
+    Bộ phân tích ngữ nghĩa và phân cấp thông minh chuyên biệt cho Hồ Sơ Kiểm Nghiệm (HSKN).
     """
     if not text or str(text).strip() in ["XOA_HANG", "XOA_DONG", "GR_XOA", "DT_XOA", ""]:
         return text
@@ -144,7 +147,6 @@ def smart_format_hskn_text(text):
     t_raw = str(text).replace("\r\n", "\n").replace("\\n", "\n")
     lines = t_raw.split("\n")
 
-    # 1. Các nhóm CHA bắt buộc bật chế độ Danh sách con có bullet ✓
     PARENT_LIST_HEADERS = [
         r'^(Điều kiện sắc ký|Chromatographic conditions)\s*:?',
         r'^(Tính thích hợp của hệ thống|Tính thích hợp hệ thống|Độ thích hợp hệ thống|Tính phù hợp của hệ thống|Độ phù hợp của hệ thống|System suitability)(\s*[\(\[].*?[\)\]])?\s*:?',
@@ -153,7 +155,6 @@ def smart_format_hskn_text(text):
         r'^(Giới hạn nhiễm khuẩn|Yêu cầu nhiễm khuẩn|Microbial limits)\s*:?',
     ]
 
-    # 2. Các mục KHÔNG BAO GIỜ được đánh bullet ✓ (In đậm tiêu đề, viết liền mạch)
     NON_BULLET_PREFIXES = [
         r'^(Thành phần pha động|Pha động|Mobile phase)\s*:',
         r'^(Dung môi pha mẫu|Dung môi|Solvent|Diluent)(\s*[\(\[].*?[\)\]])?\s*:',
@@ -178,34 +179,31 @@ def smart_format_hskn_text(text):
             formatted_lines.append('')
             continue
 
-        clean_raw = re.sub(r'^[✓\-\*\•\+\s]+', '', raw).strip()
+        # Strip leading markdown bold ** and list markers before prefix matching
+        raw_no_leading_md = re.sub(r'^\*\*+', '', raw).strip()
+        clean_raw = re.sub(r'^[✓\-\*\•\+\s]+', '', raw_no_leading_md).strip()
         clean_match = re.sub(r'</?(?:b|strong)>', '', clean_raw.replace('**', ''), flags=re.IGNORECASE).strip()
 
-        # Checkbox Đúng / Không đúng
         if 'Đúng' in raw and 'Không đúng' in raw and '☐' in raw:
             clean_cb = re.sub(r'^[✓\-\*\•\+\s]+', '', raw).strip()
             formatted_lines.append(f'          {clean_cb}')
             continue
 
-        # Lưu ý / Chú ý -> chữ đỏ
         if re.match(r'^(Lưu ý|Chú ý|Ghi chú|Note|Warning)\s*:', clean_match, re.IGNORECASE):
             content = re.sub(r'^(Lưu ý|Chú ý|Ghi chú|Note|Warning)\s*:\s*', '', clean_match, flags=re.IGNORECASE).strip()
             formatted_lines.append(f'<red><b>Lưu ý:</b> {content}</red>')
             continue
 
-        # Kết quả
         if re.match(r'^Kết quả\s*:?', clean_match, re.IGNORECASE):
             formatted_lines.append('<b>Kết quả</b>')
             in_list_mode = False
             continue
 
-        # Tiêu đề chuyên luận / Mục lớn A., B.
         if re.match(r'^(Theo chuyên luận|Theo DĐVN|Theo USP|Theo BP|Theo EP|Theo tiêu chuẩn|A\.\s*Điều kiện|B\.\s*Nội dung)', clean_match, re.IGNORECASE):
             formatted_lines.append(f'<b>{clean_match}</b>')
             in_list_mode = False
             continue
 
-        # Kiểm tra nhóm cha bật chế độ Danh sách con (dùng clean_match đã bỏ **)
         is_parent_header = False
         for ph_pat in PARENT_LIST_HEADERS:
             m = re.match(ph_pat, clean_match, re.IGNORECASE)
@@ -220,7 +218,6 @@ def smart_format_hskn_text(text):
         if is_parent_header:
             continue
 
-        # Kiểm tra các mục KHÔNG ĐÁNH BULLET (Pha động, Dung dịch thử...)
         is_non_bullet = False
         for nb_pat in NON_BULLET_PREFIXES:
             m = re.match(nb_pat, clean_match, re.IGNORECASE)
@@ -237,18 +234,17 @@ def smart_format_hskn_text(text):
         if is_non_bullet:
             continue
 
-        # Nếu đang ở trong chế độ Danh sách con -> Gắn ✓
         if in_list_mode:
             clean_item = clean_raw.replace('**', '').replace('<b>', '').replace('</b>', '').strip()
             formatted_lines.append(f'✓  {clean_item}')
             continue
 
-        # Dòng thông thường ngoài danh sách
-        formatted_lines.append(clean_raw)
+        # Normal line: convert any **bold** markdown spans cleanly to <b>...</b> and strip stray **
+        clean_normal = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', clean_raw).replace('**', '')
+        formatted_lines.append(clean_normal)
 
     t = '\n'.join(formatted_lines)
 
-    # 4. Chuẩn hóa chỉ số dưới cho công thức hóa học phổ biến
     chem_subscripts = {
         r'\bC6H6N2O\b': 'C<sub>6</sub>H<sub>6</sub>N<sub>2</sub>O',
         r'\bH2SO4\b': 'H<sub>2</sub>SO<sub>4</sub>',
@@ -271,7 +267,6 @@ def smart_format_hskn_text(text):
     for pat, rep in chem_subscripts.items():
         t = re.sub(pat, rep, t)
 
-    # 5. Chuẩn hóa biến số và chỉ số toán học / hóa lý
     var_subscripts = {
         r'\bM_b\b': 'M<sub>b</sub>',
         r'\bM_bi\b': 'M<sub>bi</sub>',
@@ -300,11 +295,11 @@ def smart_format_hskn_text(text):
     for pat, rep in var_subscripts.items():
         t = re.sub(pat, rep, t)
 
-    # 6. Chuẩn hóa đơn vị đo lường & ký tự toán học
-    t = re.sub(r'(?:(?<=\d)|(?<=\s)|(?<=^))cm-1\b', 'cm<sup>-1</sup>', t)
-    t = re.sub(r'(?:(?<=\d)|(?<=\s)|(?<=^))(?:ug/ml|µg/ml|ug/mL)\b', 'µg/mL', t, flags=re.IGNORECASE)
-    t = re.sub(r'(?:(?<=\d)|(?<=\s)|(?<=^))(?:ul|µl)\b', 'µL', t)
-    t = re.sub(r'(?:(?<=\d)|(?<=\s)|(?<=^))(?:oC|°C)\b', '°C', t)
+    # Boundary-safe unit normalizations (digits, whitespace, parentheses, or start of line)
+    t = re.sub(r'(?:(?<=\d)|(?<=\s)|(?<=\()|(?<=^))cm-1\b', 'cm<sup>-1</sup>', t)
+    t = re.sub(r'(?:(?<=\d)|(?<=\s)|(?<=\()|(?<=^))(?:ug/ml|µg/ml|ug/mL)\b', 'µg/mL', t, flags=re.IGNORECASE)
+    t = re.sub(r'(?:(?<=\d)|(?<=\s)|(?<=\()|(?<=^))(?:ul|µl)\b', 'µL', t)
+    t = re.sub(r'(?:(?<=\d)|(?<=\s)|(?<=\()|(?<=^))(?:oC|°C)\b', '°C', t)
     t = re.sub(r'<=\s*', '≤ ', t)
     t = re.sub(r'>=\s*', '≥ ', t)
     t = re.sub(r'~=\s*', '≈ ', t)
@@ -328,7 +323,6 @@ def _is_unit_or_ratio_slash(line, split_start, split_end):
     if prev_low not in _UNIT_RATIO_TOKENS or next_low not in _UNIT_RATIO_TOKENS:
         return False
 
-    # Do not confuse bilingual translations like "Hàm lượng nước / Water" with solvent mixtures
     if prev_low in {"nước", "phút", "giờ"} and next_raw[:1].isupper():
         return False
     if prev_low == "nước" and next_low == "water":
@@ -349,7 +343,7 @@ def _find_bilingual_split(line, tokens):
     return None
 
 
-def convert_to_bilingual_richtext(text):
+def convert_to_bilingual_richtext(text, size=26):
     rt = RichText()
     normalized_text = str(text).replace("\\n", "\n").replace("\uf0fc", "✓")
     lines = normalized_text.split("\n")
@@ -372,11 +366,14 @@ def convert_to_bilingual_richtext(text):
             vi = raw_vi + "".join(f"</{t}>" for t in reversed(spanning_tags))
             en = "".join(f"<{t}>" for t in spanning_tags) + raw_en
 
-            add_formatted_text(rt, vi, italic=False)
-            rt.add("\n", font='Times New Roman', size=26)
-            add_formatted_text(rt, en, italic=True)
+            add_formatted_text(rt, vi, italic=False, size=size)
+            nl_kwargs = {"font": "Times New Roman"}
+            if size is not None:
+                nl_kwargs["size"] = size
+            rt.add("\n", **nl_kwargs)
+            add_formatted_text(rt, en, italic=True, size=size)
         else:
-            add_formatted_text(rt, line, italic=False)
+            add_formatted_text(rt, line, italic=False, size=size)
     return rt
 
 
@@ -396,20 +393,402 @@ def _prune_empty_tables(root_el, ns_w='http://schemas.openxmlformats.org/wordpro
                 parent.remove(tbl)
 
 
+def _apply_hplc_compat_mapping(data: dict) -> None:
+    """
+    Populate disjoint dl_* / tc1_* / tc2_* / tc3_* HPLC keys from legacy shared keys
+    when missing, while letting explicit section-specific values take precedence.
+    Also mirrors back to legacy keys if a template uses legacy variable names.
+    """
+    cond_keys = (
+        "cot", "detector", "toc_do_dong", "nhiet_do_cot",
+        "nhiet_do_buong_tiem", "the_tich_tiem", "thoi_gian_chay",
+    )
+
+    # Định lượng HPLC (dl_*)
+    for ck in cond_keys:
+        if f"dl_{ck}" not in data and ck in data:
+            data[f"dl_{ck}"] = data[ck]
+    if "dl_hplc_a" not in data and "dinh_luong_hplc_a" in data:
+        data["dl_hplc_a"] = data["dinh_luong_hplc_a"]
+    if "dl_hplc_b" not in data and "dinh_luong_hplc_b" in data:
+        data["dl_hplc_b"] = data["dinh_luong_hplc_b"]
+    if "dl_bang_gradient" not in data and "bang_gradient" in data:
+        data["dl_bang_gradient"] = data["bang_gradient"]
+    for i in range(1, 16):
+        for gk in ("gr_tg", "gr_a", "gr_b"):
+            leg = f"{gk}_{i}"
+            new_k = f"dl_{leg}"
+            if new_k not in data and leg in data:
+                data[new_k] = data[leg]
+
+    # Tạp chất HPLC 1..3 (tc1_*, tc2_*, tc3_*)
+    for n in (1, 2, 3):
+        pfx = f"tc{n}_"
+        for ck in cond_keys:
+            new_k = f"{pfx}{ck}"
+            if new_k not in data:
+                if f"{ck}_{n}" in data:
+                    data[new_k] = data[f"{ck}_{n}"]
+                elif ck in data:
+                    data[new_k] = data[ck]
+
+        if f"{pfx}a" not in data and f"tap_chat_{n}_a" in data:
+            data[f"{pfx}a"] = data[f"tap_chat_{n}_a"]
+        if f"{pfx}b" not in data and f"tap_chat_{n}_b" in data:
+            data[f"{pfx}b"] = data[f"tap_chat_{n}_b"]
+        if f"tap_chat_{n}_gh" not in data and f"{pfx}gh" in data:
+            data[f"tap_chat_{n}_gh"] = data[f"{pfx}gh"]
+        if f"{pfx}gh" not in data and f"tap_chat_{n}_gh" in data:
+            data[f"{pfx}gh"] = data[f"tap_chat_{n}_gh"]
+
+        if f"{pfx}bang_gradient" not in data and "bang_gradient" in data:
+            data[f"{pfx}bang_gradient"] = data["bang_gradient"]
+        for i in range(1, 16):
+            for gk in ("gr_tg", "gr_a", "gr_b"):
+                leg = f"{gk}_{i}"
+                new_k = f"{pfx}{leg}"
+                if new_k not in data and leg in data:
+                    data[new_k] = data[leg]
+
+    # Reverse mirror so older templates still render if caller passes new dl_* / tc1_* keys
+    for ck in cond_keys:
+        if ck not in data and f"dl_{ck}" in data:
+            data[ck] = data[f"dl_{ck}"]
+    if "dinh_luong_hplc_a" not in data and "dl_hplc_a" in data:
+        data["dinh_luong_hplc_a"] = data["dl_hplc_a"]
+    if "dinh_luong_hplc_b" not in data and "dl_hplc_b" in data:
+        data["dinh_luong_hplc_b"] = data["dl_hplc_b"]
+    if "bang_gradient" not in data and "dl_bang_gradient" in data:
+        data["bang_gradient"] = data["dl_bang_gradient"]
+    for i in range(1, 16):
+        for gk in ("gr_tg", "gr_a", "gr_b"):
+            leg = f"{gk}_{i}"
+            if leg not in data and f"dl_{leg}" in data:
+                data[leg] = data[f"dl_{leg}"]
+    for n in (1, 2, 3):
+        if f"tap_chat_{n}_a" not in data and f"tc{n}_a" in data:
+            data[f"tap_chat_{n}_a"] = data[f"tc{n}_a"]
+        if f"tap_chat_{n}_b" not in data and f"tc{n}_b" in data:
+            data[f"tap_chat_{n}_b"] = data[f"tc{n}_b"]
+
+
+def _sanitize_sentinel_leaks(data: dict) -> list[str]:
+    """Block 'LỖI_HỆ_THỐNG:' sentinel strings from entering the rendered Word document."""
+    blocked_fields: list[str] = []
+    for k, v in list(data.items()):
+        if isinstance(v, str) and _SENTINEL_BLOCK_TOKEN in v:
+            logger.error("Blocked sentinel '%s' in Word export field '%s': %s", _SENTINEL_BLOCK_TOKEN, k, v)
+            blocked_fields.append(k)
+            data[k] = _SENTINEL_REPLACEMENT
+    return blocked_fields
+
+
+def _compute_max_active_hsnl_index(data: dict) -> int:
+    max_idx = 0
+    for key, val in data.items():
+        m = re.fullmatch(r"hsnl_(?:ct|yc|pp|gh)_(\d+)", str(key))
+        if not m:
+            continue
+        idx = int(m.group(1))
+        s_val = str(val or "").strip()
+        if s_val and s_val.upper() not in _INACTIVE_HSNL_MARKERS:
+            if idx > max_idx:
+                max_idx = idx
+    return max_idx
+
+
+def _rewrite_hsnl_placeholders_in_tr(tr_el, target_idx: int, ns_w: str) -> None:
+    """Rewrite all hsnl_(ct|gh|pp|yc)_29 placeholders inside a cloned <w:tr> to _<target_idx>."""
+    p_tag = f"{{{ns_w}}}p"
+    r_tag = f"{{{ns_w}}}r"
+    t_tag = f"{{{ns_w}}}t"
+    pat = re.compile(r"hsnl_(ct|gh|pp|yc)_29\b")
+
+    for p_el in tr_el.findall(f".//{p_tag}"):
+        changed_run = False
+        for r_el in p_el.findall(r_tag):
+            for t_el in r_el.findall(t_tag):
+                if t_el.text and pat.search(t_el.text):
+                    t_el.text = pat.sub(rf"hsnl_\1_{target_idx}", t_el.text)
+                    changed_run = True
+        if not changed_run:
+            full = "".join(t.text or "" for t in p_el.findall(f".//{t_tag}"))
+            if pat.search(full):
+                runs = p_el.findall(r_tag)
+                if runs:
+                    t0 = runs[0].find(t_tag)
+                    if t0 is not None:
+                        t0.text = pat.sub(rf"hsnl_\1_{target_idx}", full)
+                    for rr in runs[1:]:
+                        for tt in rr.findall(t_tag):
+                            tt.text = ""
+
+
+def _clone_hsnl_rows_above_29(doc: DocxTemplate, data: dict) -> None:
+    """
+    If any active HSNL slot has index > 29, dynamically locate the row containing
+    hsnl_*_29 placeholders and clone it for slots 30..max_idx before rendering.
+    No-ops safely on templates without hsnl_*_29 (e.g. Template_Form_TCNL.docx).
+    """
+    max_idx = _compute_max_active_hsnl_index(data)
+    if max_idx <= 29:
+        return
+
+    ns_w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    tr_tag = f"{{{ns_w}}}tr"
+    t_tag = f"{{{ns_w}}}t"
+    pat_29 = re.compile(r"\{\{\s*hsnl_(?:ct|gh|pp|yc)_29\s*\}\}")
+
+    body = doc.docx.element.body
+    row_29 = None
+    for tr_el in body.findall(f".//{tr_tag}"):
+        tr_text = "".join(t.text or "" for t in tr_el.findall(f".//{t_tag}"))
+        if pat_29.search(tr_text):
+            row_29 = tr_el
+            break
+
+    if row_29 is None:
+        return
+
+    parent_tbl = row_29.getparent()
+    if parent_tbl is None:
+        return
+
+    insert_pos = list(parent_tbl).index(row_29) + 1
+    for n in range(30, max_idx + 1):
+        cloned_tr = copy.deepcopy(row_29)
+        _rewrite_hsnl_placeholders_in_tr(cloned_tr, n, ns_w)
+        parent_tbl.insert(insert_pos, cloned_tr)
+        insert_pos += 1
+        for field in ("ct", "gh", "pp", "yc"):
+            data.setdefault(f"hsnl_{field}_{n}", "")
+
+
+_JINJA_VAR_RE = re.compile(r"\{\{\s*(?:r\s+)?([A-Za-z_][A-Za-z0-9_]*)\b[^}]*\}\}")
+
+
+def _iter_hf_elements(doc_obj):
+    """Yield unique (section_idx, hf_kind, hf_el) for active headers/footers in all sections."""
+    seen_ids = set()
+    for sec_idx, section in enumerate(doc_obj.sections):
+        candidates = (
+            ("header", section.header),
+            ("footer", section.footer),
+            ("first_page_header", section.first_page_header),
+            ("first_page_footer", section.first_page_footer),
+            ("even_page_header", section.even_page_header),
+            ("even_page_footer", section.even_page_footer),
+        )
+        for hf_kind, hf_obj in candidates:
+            if hf_obj is None or getattr(hf_obj, "is_linked_to_previous", False):
+                continue
+            hf_el = hf_obj._element
+            if hf_el is None or id(hf_el) in seen_ids:
+                continue
+            seen_ids.add(id(hf_el))
+            yield sec_idx, hf_kind, hf_el
+
+
+def _iter_hf_paragraphs(doc_obj, ns_w: str):
+    """Yield (section_idx, hf_kind, p_idx, p_el) for all paragraphs in headers/footers."""
+    p_tag = f"{{{ns_w}}}p"
+    for sec_idx, hf_kind, hf_el in _iter_hf_elements(doc_obj):
+        for p_idx, p_el in enumerate(hf_el.findall(f".//{p_tag}")):
+            yield sec_idx, hf_kind, p_idx, p_el
+
+
+def _collect_hf_placeholder_vars(doc_obj, ns_w: str) -> set:
+    """Return set of Jinja2 variable names appearing inside Header/Footer paragraphs."""
+    t_tag = f"{{{ns_w}}}t"
+    hf_vars = set()
+    for _, _, _, p_el in _iter_hf_paragraphs(doc_obj, ns_w):
+        full_txt = "".join(t.text or "" for t in p_el.findall(f".//{t_tag}"))
+        if "{{" in full_txt:
+            hf_vars.update(_JINJA_VAR_RE.findall(full_txt))
+    return hf_vars
+
+
+def _extract_r_style(r_el, ns_w: str):
+    rpr_tag = f"{{{ns_w}}}rPr"
+    sz_tag = f"{{{ns_w}}}sz"
+    szcs_tag = f"{{{ns_w}}}szCs"
+    w_tag = f"{{{ns_w}}}w"
+    val_attr = f"{{{ns_w}}}val"
+
+    rpr = r_el.find(rpr_tag)
+    orig_sz = None
+    orig_szcs = None
+    orig_w = None
+    if rpr is not None:
+        sz_el = rpr.find(sz_tag)
+        if sz_el is not None:
+            orig_sz = sz_el.get(val_attr)
+        szcs_el = rpr.find(szcs_tag)
+        if szcs_el is not None:
+            orig_szcs = szcs_el.get(val_attr)
+        w_el = rpr.find(w_tag)
+        if w_el is not None:
+            orig_w = w_el.get(val_attr)
+    return orig_sz, orig_szcs, orig_w
+
+
+def _apply_r_style(r_el, style_tuple, ns_w: str) -> None:
+    orig_sz, orig_szcs, orig_w = style_tuple
+    rpr_tag = f"{{{ns_w}}}rPr"
+    sz_tag = f"{{{ns_w}}}sz"
+    szcs_tag = f"{{{ns_w}}}szCs"
+    w_tag = f"{{{ns_w}}}w"
+    val_attr = f"{{{ns_w}}}val"
+
+    rpr = r_el.find(rpr_tag)
+    if rpr is None:
+        if orig_sz is None and orig_szcs is None and orig_w is None:
+            return
+        rpr = docx.oxml.OxmlElement("w:rPr")
+        r_el.insert(0, rpr)
+
+    sz_el = rpr.find(sz_tag)
+    if orig_sz is not None:
+        if sz_el is None:
+            sz_el = docx.oxml.OxmlElement("w:sz")
+            rpr.append(sz_el)
+        sz_el.set(val_attr, orig_sz)
+    elif sz_el is not None:
+        rpr.remove(sz_el)
+
+    szcs_el = rpr.find(szcs_tag)
+    if orig_szcs is not None:
+        if szcs_el is None:
+            szcs_el = docx.oxml.OxmlElement("w:szCs")
+            rpr.append(szcs_el)
+        szcs_el.set(val_attr, orig_szcs)
+    elif orig_sz is None and szcs_el is not None:
+        rpr.remove(szcs_el)
+
+    w_el = rpr.find(w_tag)
+    if orig_w is not None:
+        if w_el is None:
+            w_el = docx.oxml.OxmlElement("w:w")
+            rpr.append(w_el)
+        w_el.set(val_attr, orig_w)
+    elif w_el is not None:
+        rpr.remove(w_el)
+
+
+def _snapshot_hf_placeholder_styles(doc_obj, ns_w: str) -> dict:
+    """Capture original (w:sz, w:szCs, w:w) of header/footer paragraphs containing Jinja2 tags."""
+    r_tag = f"{{{ns_w}}}r"
+    t_tag = f"{{{ns_w}}}t"
+
+    snapshots = {}
+    for sec_idx, hf_kind, p_idx, p_el in _iter_hf_paragraphs(doc_obj, ns_w):
+        full_txt = "".join(t.text or "" for t in p_el.findall(f".//{t_tag}"))
+        if "{{" not in full_txt:
+            continue
+        all_runs = p_el.findall(f".//{r_tag}")
+        target_r = None
+        for r_el in all_runs:
+            rt_txt = "".join(t.text or "" for t in r_el.findall(f".//{t_tag}"))
+            if "{{" in rt_txt or "}}" in rt_txt:
+                target_r = r_el
+                break
+        if target_r is None and all_runs:
+            target_r = all_runs[0]
+        if target_r is None:
+            continue
+        default_style = _extract_r_style(target_r, ns_w)
+        orig_sz_set = {
+            _extract_r_style(r_el, ns_w)[0]
+            for r_el in all_runs
+            if _extract_r_style(r_el, ns_w)[0] is not None
+        }
+        snapshots[(sec_idx, hf_kind, p_idx)] = (default_style, orig_sz_set)
+    return snapshots
+
+
+def _restore_hf_placeholder_styles(doc_obj, snapshots: dict, ns_w: str) -> None:
+    """Restore pre-render (w:sz, w:szCs, w:w) on header/footer runs (including nested <w:r>)."""
+    if not snapshots:
+        return
+    r_tag = f"{{{ns_w}}}r"
+
+    for sec_idx, hf_kind, p_idx, p_el in _iter_hf_paragraphs(doc_obj, ns_w):
+        key = (sec_idx, hf_kind, p_idx)
+        if key not in snapshots:
+            continue
+        default_style, orig_sz_set = snapshots[key]
+        for r_el in p_el.findall(f".//{r_tag}"):
+            parent_r = None
+            cur = r_el.getparent()
+            while cur is not None and cur is not p_el:
+                if cur.tag == r_tag:
+                    parent_r = cur
+                    break
+                cur = cur.getparent()
+
+            if parent_r is not None:
+                # Nested <w:r> injected inside <w:t> by docxtpl RichText: inherit outer run style
+                parent_style = _extract_r_style(parent_r, ns_w)
+                target_style = parent_style if any(parent_style) else default_style
+                _apply_r_style(r_el, target_style, ns_w)
+            else:
+                cur_sz = _extract_r_style(r_el, ns_w)[0]
+                if len(orig_sz_set) > 1 and cur_sz in orig_sz_set:
+                    continue
+                _apply_r_style(r_el, default_style, ns_w)
+
+
+def _strip_theme_font_attrs(rFonts) -> None:
+    """Remove w:asciiTheme, w:hAnsiTheme, w:csTheme, w:eastAsiaTheme (and case variants)."""
+    for attr_key in list(rFonts.attrib.keys()):
+        if attr_key.split("}")[-1].lower().endswith("theme"):
+            del rFonts.attrib[attr_key]
+
+
 def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
     # Deep-copy để không mutate dict gốc của caller
     data = copy.deepcopy(json_data)
     data.update(admin_data)
 
+    # Map tương thích ngược HPLC (dl_*, tc1_*, tc2_*, tc3_* <-> biến cũ)
+    _apply_hplc_compat_mapping(data)
+
+    # Chặn sentinel LỖI_HỆ_THỐNG: không để lọt vào file Word
+    blocked_fields = _sanitize_sentinel_leaks(data)
+
+    # Chuẩn bị template trước để snapshot Header/Footer & nhân bản dòng HSNL > 29 nếu cần
+    if hasattr(template_file, 'seek'):
+        template_file.seek(0)
+    doc = DocxTemplate(template_file)
+    doc.init_docx()
+
+    ns_w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    hf_snapshots = _snapshot_hf_placeholder_styles(doc.docx, ns_w)
+    hf_vars = _collect_hf_placeholder_vars(doc.docx, ns_w)
+    _clone_hsnl_rows_above_29(doc, data)
+
     # Format lại ngắt dòng, áp dụng chuẩn Typography hóa dược và chống lỗi XML
     for k, v in data.items():
         if isinstance(v, str):
             v_formatted = smart_format_hskn_text(v)
+            normalized_text = str(v_formatted).replace("\\n", "\n").replace("\uf0fc", "✓")
+            if k in hf_vars:
+                _, pairs = _match_inline_tags(normalized_text)
+                has_inline = bool(pairs)
+                has_bilingual_split = False
+                if bilingual:
+                    for line in normalized_text.split("\n"):
+                        line_tokens, _ = _match_inline_tags(line)
+                        if _find_bilingual_split(line, line_tokens) is not None:
+                            has_bilingual_split = True
+                            break
+                if not has_inline and not has_bilingual_split:
+                    data[k] = normalized_text
+                    continue
             if bilingual:
                 data[k] = convert_to_bilingual_richtext(v_formatted)
             else:
                 rt = RichText()
-                normalized_text = str(v_formatted).replace("\\n", "\n").replace("\uf0fc", "✓")
                 lines = normalized_text.split("\n")
                 for i, line in enumerate(lines):
                     if i > 0:
@@ -417,44 +796,30 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                     add_formatted_text(rt, line, italic=False)
                 data[k] = rt
 
-    # Đổ dữ liệu vào Template
-    if hasattr(template_file, 'seek'):
-        template_file.seek(0)
-    doc = DocxTemplate(template_file)
     doc.render(data)
-    
-    # Lưu vào buffer RAM
+
     temp_io = io.BytesIO()
     doc.save(temp_io)
     temp_io.seek(0)
     final_doc = docx.Document(temp_io)
-    
-    namespaces = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+
+    # Khôi phục cỡ chữ & co giãn gốc của các biến nằm trong Header/Footer
+    _restore_hf_placeholder_styles(final_doc, hf_snapshots, ns_w)
+
+    namespaces = {'w': ns_w}
 
     # ----------------------------------------------------
     # BƯỚC 0: Xóa các hàng Gradient chứa marker "GR_XOA"
-    # Gradient là bảng LỒNG bên trong ô của hàng tap_chat_hplc.
-    # Ta dùng "GR_XOA" (không phải "XOA_HANG") để tránh logic XOA_HANG ở Bước 1
-    # vô tình đọc đệ quy (.//w:t) vào bảng lồng và xóa nhầm hàng cha.
-    #
-    # Cách trích text trực tiếp (không đệ quy vào bảng lồng):
-    #   - Với mỗi w:tr, lấy các w:tc là CON TRỰC TIẾP (findall('w:tc'), không dùng .//w:tc)
-    #   - Với mỗi w:tc, lấy text từ các phần tử con nhưng BỎ QUA w:tbl (nested table)
-    # Bước này phải chạy TRƯỚC Bước 1 để DOM đã sạch khi Bước 1 xây dựng row_cell_texts.
     # ----------------------------------------------------
     try:
         _GR_XOA = "GR_XOA"
-        _ns_w = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
-        _tbl_tag = f'{{{_ns_w}}}tbl'
-        _t_tag = f'{{{_ns_w}}}t'
-        
+        _tbl_tag = f'{{{ns_w}}}tbl'
+        _t_tag = f'{{{ns_w}}}t'
+
         for _tr_el in list(final_doc.element.body.findall('.//w:tr', namespaces)):
-            # Lấy ô trực tiếp của hàng (không đệ quy để tránh lấy ô từ bảng lồng khác)
             _tc_els = _tr_el.findall('w:tc', namespaces)
             _row_has_gr_xoa = False
             for _tc in _tc_els:
-                # Thu thập text từ các phần tử con của w:tc,
-                # nhưng BỎ QUA w:tbl (nested table) để không đọc sâu vào bảng khác
                 _cell_texts = []
                 for _child in _tc:
                     if _child.tag != _tbl_tag:
@@ -464,9 +829,8 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                 if _GR_XOA in "".join(_cell_texts):
                     _row_has_gr_xoa = True
                     break
-            
+
             if _row_has_gr_xoa:
-                # Xóa chữ GR_XOA khỏi các w:t trước khi xóa hàng (phòng hờ)
                 for _tc in _tc_els:
                     for _t in _tc.findall(f'.//{_t_tag}'):
                         if _t.text and _GR_XOA in _t.text:
@@ -475,26 +839,20 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                     _parent = _tr_el.getparent()
                     if _parent is not None:
                         _parent.remove(_tr_el)
-                except Exception:
-                    pass
-        _prune_empty_tables(final_doc.element.body, _ns_w)
-    except Exception:
-        pass
+                except Exception as exc:
+                    logger.warning("Could not remove GR_XOA row: %s", exc)
+        _prune_empty_tables(final_doc.element.body, ns_w)
+    except Exception as exc:
+        logger.warning("Step 0 GR_XOA pruning failed: %s", exc)
 
     # ----------------------------------------------------
     # BƯỚC 0b: Xóa các hàng Định tính chứa marker "DT_XOA"
-    # Định tính là bảng LỒNG bên trong ô của hàng định tính chính.
-    # Mỗi phương pháp định tính chiếm 2 rows LIÊN TIẾP:
-    #   Row A (heading): chứa {{ dinh_tinh_X }} → khi không có → DT_XOA
-    #   Row B (checkbox): chứa "Đúng ☐" "Không đúng ☐" — phải xóa CÙNG VỚI row A
-    # Khi xóa row A, xác định và xóa luôn row B ngay sau.
     # ----------------------------------------------------
     try:
         _DT_XOA = "DT_XOA"
-        _ns_w = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
-        _tbl_tag = f'{{{_ns_w}}}tbl'
-        _t_tag = f'{{{_ns_w}}}t'
-        _tr_tag = f'{{{_ns_w}}}tr'
+        _tbl_tag = f'{{{ns_w}}}tbl'
+        _t_tag = f'{{{ns_w}}}t'
+        _tr_tag = f'{{{ns_w}}}tr'
 
         for _tbl_el in list(final_doc.element.body.findall('.//w:tbl', namespaces)):
             _tbl_rows = list(_tbl_el.findall(_tr_tag))
@@ -514,14 +872,11 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                         break
 
                 if _has_dt_xoa:
-                    # Xóa text DT_XOA trước khi xóa hàng
                     for _tc in _tc_els:
                         for _t in _tc.findall(f'.//{_t_tag}'):
                             if _t.text and _DT_XOA in _t.text:
                                 _t.text = _t.text.replace(_DT_XOA, "")
                     _to_delete.append(_tr_el)
-                    # Xóa luôn row NGAY SAU chỉ khi nó THUẦN TÚY là hàng checkbox độc lập
-                    # (không chứa nested <w:tbl> trong <w:tc>, không chứa DT_XOA, chỉ có nhãn checkbox)
                     if _ri + 1 < len(_tbl_rows):
                         _next_tr = _tbl_rows[_ri + 1]
                         _next_tcs = _next_tr.findall('w:tc', namespaces)
@@ -557,23 +912,18 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
             for _tr_del in _to_delete:
                 try:
                     _tbl_el.remove(_tr_del)
-                except Exception:
-                    pass
-        _prune_empty_tables(final_doc.element.body, _ns_w)
-    except Exception:
-        pass
-
+                except Exception as exc:
+                    logger.warning("Could not remove DT_XOA row: %s", exc)
+        _prune_empty_tables(final_doc.element.body, ns_w)
+    except Exception as exc:
+        logger.warning("Step 0b DT_XOA pruning failed: %s", exc)
 
     # ----------------------------------------------------
     # BƯỚC 1: Xóa Row (Hàng của bảng) chứa XOA_HANG trong toàn bộ document
-    # Hỗ trợ thêm: xóa "orphan header row" — hàng header có text cứng ở cell 0-1
-    # nhưng liền kề ngay trên một hàng content bị xóa (ví dụ: header điều kiện HPLC
-    # của Tạp chất liên quan khi Tạp chất bị loại bỏ).
     # ----------------------------------------------------
     try:
-        _ns_w = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
-        _tbl_tag = f'{{{_ns_w}}}tbl'
-        _t_tag = f'{{{_ns_w}}}t'
+        _tbl_tag = f'{{{ns_w}}}tbl'
+        _t_tag = f'{{{ns_w}}}t'
 
         def _direct_tc_t_elements(tc_el):
             out = []
@@ -586,9 +936,8 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
             tr_els = tbl_el.findall('w:tr', namespaces)
             if not tr_els:
                 continue
-            rows_to_delete = set()   # index của các hàng cần xóa trong bảng hiện tại
+            rows_to_delete = set()
 
-            # Lần 1: Đánh dấu hàng cần xóa (cell 0 hoặc 1 có XOA_HANG ở text trực tiếp, bỏ qua nested w:tbl)
             row_cell_texts = []
             for ri, tr_el in enumerate(tr_els):
                 tc_els = tr_el.findall('w:tc', namespaces)
@@ -606,7 +955,6 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                 if should_delete:
                     rows_to_delete.add(ri)
 
-            # Lần 1.5: Lan truyền trạng thái xóa qua các ô gộp dọc (w:vMerge) trong phạm vi từng bảng
             active_parent = [None, None]
             for ri, tr_el in enumerate(tr_els):
                 tc_els = tr_el.findall('w:tc', namespaces)
@@ -614,17 +962,16 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                     tc = tc_els[ci]
                     vMerge = tc.find('w:tcPr/w:vMerge', namespaces)
                     if vMerge is not None:
-                        val = vMerge.get('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val')
+                        val = vMerge.get(f'{{{ns_w}}}val')
                         if val == 'restart':
                             active_parent[ci] = ri
-                        else:  # continuation cell
+                        else:
                             parent = active_parent[ci]
                             if parent is not None and parent in rows_to_delete:
                                 rows_to_delete.add(ri)
                     else:
                         active_parent[ci] = None
 
-            # Lần 2: Phát hiện "orphan header row" trong cùng bảng
             for ri in list(rows_to_delete):
                 if ri > 0:
                     prev_cells = row_cell_texts[ri - 1]
@@ -646,21 +993,18 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                     if (has_xoa_in_later_cells or has_hplc_markers) and no_xoa_in_first_cells:
                         rows_to_delete.add(ri - 1)
 
-            # Lần 3: Thực hiện xóa trong bảng hiện tại
             for ri, tr_el in enumerate(tr_els):
                 tc_els = tr_el.findall('w:tc', namespaces)
                 if ri in rows_to_delete:
-                    # Xóa chữ XOA_HANG khỏi các run trực tiếp của hàng trước khi xóa node
                     for tc in tc_els:
                         for t in _direct_tc_t_elements(tc):
                             if t.text and "XOA_HANG" in t.text:
                                 t.text = t.text.replace("XOA_HANG", "")
                     try:
                         tbl_el.remove(tr_el)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Could not remove XOA_HANG row: %s", exc)
                 else:
-                    # Nếu không xóa hàng, nhưng các ô phía sau (yêu cầu/phương pháp) có XOA_HANG
                     cell_texts = row_cell_texts[ri]
                     for idx, text in enumerate(cell_texts):
                         if idx >= 2 and "XOA_HANG" in text:
@@ -668,44 +1012,42 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                             for t in _direct_tc_t_elements(tc):
                                 if t.text and "XOA_HANG" in t.text:
                                     t.text = t.text.replace("XOA_HANG", "Theo yêu cầu chuyên luận.")
-        _prune_empty_tables(final_doc.element.body, _ns_w)
-    except Exception:
-        pass
+        _prune_empty_tables(final_doc.element.body, ns_w)
+    except Exception as exc:
+        logger.warning("Step 1 XOA_HANG pruning failed: %s", exc)
 
     # ----------------------------------------------------
     # BƯỚC 2: Xóa Paragraph (Đoạn văn lẻ) chứa XOA_DONG hoặc XOA_HANG trong toàn bộ document
     # ----------------------------------------------------
     try:
-        _ns_w = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
-        _tc_tag = f'{{{_ns_w}}}tc'
-        _p_tag = f'{{{_ns_w}}}p'
+        _tc_tag = f'{{{ns_w}}}tc'
+        _p_tag = f'{{{ns_w}}}p'
         for p_el in list(final_doc.element.body.findall('.//w:p', namespaces)):
             t_els = p_el.findall('.//w:t', namespaces)
             p_text = "".join(t.text for t in t_els if t.text)
-            if "XOA_DONG" in p_text or "XOA_HANG" in p_text: 
-                # Xóa chữ trước
+            if "XOA_DONG" in p_text or "XOA_HANG" in p_text:
                 for t in t_els:
                     if t.text:
                         if "XOA_DONG" in t.text:
                             t.text = t.text.replace("XOA_DONG", "")
                         if "XOA_HANG" in t.text:
                             t.text = t.text.replace("XOA_HANG", "")
-                # Xóa XML node, bảo toàn >= 1 <w:p> trong <w:tc> theo ECMA-376
                 try:
                     parent = p_el.getparent()
                     if parent is not None:
                         parent.remove(p_el)
                         if parent.tag == _tc_tag and len(parent.findall(_p_tag)) == 0:
                             parent.append(docx.oxml.OxmlElement('w:p'))
-                except Exception:
-                    pass
-    except Exception:
-        pass
-            
+                except Exception as exc:
+                    logger.warning("Could not remove XOA_DONG paragraph: %s", exc)
+    except Exception as exc:
+        logger.warning("Step 2 XOA_DONG pruning failed: %s", exc)
+
     # ----------------------------------------------------
     # BƯỚC 3: Dồn dòng về bên trái (Left Align) cho các bảng
     # ----------------------------------------------------
     from docx.enum.text import WD_ALIGN_PARAGRAPH
+
     def align_left(tbl):
         for row in tbl.rows:
             for cell in row.cells:
@@ -713,7 +1055,7 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                     p.alignment = WD_ALIGN_PARAGRAPH.LEFT
                 for nested_tbl in cell.tables:
                     align_left(nested_tbl)
-                    
+
     for table in final_doc.tables:
         align_left(table)
 
@@ -730,27 +1072,29 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
             if start_align_left:
                 if p.alignment not in [WD_ALIGN_PARAGRAPH.CENTER, WD_ALIGN_PARAGRAPH.RIGHT]:
                     p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Step 4 paragraph left-align skipped: %s", exc)
 
     # ----------------------------------------------------
-    # BƯỚC 5: Thiết lập phông chữ Times New Roman, giãn chữ (Scale 75%) và chuẩn hóa XML Schema
-    # Đảm bảo thứ tự các thẻ con trong w:rPr tuân thủ nghiêm ngặt chuẩn ECMA-376 để Word mở 100% không lỗi
+    # BƯỚC 5: Thiết lập phông chữ Times New Roman, bỏ w:*Theme, giãn chữ (Scale 75% cho body)
+    # và chuẩn hóa XML Schema (giữ nguyên kích cỡ & độ rộng Header/Footer)
     # ----------------------------------------------------
     RPR_CHILD_ORDER = [
         'rStyle', 'rFonts', 'b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps', 'strike', 'dstrike',
         'outline', 'shadow', 'emboss', 'imprint', 'noProof', 'snapToGrid', 'vanish', 'color',
         'spacing', 'w', 'kern', 'position', 'sz', 'szCs', 'highlight', 'u', 'effect',
         'bdr', 'shd', 'fitText', 'vertAlign', 'rtl', 'cs', 'em', 'lang', 'eastAsianLayout',
-        'specVanish', 'oMath'
+        'specVanish', 'oMath',
     ]
     _order_map = {tag: i for i, tag in enumerate(RPR_CHILD_ORDER)}
 
     def sort_rpr_elements(rPr):
         children = list(rPr)
+
         def get_order_key(child):
             local_tag = child.tag.split('}')[-1]
             return _order_map.get(local_tag, 999)
+
         children.sort(key=get_order_key)
         for c in list(rPr):
             rPr.remove(c)
@@ -760,85 +1104,82 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
     try:
         body = final_doc.element.body
         all_runs = body.findall('.//w:r', namespaces)
-        
+
         for r_el in all_runs:
             try:
                 rPr = r_el.find(qn('w:rPr'))
                 if rPr is None:
                     rPr = docx.oxml.OxmlElement('w:rPr')
                     r_el.insert(0, rPr)
-                
-                # Thiết lập font Times New Roman
+
                 rFonts = rPr.find(qn('w:rFonts'))
                 if rFonts is None:
                     rFonts = docx.oxml.OxmlElement('w:rFonts')
                     rPr.append(rFonts)
+                _strip_theme_font_attrs(rFonts)
                 rFonts.set(qn('w:ascii'), 'Times New Roman')
                 rFonts.set(qn('w:hAnsi'), 'Times New Roman')
                 rFonts.set(qn('w:eastAsia'), 'Times New Roman')
                 rFonts.set(qn('w:cs'), 'Times New Roman')
-                
-                # Thiết lập Scale 75%
+
                 w_el = rPr.find(qn('w:w'))
                 if w_el is None:
                     w_el = docx.oxml.OxmlElement('w:w')
                     rPr.append(w_el)
                 w_el.set(qn('w:val'), '75')
 
-                # Chuẩn hóa thứ tự các thẻ con theo ECMA-376
                 sort_rpr_elements(rPr)
-            except Exception:
-                pass
-        
-        # Áp dụng thêm cho Header/Footer (nằm ngoài body)
-        for section in final_doc.sections:
-            for h_f in [section.header, section.footer]:
-                if h_f is not None:
-                    hf_runs = h_f._element.findall('.//w:r', namespaces)
-                    for r_el in hf_runs:
-                        try:
-                            rPr = r_el.find(qn('w:rPr'))
-                            if rPr is None:
-                                rPr = docx.oxml.OxmlElement('w:rPr')
-                                r_el.insert(0, rPr)
-                            rFonts = rPr.find(qn('w:rFonts'))
-                            if rFonts is None:
-                                rFonts = docx.oxml.OxmlElement('w:rFonts')
-                                rPr.append(rFonts)
-                            rFonts.set(qn('w:ascii'), 'Times New Roman')
-                            rFonts.set(qn('w:hAnsi'), 'Times New Roman')
-                            rFonts.set(qn('w:eastAsia'), 'Times New Roman')
-                            rFonts.set(qn('w:cs'), 'Times New Roman')
-                            w_el = rPr.find(qn('w:w'))
-                            if w_el is None:
-                                w_el = docx.oxml.OxmlElement('w:w')
-                                rPr.append(w_el)
-                            w_el.set(qn('w:val'), '75')
+            except Exception as exc:
+                logger.debug("Body run formatting failed: %s", exc)
 
-                            # Chuẩn hóa thứ tự các thẻ con theo ECMA-376
-                            sort_rpr_elements(rPr)
-                        except Exception:
-                            pass
-    except Exception:
-        pass
+        # Strip any remaining w:*Theme attributes on w:rFonts anywhere in body (e.g. pPr/rPr, ctrlPr/rPr)
+        for rf_el in body.findall('.//w:rFonts', namespaces):
+            _strip_theme_font_attrs(rf_el)
+
+        # Header/Footer: áp dụng Times New Roman + xóa w:*Theme, KHÔNG ép w:sz=26 hay w:w=75
+        for _, _, hf_el in _iter_hf_elements(final_doc):
+            for rf_el in hf_el.findall('.//w:rFonts', namespaces):
+                _strip_theme_font_attrs(rf_el)
+            hf_runs = hf_el.findall('.//w:r', namespaces)
+            for r_el in hf_runs:
+                try:
+                    rPr = r_el.find(qn('w:rPr'))
+                    if rPr is None:
+                        rPr = docx.oxml.OxmlElement('w:rPr')
+                        r_el.insert(0, rPr)
+                    rFonts = rPr.find(qn('w:rFonts'))
+                    if rFonts is None:
+                        rFonts = docx.oxml.OxmlElement('w:rFonts')
+                        rPr.append(rFonts)
+                    _strip_theme_font_attrs(rFonts)
+                    rFonts.set(qn('w:ascii'), 'Times New Roman')
+                    rFonts.set(qn('w:hAnsi'), 'Times New Roman')
+                    rFonts.set(qn('w:eastAsia'), 'Times New Roman')
+                    rFonts.set(qn('w:cs'), 'Times New Roman')
+
+                    sort_rpr_elements(rPr)
+                except Exception as exc:
+                    logger.debug("Header/Footer run formatting failed: %s", exc)
+    except Exception as exc:
+        logger.warning("Step 5 font normalization failed: %s", exc)
 
     # ----------------------------------------------------
-    # BƯỚC 6: Xóa triệt để các thiết lập khóa / bảo vệ tài liệu (Document Protection)
-    # Đảm bảo file Word xuất ra luôn luôn mở ở chế độ Chỉnh sửa tự do (Full Editing Mode), không bị Read-Only
+    # BƯỚC 6: Xóa các thiết lập khóa / bảo vệ tài liệu (Document Protection)
     # ----------------------------------------------------
     try:
         settings_el = final_doc.settings.element
-        for prot in settings_el.findall(docx.oxml.ns.qn('w:documentProtection')):
+        for prot in settings_el.findall(qn('w:documentProtection')):
             settings_el.remove(prot)
-        for prot in settings_el.findall(docx.oxml.ns.qn('w:writeProtection')):
+        for prot in settings_el.findall(qn('w:writeProtection')):
             settings_el.remove(prot)
-        for prot in settings_el.findall(docx.oxml.ns.qn('w:readMode')):
+        for prot in settings_el.findall(qn('w:readMode')):
             settings_el.remove(prot)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Step 6 protection cleanup failed: %s", exc)
 
-    # Đóng gói file gửi về Frontend
     final_io = io.BytesIO()
     final_doc.save(final_io)
     final_io.seek(0)
+    if blocked_fields:
+        final_io.export_warnings = blocked_fields
     return final_io

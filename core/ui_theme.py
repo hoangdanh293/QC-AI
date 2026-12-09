@@ -3,12 +3,11 @@ Shared Design System & Motion Tokens for QC AI CPC1HN.
 Combines clean Apple HIG surface hierarchy with accessible contrast,
 GPU-composited micro-interactions, and reduced-motion support.
 """
+import html
 import streamlit as st
 
 _THEME_CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
-
 :root {
     --font-apple: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
 
@@ -21,8 +20,8 @@ _THEME_CSS = """
     /* Typography */
     --apple-text-main: #111827;
     --apple-text-secondary: #374151;
-    --apple-text-muted: #6b7280;
-    --apple-text-placeholder: #9ca3af;
+    --apple-text-muted: #525866;
+    --apple-text-placeholder: #525866;
 
     /* Brand & Semantic */
     --apple-blue: #0071e3;
@@ -93,14 +92,14 @@ div[data-testid="stVerticalBlock"] {
 }
 
 /* ─── Cards & Containers ─── */
-div[data-testid="stContainer"] {
+.qc-card {
     background-color: var(--apple-surface) !important;
     border-radius: var(--apple-radius-md) !important;
     border: 1px solid var(--apple-separator) !important;
     box-shadow: var(--shadow-xs) !important;
     padding: 16px !important;
 }
-div[data-testid="stContainer"] div[data-testid="stContainer"] {
+.qc-card .qc-card {
     padding: 10px !important;
     margin: 0 !important;
 }
@@ -474,16 +473,145 @@ hr {
 ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
 
 /* Card Action Column Fix */
-div[data-testid="stHorizontalBlock"] > div[data-testid="column"] {
+div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {
     display: flex !important;
     flex-direction: column !important;
     justify-content: flex-start !important;
 }
-div[data-testid="column"]:last-child .stButton > button {
+div[data-testid="stColumn"]:last-child .stButton > button {
     min-height: 38px !important;
     height: auto !important;
     padding: 6px 12px !important;
 }
+
+/* ─── Consolidated Module Styles (Reagent, Drive, Libraries) ─── */
+.rg-container { margin-bottom: 12px; }
+.rg-action-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    padding-top: 4px;
+    gap: 6px;
+}
+div[data-testid="stVerticalBlock"] > div[data-testid="element-container"] {
+    margin-bottom: 0 !important;
+}
+
+/* Drive Cards */
+.drive-card {
+    background: #ffffff;
+    border: 1px solid rgba(60, 60, 67, 0.12);
+    border-radius: 13px;
+    padding: 14px 18px;
+    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    transition: all 0.18s ease;
+    cursor: pointer;
+}
+.drive-card:hover {
+    border-color: rgba(0, 113, 227, 0.35);
+    box-shadow: 0 4px 16px rgba(0, 113, 227, 0.08);
+    transform: translateY(-1px);
+}
+.drive-folder-card {
+    background: linear-gradient(135deg, #fffbf0 0%, #ffffff 100%);
+    border-left: 4px solid #ff9500;
+}
+.drive-file-card {
+    border-left: 4px solid #0071e3;
+}
+.drive-icon { font-size: 26px; flex-shrink: 0; }
+.drive-title {
+    font-weight: 600;
+    font-size: 14px;
+    color: var(--apple-text-main);
+    letter-spacing: -0.01em;
+    margin-bottom: 2px;
+}
+.drive-meta {
+    font-size: 12px;
+    color: var(--apple-text-muted);
+    line-height: 1.4;
+}
+.drive-badge {
+    display: inline-flex;
+    align-items: center;
+    background: #e8f1fd;
+    color: #0071e3;
+    border-radius: 980px;
+    padding: 2px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    margin-left: 6px;
+}
+.drive-badge-green { background: #e8fdf0; color: #1a7f37; }
+.drive-badge-orange { background: #fff3e0; color: #c2410c; }
+
+/* Breadcrumb */
+.breadcrumb {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 10px 14px;
+    background: #f9f9fb;
+    border-radius: 10px;
+    border: 1px solid rgba(60, 60, 67, 0.08);
+    margin-bottom: 12px;
+    font-size: 13px;
+}
+.breadcrumb-sep { color: var(--apple-text-muted); }
+.breadcrumb-item { color: #0071e3; font-weight: 500; }
+.breadcrumb-current { color: var(--apple-text-main); font-weight: 600; }
+
+/* Auth Card */
+.auth-card {
+    background: linear-gradient(135deg, #f0f7ff 0%, #ffffff 100%);
+    border: 1px solid rgba(0, 113, 227, 0.15);
+    border-radius: 18px;
+    padding: 28px 32px;
+    margin-bottom: 20px;
+    box-shadow: 0 4px 20px rgba(0, 113, 227, 0.07);
+}
+.auth-step {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 12px 16px;
+    border-radius: 10px;
+    background: #f9f9fb;
+    margin-bottom: 8px;
+    border: 1px solid rgba(60, 60, 67, 0.08);
+    font-size: 13px;
+    line-height: 1.5;
+}
+.auth-step-num {
+    background: #0071e3;
+    color: #ffffff;
+    border-radius: 50%;
+    width: 22px;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 700;
+    flex-shrink: 0;
+}
+
+/* Print Panel & Search Highlight */
+.print-panel {
+    background: linear-gradient(135deg, #f0fff8 0%, #ffffff 100%);
+    border: 1px solid rgba(52, 199, 89, 0.25);
+    border-radius: 13px;
+    padding: 16px 20px;
+    margin-top: 12px;
+}
+.search-result-name { font-weight: 600; color: #0071e3; }
+.search-highlight { background: #fff3cd; border-radius: 3px; padding: 0 2px; }
 
 /* ─── Reduced Motion (Accessibility) ─── */
 @media (prefers-reduced-motion: reduce) {
@@ -508,11 +636,13 @@ def inject_theme() -> None:
 
 def render_kpi_card(label: str, value: str, sub: str = "") -> str:
     """Return HTML markup for a compact KPI summary card."""
-    sub_html = f"<div class='qc-kpi-sub'>{sub}</div>" if sub else ""
+    esc_label = html.escape(str(label or ""), quote=True)
+    esc_value = html.escape(str(value or ""), quote=True)
+    sub_html = f"<div class='qc-kpi-sub'>{html.escape(str(sub), quote=True)}</div>" if sub else ""
     return (
         f"<div class='qc-kpi-card'>"
-        f"<div class='qc-kpi-label'>{label}</div>"
-        f"<div class='qc-kpi-value'>{value}</div>"
+        f"<div class='qc-kpi-label'>{esc_label}</div>"
+        f"<div class='qc-kpi-value'>{esc_value}</div>"
         f"{sub_html}"
         f"</div>"
     )

@@ -6,6 +6,8 @@ Offline Tests for Criteria Scanning, Semantic Reconciliation, Validation & Style
 """
 
 import ast
+import glob
+import io
 import json
 import os
 import tempfile
@@ -15,6 +17,8 @@ from collections import Counter
 from unittest.mock import patch
 
 from core import doc_processor
+from core.processing import hsnl_extractor, tcnl_reconciler, tcnl_scanner
+from core.processing.criteria_matcher import CriteriaMatcher
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -247,6 +251,161 @@ class TestStyleExamplesSortAndCacheSafety(unittest.TestCase):
                 doc_processor.invalidate_instruction_cache()
                 self.assertGreater(doc_processor._CACHE_GEN, prev_gen)
                 self.assertEqual(len(doc_processor._STYLE_EXAMPLES_CACHE), 0)
+
+
+class TestPhase2ArchitectureAndCriteriaMatcher(unittest.TestCase):
+    def test_ast_zero_circular_imports_and_zero_cross_ui_imports(self):
+        # Collect all modules in core/ and ui_modules/
+        modules: dict[str, str] = {}
+        for pkg in ("core", "ui_modules"):
+            pkg_root = os.path.join(ROOT_DIR, pkg)
+            for dirpath, _, files in os.walk(pkg_root):
+                for fn in files:
+                    if not fn.endswith(".py"):
+                        continue
+                    fpath = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(fpath, ROOT_DIR).replace(os.sep, "/")
+                    if fn == "__init__.py":
+                        mod_name = rel[:-len("/__init__.py")].replace("/", ".")
+                    else:
+                        mod_name = rel[:-3].replace("/", ".")
+                    modules[mod_name] = fpath
+
+        graph: dict[str, set[str]] = {m: set() for m in modules}
+        cross_ui_imports: list[tuple[str, str]] = []
+
+        for mod_name, fpath in modules.items():
+            with open(fpath, "r", encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=fpath)
+            for node in ast.walk(tree):
+                imported: list[str] = []
+                if isinstance(node, ast.Import):
+                    imported = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    if node.level > 0:
+                        parts = mod_name.split(".")
+                        base = parts[:-node.level] if node.level <= len(parts) else []
+                        imported = [".".join(base + [node.module])]
+                    else:
+                        imported = [node.module]
+                    for alias in node.names:
+                        cand = f"{imported[0]}.{alias.name}"
+                        if cand in modules:
+                            imported.append(cand)
+
+                for target in imported:
+                    if mod_name.startswith("ui_modules.") and target.startswith("ui_modules.") and target != mod_name:
+                        cross_ui_imports.append((mod_name, target))
+                    if target in graph and target != mod_name:
+                        graph[mod_name].add(target)
+
+        self.assertEqual(cross_ui_imports, [], f"Cross-UI imports found: {cross_ui_imports}")
+
+        # DFS cycle detection
+        WHITE, GRAY, BLACK = 0, 1, 2
+        color = {m: WHITE for m in graph}
+        cycles: list[list[str]] = []
+
+        def dfs(u: str, stack: list[str]):
+            color[u] = GRAY
+            stack.append(u)
+            for v in sorted(graph[u]):
+                if color[v] == GRAY:
+                    idx = stack.index(v)
+                    cycles.append(stack[idx:] + [v])
+                elif color[v] == WHITE:
+                    dfs(v, stack)
+            stack.pop()
+            color[u] = BLACK
+
+        for m in sorted(graph):
+            if color[m] == WHITE:
+                dfs(m, [])
+
+        self.assertEqual(cycles, [], f"Circular imports detected: {cycles}")
+
+    def test_doc_processor_shim_under_150_lines_and_decision_module_deleted(self):
+        shim_path = os.path.join(ROOT_DIR, "core", "doc_processor.py")
+        with open(shim_path, "r", encoding="utf-8") as f:
+            line_count = len(f.readlines())
+        self.assertLess(line_count, 150, f"core/doc_processor.py has {line_count} lines (must be < 150)")
+
+        self.assertFalse(
+            os.path.exists(os.path.join(ROOT_DIR, "core", "decision_module.py")),
+            "Dead core/decision_module.py must be deleted",
+        )
+
+        # Dead debug path and dead key removed from core/
+        for dirpath, _, files in os.walk(os.path.join(ROOT_DIR, "core")):
+            for fn in files:
+                if fn.endswith(".py"):
+                    fp = os.path.join(dirpath, fn)
+                    with open(fp, "r", encoding="utf-8") as f:
+                        src = f.read()
+                    self.assertNotIn("Phieu_KNNL_AI", src, f"Dead debug path in {fp}")
+                    self.assertNotIn("tong_chi_tieu_hoc", src, f"Dead key in {fp}")
+
+    def test_criteria_matcher_level_1_2_filter_ph_mapping_and_ion_preservation(self):
+        master = {
+            "do_pH": {"ten_hien_thi": "Độ pH / pH", "cap_do_phan_muc": 2},
+            "cot_sac_ky": {"ten_hien_thi": "Cột", "cap_do_phan_muc": 3},
+            "dinh_luong": {"ten_hien_thi": "Định lượng / Assay", "cap_do_phan_muc": 1},
+            "gioi_han_phosphate": {"ten_hien_thi": "Giới hạn Phosphate / Phosphates", "cap_do_phan_muc": 2},
+        }
+        matcher = CriteriaMatcher(master)
+
+        # 1. "ph" -> "do_pH" across match_id, match_to_master_id, match_to_master_tcnl
+        self.assertEqual(matcher.match_id("ph"), "do_pH")
+        self.assertEqual(matcher.match_id("pH"), "do_pH")
+        self.assertEqual(matcher.match_to_master_id("ph"), ("do_pH", "Độ pH / pH"))
+        self.assertEqual(matcher.match_to_master_tcnl("ph"), "Độ pH / pH")
+
+        # 2. Level-3 ("Cột", cap_do_phan_muc=3) excluded from matching
+        self.assertIsNone(matcher.match_id("Cột"))
+        self.assertEqual(matcher.match_to_master_id("Cột"), (None, None))
+        self.assertIsNone(matcher.match_to_master_tcnl("Cột"))
+
+        # 3. "Hàm lượng Kali" preserved (not collapsed into dinh_luong)
+        self.assertNotEqual(matcher.match_id("Hàm lượng Kali"), "dinh_luong")
+        self.assertNotEqual(matcher.match_to_master_id("Hàm lượng Kali")[0], "dinh_luong")
+        self.assertEqual(matcher.match_to_master_tcnl("Hàm lượng Kali"), "Hàm lượng Kali")
+
+        # 4. Whole-word guard: Phosphate doesn't match pH
+        self.assertEqual(matcher.match_id("Phosphate"), "gioi_han_phosphate")
+
+    def test_patch_doc_processor_call_ai_engine_intercepts_all_processing_submodules(self):
+        dummy_upload = type("U", (), {"name": "doc.txt", "seek": lambda s, p: None, "read": lambda s: b"Assay: 99%"})()
+
+        # 1. hsnl_extractor (via node_phase_1_scan_metadata)
+        with patch("core.doc_processor.call_ai_engine", return_value='{"Danh_sach_TEN_cac_chi_tieu": ["Định lượng"]}') as m1:
+            meta = hsnl_extractor.node_phase_1_scan_metadata([dummy_upload], "Google API", "gemini-3.8-flash", ["k"], [])
+        self.assertEqual(m1.call_count, 1)
+        self.assertEqual(meta["Danh_sach_TEN_cac_chi_tieu"], ["Định lượng"])
+
+        # 2. tcnl_scanner
+        with patch(
+            "core.doc_processor.call_ai_engine",
+            return_value='[{"ten_chi_tieu": "Tính chất", "gioi_han": "Bột trắng"}, {"ten_chi_tieu": "Định lượng", "gioi_han": "99,0% - 101,0%"}, {"ten_chi_tieu": "Độ pH", "gioi_han": "5,0 - 7,0"}]',
+        ) as m2:
+            scanned = tcnl_scanner.tcnl_scan_criteria_and_limits(
+                None, "COA", "Google API", "gemini-3.8-flash", ["k"], [],
+                files_data=[{"file_name": "a.txt", "mime_type": "text/plain", "data": "QQ=="}],
+                enable_second_pass_audit=False,
+            )
+        self.assertEqual(m2.call_count, 1)
+        self.assertEqual(len(scanned), 3)
+
+        # 3. tcnl_reconciler
+        with patch(
+            "core.doc_processor.call_ai_engine",
+            return_value='[{"ten_chi_tieu": "Độ pH", "gia_tri_theo_nguon": {"COA": "5.5"}, "danh_gia": "🟣 Chỉ có COA", "khuyen_nghi": "Giữ", "gioi_han_chot": "5.5", "status_code": "coa_only"}]',
+        ) as m3:
+            rec = tcnl_reconciler.tcnl_ai_semantic_reconciliation(
+                {"COA": [{"ten_chi_tieu": "Độ pH", "gioi_han": "5.5"}]},
+                "Google API", "gemini-3.8-flash", ["k"], [],
+            )
+        self.assertEqual(m3.call_count, 1)
+        self.assertEqual(len(rec), 1)
 
 
 if __name__ == "__main__":

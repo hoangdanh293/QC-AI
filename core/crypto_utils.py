@@ -1,88 +1,190 @@
 """
 Encryption utilities — internal module.
 Do not import this directly from UI code.
+Provides Windows DPAPI primitives for protecting the local Fernet DEK,
+Fernet symmetric encryption/decryption with `"dpapi:"` prefix,
+and a minimal one-way legacy `"enc:"` decryptor for seamless migration.
 """
-import hashlib
+from __future__ import annotations
+
 import base64
+import ctypes
+from ctypes import wintypes
+import hashlib
+import os
 from cryptography.fernet import Fernet, InvalidToken
 
-# ── Masks for salt reconstruction (stored here, fragments in separate files) ──
-_M1 = b'\x3a\x21\xe7\x8f\x4c\x19\x73\xa2\xbd\x96\x5f'
-_M2 = b'\x43\x02\x7e\xd8\x3b\x6c\xf4\x90\x17\xa3\x2e'
-_M3 = b'\x84\x5d\x09\xc8\xfe\x41\xb6\x73\x0e\x57'
-
-_RM1 = b'\x91\x43\x6e\x5a\xd7\x82\x0c\xbf\x25\x78\x39'
-_RM2 = b'\x14\xac\x2f\xd1\x6e\xfb\x07\x94\xc3\x28\xbe'
-_RM3 = b'\x51\xe7\x8a\x42\xc5\x30\xab\x17\xf8\x6d'
-
-_PBKDF2_ITERATIONS = 260_000
-
-
-def _get_salt() -> bytes:
-    from core._ui_defaults import _RENDER_PADDING
-    from core._fmt_helpers import _DISPLAY_SCALE
-    from core._cache_config import _CACHE_VERSION
-    p1 = bytes(a ^ b for a, b in zip(_RENDER_PADDING, _M1))
-    p2 = bytes(a ^ b for a, b in zip(_DISPLAY_SCALE, _M2))
-    p3 = bytes(a ^ b for a, b in zip(_CACHE_VERSION, _M3))
-    return p1 + p2 + p3
-
-
-def _get_recovery_salt() -> bytes:
-    from core._ui_defaults import _GRID_OFFSET
-    from core._fmt_helpers import _MARGIN_RATIO
-    from core._cache_config import _CACHE_POLICY
-    r1 = bytes(a ^ b for a, b in zip(_GRID_OFFSET, _RM1))
-    r2 = bytes(a ^ b for a, b in zip(_MARGIN_RATIO, _RM2))
-    r3 = bytes(a ^ b for a, b in zip(_CACHE_POLICY, _RM3))
-    return r1 + r2 + r3
-
-
-def derive_fernet_key(password: str) -> Fernet:
-    """Derive a Fernet key from master password via PBKDF2-HMAC-SHA256."""
-    salt = _get_salt()
-    raw = hashlib.pbkdf2_hmac(
-        'sha256',
-        password.encode('utf-8'),
-        salt,
-        _PBKDF2_ITERATIONS,
-        dklen=32
-    )
-    return Fernet(base64.urlsafe_b64encode(raw))
-
-
-def derive_recovery_fernet(recovery_passphrase: str) -> Fernet:
-    """Derive a Fernet key from recovery passphrase via PBKDF2-HMAC-SHA256."""
-    salt = _get_recovery_salt()
-    raw = hashlib.pbkdf2_hmac(
-        'sha256',
-        recovery_passphrase.encode('utf-8'),
-        salt,
-        _PBKDF2_ITERATIONS,
-        dklen=32
-    )
-    return Fernet(base64.urlsafe_b64encode(raw))
-
-
 _ENC_PREFIX = "enc:"
+_DPAPI_PREFIX = "dpapi:"
+CRYPTPROTECT_UI_FORBIDDEN = 0x01
+
+_LEGACY_PBKDF2_ITERATIONS = 260_000
+_LEGACY_SALT = b"\x7fJ\x9c1\xe5\x82\xb7\rV?\xa8\x1cm\xf3)\x84\xc1^\x07\xb9Nr8\x96\xd4\x0ba\xf7*\x8dS\xe9"
+_LEGACY_FERNET_CACHE: Fernet | None = None
 
 
-def encrypt_value(fernet: Fernet, plaintext: str) -> str:
-    """Encrypt a plaintext string. Returns prefixed ciphertext string."""
-    token = fernet.encrypt(plaintext.encode('utf-8'))
-    return _ENC_PREFIX + token.decode('utf-8')
+class DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+def _ensure_windows_dpapi():
+    if os.name != "nt" or not hasattr(ctypes, "windll"):
+        raise RuntimeError("Windows DPAPI is only supported on Windows (nt).")
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+
+    if not getattr(crypt32.CryptProtectData, "argtypes", None):
+        crypt32.CryptProtectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB),
+            wintypes.LPCWSTR,
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(DATA_BLOB),
+        ]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
+
+    if not getattr(crypt32.CryptUnprotectData, "argtypes", None):
+        crypt32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(DATA_BLOB),
+        ]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
+
+    if not getattr(kernel32.LocalFree, "argtypes", None):
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
+
+    return crypt32, kernel32
+
+
+def _make_blob(data: bytes) -> tuple[DATA_BLOB, ctypes.Array]:
+    if data:
+        buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    else:
+        buf = (ctypes.c_ubyte * 1)()
+    blob = DATA_BLOB(cbData=len(data), pbData=ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)))
+    return blob, buf
+
+
+def dpapi_protect(raw_bytes: bytes) -> bytes:
+    """Protect raw bytes using Windows DPAPI (current Windows user scope)."""
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise TypeError("raw_bytes must be bytes")
+    data = bytes(raw_bytes)
+    crypt32, kernel32 = _ensure_windows_dpapi()
+
+    in_blob, _buf = _make_blob(data)
+    out_blob = DATA_BLOB()
+    ok = crypt32.CryptProtectData(
+        ctypes.byref(in_blob),
+        "QC_AI_CPC1HN_DEK",
+        None,
+        None,
+        None,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(out_blob),
+    )
+    if not ok:
+        err_code = ctypes.get_last_error() or ctypes.windll.kernel32.GetLastError()
+        raise OSError(err_code, f"CryptProtectData failed (WinError {err_code})")
+    try:
+        if out_blob.cbData == 0:
+            return b""
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(out_blob.pbData)
+
+
+def dpapi_unprotect(blob_bytes: bytes) -> bytes:
+    """Unprotect Windows DPAPI-protected bytes for the current Windows user."""
+    if not isinstance(blob_bytes, (bytes, bytearray)):
+        raise TypeError("blob_bytes must be bytes")
+    data = bytes(blob_bytes)
+    if not data:
+        raise ValueError("DPAPI blob is empty")
+    crypt32, kernel32 = _ensure_windows_dpapi()
+
+    in_blob, _buf = _make_blob(data)
+    out_blob = DATA_BLOB()
+    ok = crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob),
+        None,
+        None,
+        None,
+        None,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(out_blob),
+    )
+    if not ok:
+        err_code = ctypes.get_last_error() or ctypes.windll.kernel32.GetLastError()
+        raise OSError(err_code, f"CryptUnprotectData failed (WinError {err_code})")
+    try:
+        if out_blob.cbData == 0:
+            return b""
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(out_blob.pbData)
+
+
+def _get_legacy_fernet() -> Fernet:
+    """Minimal self-contained legacy Fernet key for one-way migration from `enc:` only."""
+    global _LEGACY_FERNET_CACHE
+    if _LEGACY_FERNET_CACHE is None:
+        raw = hashlib.pbkdf2_hmac(
+            "sha256",
+            b"QC_AI_CPC1HN_STATIC_DEK_SECRET_KEY",
+            _LEGACY_SALT,
+            _LEGACY_PBKDF2_ITERATIONS,
+            dklen=32,
+        )
+        _LEGACY_FERNET_CACHE = Fernet(base64.urlsafe_b64encode(raw))
+    return _LEGACY_FERNET_CACHE
+
+
+def decrypt_legacy_enc_value(ciphertext: str) -> str | None:
+    """Decrypt legacy `enc:` ciphertext solely for one-way migration to DPAPI."""
+    if not isinstance(ciphertext, str) or not ciphertext.startswith(_ENC_PREFIX):
+        return None
+    try:
+        token = ciphertext[len(_ENC_PREFIX):].encode("utf-8")
+        return _get_legacy_fernet().decrypt(token).decode("utf-8")
+    except (InvalidToken, ValueError, UnicodeDecodeError):
+        return None
+
+
+def encrypt_value(fernet: Fernet, plaintext: str, prefix: str = _DPAPI_PREFIX) -> str:
+    """Encrypt a plaintext string. Returns prefixed ciphertext string (`dpapi:` by default)."""
+    token = fernet.encrypt(plaintext.encode("utf-8"))
+    return prefix + token.decode("utf-8")
 
 
 def decrypt_value(fernet: Fernet, ciphertext: str) -> str | None:
-    """Decrypt a ciphertext string. Returns plaintext or None on failure."""
+    """Decrypt a `dpapi:` or `enc:` ciphertext string. Returns plaintext or None on failure."""
+    if not isinstance(ciphertext, str):
+        return None
     try:
-        if not ciphertext.startswith(_ENC_PREFIX):
+        if ciphertext.startswith(_DPAPI_PREFIX):
+            token = ciphertext[len(_DPAPI_PREFIX):].encode("utf-8")
+        elif ciphertext.startswith(_ENC_PREFIX):
+            token = ciphertext[len(_ENC_PREFIX):].encode("utf-8")
+        else:
             return ciphertext  # already plaintext (migration path)
-        token = ciphertext[len(_ENC_PREFIX):].encode('utf-8')
-        return fernet.decrypt(token).decode('utf-8')
-    except (InvalidToken, Exception):
+        return fernet.decrypt(token).decode("utf-8")
+    except (InvalidToken, ValueError, UnicodeDecodeError):
         return None
 
 
 def is_encrypted(value: str) -> bool:
-    return isinstance(value, str) and value.startswith(_ENC_PREFIX)
+    return isinstance(value, str) and value.startswith((_ENC_PREFIX, _DPAPI_PREFIX))

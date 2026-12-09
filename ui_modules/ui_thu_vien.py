@@ -2,16 +2,12 @@ import streamlit as st
 import json
 import os
 import time
-import streamlit.components.v1 as components
+from core.custom_components import _drag_drop_reorder
 from core.doc_processor import invalidate_instruction_cache
 from core.key_manager import get_default_model_for_task
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
 METHOD_FILE = resolve_repo_path("method_library.json")
-
-_parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_component_dir = os.path.join(_parent_dir, "core", "drag_drop_component")
-_drag_drop_reorder = components.declare_component("drag_drop_reorder", path=_component_dir)
 
 
 def _safe_st_error(msg: str):
@@ -57,24 +53,6 @@ def render_thu_vien():
         st.session_state.editing_method_id = None
     if "method_dnd_key" not in st.session_state:
         st.session_state.method_dnd_key = 0
-        
-    st.markdown("""
-        <style>
-        button[kind="secondary"] {
-            background-color: #ffffff !important;
-            color: #1d1d1f !important;
-            border: 1px solid #d2d2d7 !important;
-            border-radius: 980px !important;
-            font-weight: 600 !important;
-            box-shadow: 0 1px 2px rgba(0,0,0,0.04) !important;
-        }
-        button[kind="secondary"]:hover {
-            background-color: #f5f5f7 !important;
-            border-color: #86868b !important;
-            transform: scale(0.98);
-        }
-        </style>
-    """, unsafe_allow_html=True)
 
     st.markdown("<h2 style='text-align: center; color: #0071e3 !important; font-weight: 600; letter-spacing: -0.02em;'>📚 Quản Lý Thư Viện Phương Pháp Cốt Lõi</h2>", unsafe_allow_html=True)
     st.markdown("<p style='text-align: center; margin-bottom: 30px;'>Công cụ dành cho QA/QC quản lý và dạy AI các khái niệm kiểm nghiệm mới.</p>", unsafe_allow_html=True)
@@ -178,7 +156,7 @@ def render_thu_vien():
                         ),
                         "mo_ta": st.column_config.TextColumn("Mô tả để AI hiểu*", width="large")
                     },
-                    use_container_width=True,
+                    width="stretch",
                     key=f"editor_{editing_id}"
                 )
                 btn_col1, _ = st.columns([1.5, 4.5])
@@ -360,7 +338,7 @@ def render_thu_vien():
                     ),
                     "mo_ta": st.column_config.TextColumn("Mô tả để AI hiểu*", width="large")
                 },
-                use_container_width=True,
+                width="stretch",
                 key="new_method_tags_editor"
             )
 

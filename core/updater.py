@@ -9,7 +9,7 @@ import datetime
 import email.utils
 import hashlib
 import io
-import json
+import logging
 import os
 import re
 import shutil
@@ -24,6 +24,9 @@ from typing import Callable
 import requests
 
 from core.storage import BASE_DIR, atomic_write_json, get_path_lock, safe_read_json
+from core.version import APP_VERSION
+
+logger = logging.getLogger(__name__)
 
 REPO_OWNER = "hoangdanh293"
 REPO_NAME = "QC-AI"
@@ -32,16 +35,19 @@ BRANCH = "main"
 VERSION_FILE = "app_version.json"
 GITHUB_TOKEN_FILE = "github_token.json"
 UPDATER_CACHE_FILE = "updater_cache.json"
+PENDING_PIP_FLAG_FILE = "pending_pip_install.flag"
 DEFAULT_CHECK_CACHE_TTL = 120
 
 # Files that must NEVER overwrite existing local machine files
 PROTECTED_EXACT = {
     "api_key.json",
+    "api_key.dpapi",
     "drive_token.json",
     "drive_config.json",
     "github_token.json",
     "app_version.json",
     "updater_cache.json",
+    "pending_pip_install.flag",
     "personal_style.json",
     "ui_cache.dat",
     "render_state.dat",
@@ -54,10 +60,12 @@ PROTECTED_EXACT = {
 # Local secret / OAuth / cache files that must NEVER be seeded from an incoming archive even if missing locally
 SECRET_NEVER_COPY_EXACT = {
     "api_key.json",
+    "api_key.dpapi",
     "drive_token.json",
     "drive_config.json",
     "github_token.json",
     "updater_cache.json",
+    "pending_pip_install.flag",
 }
 
 _SECRET_FILENAME_PREFIXES = (
@@ -84,6 +92,7 @@ RUNTIME_SKIP_IF_MISSING = {
     "streamlit_run.log",
     "restart.txt",
     "shutdown.txt",
+    "pending_pip_install.flag",
     "desktop.ini",
 }
 
@@ -113,6 +122,15 @@ def _file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
+def _copy_file_raw(src_path: str, dest_path: str) -> None:
+    """Copy raw bytes without relying on shutil.copy2 (keeps backup/rollback independent of copy2 mocks)."""
+    parent = os.path.dirname(dest_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(src_path, "rb") as src_f, open(dest_path, "wb") as dst_f:
+        shutil.copyfileobj(src_f, dst_f)
+
+
 def _atomic_write_json(path: str, data: object, indent: int = 2) -> None:
     """Atomically write JSON data via core.storage.atomic_write_json (no .bak churn)."""
     atomic_write_json(path, data, indent=indent, backup=False)
@@ -140,8 +158,8 @@ def _save_updater_cache(cache: dict, base_dir: str = BASE_DIR) -> None:
     path = os.path.join(base_dir, UPDATER_CACHE_FILE)
     try:
         _atomic_write_json(path, cache, indent=2)
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning("Failed saving updater cache %s: %s", path, exc)
 
 
 def _invalidate_updater_cache(base_dir: str = BASE_DIR) -> None:
@@ -149,8 +167,8 @@ def _invalidate_updater_cache(base_dir: str = BASE_DIR) -> None:
     if os.path.exists(path):
         try:
             os.remove(path)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("Failed removing updater cache %s: %s", path, exc)
 
 
 def load_github_token(base_dir: str = BASE_DIR) -> str:
@@ -185,8 +203,8 @@ def clear_github_token(base_dir: str = BASE_DIR) -> None:
     if os.path.exists(path):
         try:
             os.remove(path)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("Failed removing GitHub token %s: %s", path, exc)
     _invalidate_updater_cache(base_dir=base_dir)
 
 
@@ -243,7 +261,8 @@ def _read_git_head_info(base_dir: str) -> tuple[str, float]:
                                 return parts[0], max(mtimes)
             return "", max(mtimes)
         return head, max(mtimes)
-    except Exception:
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.debug("Unable to read git HEAD info under %s: %s", base_dir, exc)
         return "", 0.0
 
 
@@ -261,7 +280,8 @@ def get_local_version(base_dir: str = BASE_DIR) -> dict:
         if os.path.isfile(path):
             try:
                 app_ver_mtime = os.path.getmtime(path)
-            except OSError:
+            except OSError as exc:
+                logger.debug("Failed stat on %s: %s", path, exc)
                 app_ver_mtime = 0.0
             data, meta = safe_read_json(
                 path,
@@ -279,6 +299,7 @@ def get_local_version(base_dir: str = BASE_DIR) -> dict:
     git_sha, git_mtime = _read_git_head_info(base_dir)
     if git_sha and (not app_ver_sha or (git_mtime > app_ver_mtime and git_sha != app_ver_sha)):
         return {
+            "app_version": APP_VERSION,
             "commit_sha": git_sha,
             "commit_message": "Đang chạy từ mã nguồn Git",
             "commit_date": "",
@@ -286,10 +307,13 @@ def get_local_version(base_dir: str = BASE_DIR) -> dict:
         }
 
     if isinstance(app_ver, dict):
-        return app_ver
+        result = dict(app_ver)
+        result.setdefault("app_version", APP_VERSION)
+        return result
 
     if git_sha:
         return {
+            "app_version": APP_VERSION,
             "commit_sha": git_sha,
             "commit_message": "Đang chạy từ mã nguồn Git",
             "commit_date": "",
@@ -297,6 +321,7 @@ def get_local_version(base_dir: str = BASE_DIR) -> dict:
         }
 
     return {
+        "app_version": APP_VERSION,
         "commit_sha": "",
         "commit_message": "Chưa đồng bộ phiên bản từ GitHub",
         "commit_date": "",
@@ -454,16 +479,16 @@ def _extract_retry_after_seconds(headers: dict[str, str], now: float | None = No
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=datetime.timezone.utc)
                 return max(1, int(dt.timestamp() - cur_now))
-            except Exception:
-                pass
+            except (TypeError, ValueError, OverflowError) as exc:
+                logger.debug("Unable to parse Retry-After header %r: %s", retry_raw, exc)
 
     reset_raw = headers.get("x-ratelimit-reset", "").strip()
     if reset_raw:
         try:
             reset_ts = float(reset_raw)
             return max(1, int(reset_ts - cur_now))
-        except ValueError:
-            pass
+        except ValueError as exc:
+            logger.debug("Unable to parse X-RateLimit-Reset header %r: %s", reset_raw, exc)
     return 60
 
 
@@ -540,7 +565,8 @@ def _fetch_from_github_atom(timeout: int = 8) -> dict | None:
     }
     try:
         resp = requests.get(atom_url, headers=headers, timeout=timeout)
-    except requests.RequestException:
+    except requests.RequestException as exc:
+        logger.debug("GitHub Atom feed request failed: %s", exc)
         return None
 
     if getattr(resp, "status_code", 0) != 200:
@@ -552,7 +578,8 @@ def _fetch_from_github_atom(timeout: int = 8) -> dict | None:
 
     try:
         root = ET.fromstring(xml_text)
-    except ET.ParseError:
+    except ET.ParseError as exc:
+        logger.debug("GitHub Atom feed XML parse failed: %s", exc)
         return None
 
     first_entry = None
@@ -618,7 +645,8 @@ def _fetch_from_git_ls_remote(timeout: int = 8) -> dict | None:
             creationflags=_no_window_flags(),
             env=env,
         )
-    except Exception:
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("git ls-remote fallback failed: %s", exc)
         return None
 
     if getattr(proc, "returncode", 1) != 0:
@@ -830,7 +858,7 @@ def check_for_updates(
 
     try:
         data = resp.json()
-    except Exception as exc:
+    except (ValueError, TypeError) as exc:
         return _make_check_result(
             ok=False,
             local_sha=local_sha,
@@ -873,13 +901,15 @@ def check_for_updates(
 
 def _matches_secret_filename(base_name: str) -> bool:
     lower = base_name.lower()
+    if lower.endswith(".dpapi"):
+        return True
     if not lower.endswith(".json"):
         return False
     return any(lower.startswith(prefix) for prefix in _SECRET_FILENAME_PREFIXES)
 
 
 def _is_protected_file(rel_norm: str) -> bool:
-    if rel_norm in PROTECTED_EXACT:
+    if rel_norm in PROTECTED_EXACT or rel_norm.lower().endswith(".dpapi"):
         return True
     if rel_norm.startswith("drive/"):
         return True
@@ -887,7 +917,7 @@ def _is_protected_file(rel_norm: str) -> bool:
 
 
 def _is_never_copy_secret(rel_norm: str) -> bool:
-    if rel_norm in SECRET_NEVER_COPY_EXACT:
+    if rel_norm in SECRET_NEVER_COPY_EXACT or rel_norm.lower().endswith(".dpapi"):
         return True
     if rel_norm.startswith("drive/"):
         return True
@@ -922,6 +952,25 @@ def _is_safe_archive_member(raw_name: str, tmp_abs: str) -> bool:
         return False
 
 
+def _rollback_staged_changes(
+    backed_up_files: dict[str, str],
+    created_files: list[str],
+) -> None:
+    """Restore pre-update files from staging backup and delete newly created files."""
+    for dest_abs, bak_path in backed_up_files.items():
+        try:
+            _copy_file_raw(bak_path, dest_abs)
+        except OSError as exc:
+            logger.error("Rollback failed restoring %s from %s: %s", dest_abs, bak_path, exc)
+
+    for created_abs in reversed(created_files):
+        try:
+            if os.path.isfile(created_abs):
+                os.remove(created_abs)
+        except OSError as exc:
+            logger.error("Rollback failed removing newly created file %s: %s", created_abs, exc)
+
+
 def apply_update_from_archive_bytes(
     zip_bytes: bytes,
     remote_info: dict,
@@ -932,10 +981,11 @@ def apply_update_from_archive_bytes(
     """
     Extract a GitHub repository zip archive and apply updates safely:
     - Validate archive paths against zip-slip traversal
-    - Overwrite source code and templates
+    - Snapshot existing target files into a staging backup directory and roll back atomically on write OSError/PermissionError
     - Preserve protected local configs/keys and never seed missing secrets
     - Smart-merge JSON dictionary libraries and model_config.json
-    - Re-install requirements.txt if changed
+    - Record managed_files manifest in app_version.json
+    - Re-install requirements.txt if changed, writing pending_pip_install.flag under base_dir if pip fails
     """
     def _log(msg: str):
         if progress_cb:
@@ -943,6 +993,20 @@ def apply_update_from_archive_bytes(
 
     req_path = os.path.join(base_dir, "requirements.txt")
     old_req_hash = _file_sha256(req_path)
+    pending_flag_path = os.path.join(base_dir, PENDING_PIP_FLAG_FILE)
+
+    prev_version_data, prev_ver_meta = safe_read_json(
+        os.path.join(base_dir, VERSION_FILE),
+        default_factory=dict,
+        create_if_missing=False,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+    )
+    prev_managed_files: list[str] = []
+    if prev_ver_meta["ok"] and isinstance(prev_version_data.get("managed_files"), list):
+        prev_managed_files = [
+            str(p).replace("\\", "/") for p in prev_version_data["managed_files"] if isinstance(p, str)
+        ]
 
     updated_files = 0
     merged_files = 0
@@ -952,6 +1016,7 @@ def apply_update_from_archive_bytes(
     deps_warning = ""
 
     tmp_dir = tempfile.mkdtemp(prefix="qc_ai_upd_")
+    backup_dir = tempfile.mkdtemp(prefix="qc_ai_upd_bak_")
     try:
         _log("Đang giải nén gói cập nhật...")
         tmp_abs = os.path.abspath(tmp_dir)
@@ -989,7 +1054,9 @@ def apply_update_from_archive_bytes(
         roots = [d for d in entries if os.path.isdir(d)]
         src_root = roots[0] if len(roots) == 1 else tmp_dir
 
-        _log("Đang cập nhật mã nguồn và hợp nhất thư viện...")
+        # Pre-flight path containment validation and plan collection
+        planned_ops: list[tuple[str, str, str, str]] = []  # (kind, src_file, dest_file, rel_norm)
+        managed_files_set: set[str] = set()
         for root, _, files in os.walk(src_root):
             for fname in files:
                 src_file = os.path.join(root, fname)
@@ -1006,10 +1073,10 @@ def apply_update_from_archive_bytes(
                         return {
                             "ok": False,
                             "message": f"Đường dẫn đích nằm ngoài thư mục ứng dụng: {rel_norm}",
-                            "updated_files": updated_files,
-                            "merged_files": merged_files,
-                            "merged_new_keys": merged_new_keys,
-                            "skipped_protected": skipped_protected,
+                            "updated_files": 0,
+                            "merged_files": 0,
+                            "merged_new_keys": 0,
+                            "skipped_protected": 0,
                             "deps_installed": False,
                             "deps_warning": "",
                             "remote_sha": remote_info.get("remote_sha", ""),
@@ -1018,10 +1085,10 @@ def apply_update_from_archive_bytes(
                     return {
                         "ok": False,
                         "message": f"Đường dẫn đích không hợp lệ: {rel_norm}",
-                        "updated_files": updated_files,
-                        "merged_files": merged_files,
-                        "merged_new_keys": merged_new_keys,
-                        "skipped_protected": skipped_protected,
+                        "updated_files": 0,
+                        "merged_files": 0,
+                        "merged_new_keys": 0,
+                        "skipped_protected": 0,
                         "deps_installed": False,
                         "deps_warning": "",
                         "remote_sha": remote_info.get("remote_sha", ""),
@@ -1034,29 +1101,103 @@ def apply_update_from_archive_bytes(
                         or _is_never_copy_secret(rel_norm)
                     ):
                         skipped_protected += 1
-                        continue
-                    os.makedirs(os.path.dirname(dest_file), exist_ok=True)
-                    shutil.copy2(src_file, dest_file)
-                    updated_files += 1
+                    else:
+                        planned_ops.append(("copy", src_file, dest_abs, rel_norm))
                     continue
 
                 if rel_norm in SMART_MERGE_DICT_JSON:
-                    changed, added = smart_merge_dict_json(dest_file, src_file)
-                    if changed:
-                        merged_files += 1
-                        merged_new_keys += added
+                    planned_ops.append(("merge_dict", src_file, dest_abs, rel_norm))
                     continue
 
                 if rel_norm == MODEL_CONFIG_FILE:
-                    changed, added = smart_merge_model_config(dest_file, src_file)
-                    if changed:
-                        merged_files += 1
-                        merged_new_keys += added
+                    planned_ops.append(("merge_model", src_file, dest_abs, rel_norm))
                     continue
 
-                os.makedirs(os.path.dirname(dest_file), exist_ok=True)
-                shutil.copy2(src_file, dest_file)
-                updated_files += 1
+                managed_files_set.add(rel_norm)
+                planned_ops.append(("copy", src_file, dest_abs, rel_norm))
+
+        # Stale managed files from previous manifest that are no longer in archive
+        stale_managed_targets: list[tuple[str, str]] = []
+        for old_rel in prev_managed_files:
+            if (
+                old_rel not in managed_files_set
+                and not _is_ignored_path(old_rel)
+                and not _is_protected_file(old_rel)
+                and not _is_never_copy_secret(old_rel)
+                and old_rel not in SMART_MERGE_DICT_JSON
+                and old_rel != MODEL_CONFIG_FILE
+            ):
+                old_dest_abs = os.path.abspath(_abs_path(base_dir, old_rel))
+                try:
+                    if os.path.commonpath([base_abs, old_dest_abs]) == base_abs and os.path.isfile(old_dest_abs):
+                        stale_managed_targets.append((old_dest_abs, old_rel))
+                except ValueError as exc:
+                    logger.debug("Skipping invalid stale manifest path %r: %s", old_rel, exc)
+
+        # Stage backups of all existing targets before mutating base_dir
+        backed_up_files: dict[str, str] = {}
+        created_files: list[str] = []
+        pre_existing_targets: set[str] = set()
+
+        for _kind, _src_file, dest_abs, rel_norm in planned_ops:
+            if os.path.isfile(dest_abs):
+                pre_existing_targets.add(dest_abs)
+                if dest_abs not in backed_up_files:
+                    bak_path = os.path.join(backup_dir, *rel_norm.split("/"))
+                    _copy_file_raw(dest_abs, bak_path)
+                    backed_up_files[dest_abs] = bak_path
+
+        for old_dest_abs, old_rel in stale_managed_targets:
+            if old_dest_abs not in backed_up_files and os.path.isfile(old_dest_abs):
+                bak_path = os.path.join(backup_dir, *old_rel.split("/"))
+                _copy_file_raw(old_dest_abs, bak_path)
+                backed_up_files[old_dest_abs] = bak_path
+
+        _log("Đang cập nhật mã nguồn và hợp nhất thư viện...")
+        try:
+            for kind, src_file, dest_abs, _rel_norm in planned_ops:
+                if kind == "merge_dict":
+                    existed_before = dest_abs in pre_existing_targets
+                    changed, added = smart_merge_dict_json(dest_abs, src_file)
+                    if changed:
+                        if not existed_before:
+                            created_files.append(dest_abs)
+                        merged_files += 1
+                        merged_new_keys += added
+                elif kind == "merge_model":
+                    existed_before = dest_abs in pre_existing_targets
+                    changed, added = smart_merge_model_config(dest_abs, src_file)
+                    if changed:
+                        if not existed_before:
+                            created_files.append(dest_abs)
+                        merged_files += 1
+                        merged_new_keys += added
+                else:
+                    existed_before = dest_abs in pre_existing_targets
+                    os.makedirs(os.path.dirname(dest_abs), exist_ok=True)
+                    shutil.copy2(src_file, dest_abs)
+                    if not existed_before:
+                        created_files.append(dest_abs)
+                    updated_files += 1
+
+            for old_dest_abs, _old_rel in stale_managed_targets:
+                if os.path.isfile(old_dest_abs):
+                    os.remove(old_dest_abs)
+        except (PermissionError, OSError) as exc:
+            logger.error("Update write failed (%s); rolling back staged backup.", exc)
+            _rollback_staged_changes(backed_up_files, created_files)
+            return {
+                "ok": False,
+                "rolled_back": True,
+                "message": f"Cập nhật thất bại do lỗi ghi tệp ({exc}). Đã khôi phục nguyên trạng hệ thống.",
+                "updated_files": 0,
+                "merged_files": 0,
+                "merged_new_keys": 0,
+                "skipped_protected": skipped_protected,
+                "deps_installed": False,
+                "deps_warning": "",
+                "remote_sha": remote_info.get("remote_sha", ""),
+            }
 
         new_req_hash = _file_sha256(req_path)
         if install_deps and os.path.exists(req_path) and new_req_hash != old_req_hash:
@@ -1069,20 +1210,42 @@ def apply_update_from_archive_bytes(
                 creationflags=_no_window_flags(),
             )
             deps_installed = proc.returncode == 0
-            if proc.returncode != 0:
+            if proc.returncode == 0:
+                if os.path.exists(pending_flag_path):
+                    try:
+                        os.remove(pending_flag_path)
+                    except OSError as rm_exc:
+                        logger.warning("Failed removing %s: %s", pending_flag_path, rm_exc)
+            else:
                 err_tail = (getattr(proc, "stderr", "") or "").strip().splitlines()
                 detail = f" ({err_tail[-1]})" if err_tail else ""
+                try:
+                    _atomic_write_json(
+                        pending_flag_path,
+                        {
+                            "req_hash": new_req_hash,
+                            "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                            "returncode": proc.returncode,
+                            "detail": err_tail[-1] if err_tail else "",
+                        },
+                        indent=2,
+                    )
+                except OSError as flag_exc:
+                    logger.warning("Failed writing %s: %s", pending_flag_path, flag_exc)
+                logger.warning("pip install failed with code %s%s; flagged pending_pip_install.flag", proc.returncode, detail)
                 deps_warning = (
                     f"Cài đặt thư viện từ requirements.txt gặp lỗi (mã {proc.returncode}){detail}. "
-                    "Vui lòng chạy `pip install -r requirements.txt` thủ công nếu cần."
+                    "Đã tạo cờ pending_pip_install.flag để tự động cài đặt lại trước khi khởi động lại ứng dụng."
                 )
 
         version_payload = {
+            "app_version": APP_VERSION,
             "commit_sha": remote_info.get("remote_sha", ""),
             "commit_message": remote_info.get("commit_message", ""),
             "commit_date": remote_info.get("commit_date", ""),
             "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "req_hash": new_req_hash,
+            "managed_files": sorted(managed_files_set),
         }
         _save_local_version(version_payload, base_dir=base_dir)
 
@@ -1099,6 +1262,7 @@ def apply_update_from_archive_bytes(
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def apply_update(
@@ -1213,8 +1377,8 @@ def trigger_restart(base_dir: str = BASE_DIR) -> None:
             if tmp_path and os.path.exists(tmp_path):
                 try:
                     os.remove(tmp_path)
-                except OSError:
-                    pass
+                except OSError as rm_exc:
+                    logger.debug("Failed cleaning temp restart file %s: %s", tmp_path, rm_exc)
             raise
 
 

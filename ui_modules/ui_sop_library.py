@@ -1,15 +1,10 @@
 import streamlit as st
-import json
 import os
 import time
 from core.ai_handler import translate_text_to_bilingual
+from core.custom_components import _drag_drop_reorder
 from core.key_manager import load_model_config
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
-import streamlit.components.v1 as components
-
-_parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_component_dir = os.path.join(_parent_dir, "core", "drag_drop_component")
-_drag_drop_reorder = components.declare_component("drag_drop_reorder", path=_component_dir)
 
 
 # Callbacks for SOP library translation to avoid StreamlitAPIException
@@ -106,24 +101,6 @@ def render_sop_library():
         st.session_state.editing_sop_id = None
     if "sop_dnd_key" not in st.session_state:
         st.session_state.sop_dnd_key = 0
-
-    st.markdown("""
-        <style>
-        button[kind="secondary"] {
-            background-color: #ffffff !important;
-            color: #1d1d1f !important;
-            border: 1px solid #d2d2d7 !important;
-            border-radius: 980px !important;
-            font-weight: 600 !important;
-            box-shadow: 0 1px 2px rgba(0,0,0,0.04) !important;
-        }
-        button[kind="secondary"]:hover {
-            background-color: #f5f5f7 !important;
-            border-color: #86868b !important;
-            transform: scale(0.98);
-        }
-        </style>
-    """, unsafe_allow_html=True)
 
     st.markdown("<h2 style='text-align: center; color: #0071e3 !important; font-weight: 600; letter-spacing: -0.02em;'>📚 Quản Lý Thư Viện Mẫu</h2>", unsafe_allow_html=True)
     st.markdown("<p style='text-align: center; margin-bottom: 30px;'>Lưu trữ các phương pháp kiểm nghiệm mẫu (SOP) thay thế hoặc chi tiết hóa chỉ tiêu.</p>", unsafe_allow_html=True)

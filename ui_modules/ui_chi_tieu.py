@@ -2,14 +2,10 @@ import streamlit as st
 import json
 import os
 import time
-import streamlit.components.v1 as components
+from core.custom_components import _drag_drop_reorder
 from core.doc_processor import invalidate_instruction_cache
 from core.key_manager import get_default_model_for_task
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
-
-_parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_component_dir = os.path.join(_parent_dir, "core", "drag_drop_component")
-_drag_drop_reorder = components.declare_component("drag_drop_reorder", path=_component_dir)
 
 
 CRITERIA_FILE = resolve_repo_path("criteria_master.json")
@@ -230,24 +226,6 @@ def render_chi_tieu():
         st.session_state.editing_criteria_id = None
     if "criteria_dnd_key" not in st.session_state:
         st.session_state.criteria_dnd_key = 0
-        
-    st.markdown("""
-        <style>
-        button[kind="secondary"] {
-            background-color: #ffffff !important;
-            color: #1d1d1f !important;
-            border: 1px solid #d2d2d7 !important;
-            border-radius: 980px !important;
-            font-weight: 600 !important;
-            box-shadow: 0 1px 2px rgba(0,0,0,0.04) !important;
-        }
-        button[kind="secondary"]:hover {
-            background-color: #f5f5f7 !important;
-            border-color: #86868b !important;
-            transform: scale(0.98);
-        }
-        </style>
-    """, unsafe_allow_html=True)
 
     st.markdown("<h2 style='text-align: center; color: #0071e3 !important; font-weight: 600; letter-spacing: -0.02em;'>📝 Quản Lý Chỉ Tiêu Và Thuật Ngữ</h2>", unsafe_allow_html=True)
     st.markdown("<p style='text-align: center; margin-bottom: 30px;'>Cấu hình Tiêu chuẩn, Lệnh AI trích xuất và liên kết Phương pháp kiểm nghiệm.</p>", unsafe_allow_html=True)
@@ -403,7 +381,7 @@ def render_chi_tieu():
                         "van_ban_goc": st.column_config.TextColumn("Văn bản gốc (Tiếng Anh / Tiếng Việt)", width="large"),
                         "ket_qua_mong_muon": st.column_config.TextColumn("Nội dung mong muốn xuất ra (Dòng chốt)", width="large")
                     },
-                    use_container_width=True,
+                    width="stretch",
                     key=f"examples_editor_{editing_id}"
                 )
 
@@ -674,7 +652,7 @@ def render_chi_tieu():
                     "van_ban_goc": st.column_config.TextColumn("Văn bản gốc (Tiếng Anh / Tiếng Việt)", width="large"),
                     "ket_qua_mong_muon": st.column_config.TextColumn("Nội dung mong muốn xuất ra (Dòng chốt)", width="large")
                 },
-                use_container_width=True,
+                width="stretch",
                 key="examples_editor_add"
             )
 

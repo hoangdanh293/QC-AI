@@ -6,6 +6,7 @@ Offline Tests for core/ai_handler.py (Milestone 1.12: AI-003, AI-005, AI-006, AI
 
 import base64
 import inspect
+import re
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,6 +15,7 @@ import fitz
 from google.genai import types
 
 from core import ai_handler
+from core.processing import prompt_builders
 
 
 class TestAIHandlerContracts(unittest.TestCase):
@@ -226,6 +228,299 @@ class TestAIHandlerContracts(unittest.TestCase):
 
         self.assertEqual(out, '{"done": true}')
         self.assertEqual(len(calls), 3)
+
+
+class TestPhase2FilesApiAndContextCaching(unittest.TestCase):
+    def setUp(self):
+        ai_handler.clear_ai_caches()
+
+    def tearDown(self):
+        ai_handler.clear_ai_caches()
+
+    def _dummy_pdf_files(self, content: bytes = b"%PDF-1.4\ndummy_content"):
+        return [
+            {
+                "file_name": "monograph.pdf",
+                "mime_type": "application/pdf",
+                "data": base64.b64encode(content).decode("ascii"),
+            }
+        ]
+
+    def test_files_api_cache_hit_and_key_rotation_reupload_and_404_fallback(self):
+        upload_calls = []
+        gen_calls = []
+
+        class FakeFiles:
+            def upload(self, file, config):
+                idx = len(upload_calls) + 1
+                upload_calls.append((file.read(), config.mime_type))
+                return SimpleNamespace(
+                    uri=f"https://generativelanguage.googleapis.com/v1beta/files/f_{idx}",
+                    name=f"files/f_{idx}",
+                    state="ACTIVE",
+                )
+
+        class FakeModels:
+            def generate_content(self, model, contents, config):
+                gen_calls.append(contents)
+                return SimpleNamespace(text='{"ok": true}', candidates=[])
+
+        fake_client = SimpleNamespace(files=FakeFiles(), models=FakeModels(), caches=MagicMock())
+        files = self._dummy_pdf_files(b"%PDF-1.4\nsample_bytes_for_files_cache")
+
+        # 1. First call uploads via Files API -> Part.from_uri; second call with same key hits cache
+        with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_A"]), \
+             patch("core.ai_handler._build_google_client", return_value=fake_client):
+            r1 = ai_handler.call_ai_engine("sys", "usr1", "Google API", "gemini-3.8-flash", is_json=True, files=files)
+            r2 = ai_handler.call_ai_engine("sys", "usr2", "Google API", "gemini-3.8-flash", is_json=True, files=files)
+
+        self.assertEqual(r1, '{"ok": true}')
+        self.assertEqual(r2, '{"ok": true}')
+        self.assertEqual(len(upload_calls), 1, "Second call with same file+key must hit Files API cache")
+        self.assertEqual(gen_calls[0][0].file_data.file_uri, "https://generativelanguage.googleapis.com/v1beta/files/f_1")
+        self.assertEqual(gen_calls[1][0].file_data.file_uri, "https://generativelanguage.googleapis.com/v1beta/files/f_1")
+
+        # 2. Key rotation (KEY_B) must re-upload for the new api_key_hash
+        with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_B"]), \
+             patch("core.ai_handler._build_google_client", return_value=fake_client):
+            r3 = ai_handler.call_ai_engine("sys", "usr3", "Google API", "gemini-3.8-flash", is_json=True, files=files)
+        self.assertEqual(r3, '{"ok": true}')
+        self.assertEqual(len(upload_calls), 2, "Key rotation must re-upload to Files API for new key")
+        self.assertEqual(gen_calls[2][0].file_data.file_uri, "https://generativelanguage.googleapis.com/v1beta/files/f_2")
+
+        # 3. 404 stale file URI error -> evicts, re-uploads, and if still failing falls back to Part.from_bytes
+        class Stale404Models:
+            def __init__(self):
+                self.attempts = []
+
+            def generate_content(self, model, contents, config):
+                first_part = contents[0]
+                self.attempts.append(first_part)
+                if getattr(first_part, "file_data", None) is not None:
+                    raise RuntimeError("404 NOT_FOUND: File files/f_2 not found")
+                return SimpleNamespace(text='{"recovered": "inline_bytes"}', candidates=[])
+
+        stale_models = Stale404Models()
+        stale_client = SimpleNamespace(files=FakeFiles(), models=stale_models, caches=MagicMock())
+        with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_B"]), \
+             patch("core.ai_handler._build_google_client", return_value=stale_client):
+            r4 = ai_handler.call_ai_engine("sys", "usr4", "Google API", "gemini-3.8-flash", is_json=True, files=files)
+
+        self.assertEqual(r4, '{"recovered": "inline_bytes"}')
+        # Attempt 1 used cached URI, attempt 2 re-uploaded URI (404), attempt 3 fell back to inline Part.from_bytes
+        self.assertIsNotNone(stale_models.attempts[-1].inline_data)
+        self.assertEqual(stale_models.attempts[-1].inline_data.data, b"%PDF-1.4\nsample_bytes_for_files_cache")
+
+    def test_gemma_bypasses_files_api_and_context_caching(self):
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = SimpleNamespace(text='{"ok": 1}', candidates=[])
+        long_static = "S" * (ai_handler.MIN_CACHE_CHARS + 500)
+        sys_prompt = f"{long_static}{prompt_builders.STATIC_PROMPT_BOUNDARY}DYNAMIC_TAIL"
+        files = self._dummy_pdf_files()
+
+        with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_GEMMA"]), \
+             patch("core.ai_handler._build_google_client", return_value=mock_client):
+            out = ai_handler.call_ai_engine(
+                sys_prompt, "USER_MSG", "Google API", "gemma-4-31b-it", is_json=True, files=files
+            )
+
+        self.assertEqual(out, '{"ok": 1}')
+        mock_client.files.upload.assert_not_called()
+        mock_client.caches.create.assert_not_called()
+        call_kwargs = mock_client.models.generate_content.call_args.kwargs
+        self.assertIsNotNone(call_kwargs["contents"][0].inline_data)
+        self.assertEqual(call_kwargs["config"].system_instruction, sys_prompt)
+        self.assertIsNone(call_kwargs["config"].cached_content)
+
+    def test_explicit_context_caching_omits_system_instruction_and_prepends_dynamic_tail(self):
+        create_calls = []
+        gen_configs = []
+        gen_contents = []
+
+        class FakeCaches:
+            def create(self, model, config):
+                create_calls.append((model, config))
+                return SimpleNamespace(name="cachedContents/cache_abc123")
+
+        class FakeModels:
+            def generate_content(self, model, contents, config):
+                gen_contents.append(contents)
+                gen_configs.append(config)
+                return SimpleNamespace(text='{"cached": true}', candidates=[])
+
+        fake_client = SimpleNamespace(caches=FakeCaches(), models=FakeModels(), files=MagicMock())
+        static_prefix = "STATIC_RULE_BLOCK " * 300  # > MIN_CACHE_CHARS (4096)
+        self.assertGreaterEqual(len(static_prefix), ai_handler.MIN_CACHE_CHARS)
+        sys_prompt = f"{static_prefix}{prompt_builders.STATIC_PROMPT_BOUNDARY}DYNAMIC_RULES_HERE"
+
+        with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_C"]), \
+             patch("core.ai_handler._build_google_client", return_value=fake_client):
+            out1 = ai_handler.call_ai_engine(sys_prompt, "USER_PROMPT_1", "Google API", "gemini-3.8-flash", is_json=True)
+            out2 = ai_handler.call_ai_engine(sys_prompt, "USER_PROMPT_2", "Google API", "gemini-3.8-flash", is_json=True)
+
+        self.assertEqual(out1, '{"cached": true}')
+        self.assertEqual(out2, '{"cached": true}')
+        self.assertEqual(len(create_calls), 1, "Second call with same static prefix + model + key must reuse cache")
+        self.assertEqual(create_calls[0][1].ttl, "600s")
+        self.assertEqual(create_calls[0][1].system_instruction, static_prefix)
+
+        # google-genai==2.7.0 rule: cached_content set AND system_instruction omitted; dynamic_tail prepended
+        self.assertEqual(gen_configs[0].cached_content, "cachedContents/cache_abc123")
+        self.assertIsNone(gen_configs[0].system_instruction)
+        self.assertIn("DYNAMIC_RULES_HERE", gen_contents[0])
+        self.assertIn("USER_PROMPT_1", gen_contents[0])
+        self.assertLess(gen_contents[0].index("DYNAMIC_RULES_HERE"), gen_contents[0].index("USER_PROMPT_1"))
+
+    def test_explicit_context_cache_invalid_argument_and_short_prompt_and_mock_guards(self):
+        # 1. INVALID_ARGUMENT / min-token error falls back safely to standard system_instruction
+        gen_configs = []
+
+        class FailingCaches:
+            def __init__(self):
+                self.calls = 0
+
+            def create(self, model, config):
+                self.calls += 1
+                raise RuntimeError("400 INVALID_ARGUMENT: Cached content is too small (minimum 1024 tokens)")
+
+        class FakeModels:
+            def generate_content(self, model, contents, config):
+                gen_configs.append(config)
+                return SimpleNamespace(text='{"fallback": true}', candidates=[])
+
+        caches_obj = FailingCaches()
+        fake_client = SimpleNamespace(caches=caches_obj, models=FakeModels(), files=MagicMock())
+        static_prefix = "X" * (ai_handler.MIN_CACHE_CHARS + 100)
+        sys_prompt = f"{static_prefix}{prompt_builders.STATIC_PROMPT_BOUNDARY}DYN"
+
+        with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_D"]), \
+             patch("core.ai_handler._build_google_client", return_value=fake_client):
+            out1 = ai_handler.call_ai_engine(sys_prompt, "U1", "Google API", "gemini-3.8-flash", is_json=True)
+            out2 = ai_handler.call_ai_engine(sys_prompt, "U2", "Google API", "gemini-3.8-flash", is_json=True)
+
+        self.assertEqual(out1, '{"fallback": true}')
+        self.assertEqual(out2, '{"fallback": true}')
+        # Deterministic ineligibility cached after first INVALID_ARGUMENT
+        self.assertEqual(caches_obj.calls, 1)
+        self.assertIsNone(gen_configs[0].cached_content)
+        self.assertEqual(gen_configs[0].system_instruction, sys_prompt)
+
+        # 2. Short prompt (< MIN_CACHE_CHARS) + MagicMock client never triggers caches.create or non-str cached_content
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = SimpleNamespace(text='{"short": 1}', candidates=[])
+        with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_E"]), \
+             patch("core.ai_handler._build_google_client", return_value=mock_client):
+            ai_handler.call_ai_engine("short sys", "usr", "Google API", "gemini-3.8-flash", is_json=True)
+        mock_client.caches.create.assert_not_called()
+
+        # Even if _get_or_create_context_cache receives a MagicMock caches.create returning MagicMock.name, non-str is ignored
+        name_val, _ = ai_handler._get_or_create_context_cache(
+            mock_client, "gemini-3.8-flash", "gemini-3.8-flash", "A" * 5000, "hash_mock"
+        )
+        self.assertIsNone(name_val)
+
+    def test_prompt_builders_folic_acid_removed_duplicate_5_fixed_and_static_boundary(self):
+        guidelines = prompt_builders.SOP_FORMATTING_GUIDELINES
+        self.assertNotIn("folic acid", guidelines.lower())
+        self.assertNotIn("folic acid", prompt_builders._STATIC_SOP_SYSTEM_PREFIX.lower())
+
+        five_headings = [
+            ln.strip() for ln in guidelines.splitlines() if re.match(r"^\s*5\.\s+", ln)
+        ]
+        self.assertEqual(len(five_headings), 1, f"Duplicate '5.' headings found: {five_headings}")
+
+        # Verify static prefix ordering + STATIC_PROMPT_BOUNDARY in prompt builders
+        deep_p = prompt_builders.build_deep_extract_prompt("crit", "", "", "", "", bilingual=True)
+        self.assertIn(prompt_builders.STATIC_PROMPT_BOUNDARY, deep_p)
+        self.assertTrue(deep_p.startswith(prompt_builders._STATIC_SOP_SYSTEM_PREFIX))
+
+        scan_p = prompt_builders.build_tcnl_scan_prompt("COA", False, "gemini-3.8-flash")
+        self.assertIn(prompt_builders.STATIC_PROMPT_BOUNDARY, scan_p)
+        self.assertTrue(scan_p.startswith(prompt_builders._STATIC_TCNL_SCAN_PREFIX))
+
+        rec_p = prompt_builders.build_reconciliation_prompt(True)
+        self.assertIn(prompt_builders.STATIC_PROMPT_BOUNDARY, rec_p)
+        self.assertTrue(rec_p.startswith(prompt_builders._STATIC_RECONCILIATION_PREFIX))
+
+    def test_stream_context_caching_stale_404_403_recovery_and_gemma_bypass(self):
+        static_prefix = "STATIC_STREAM_RULE " * 300
+        dynamic_tail = "STREAM_DYNAMIC_TAIL"
+        sys_prompt = f"{static_prefix}{prompt_builders.STATIC_PROMPT_BOUNDARY}{dynamic_tail}"
+
+        # 1. Stream uses cached_content, omits system_instruction, prepends dynamic_tail
+        create_calls = []
+        stream_calls = []
+
+        class FakeCaches:
+            def __init__(self):
+                self.n = 0
+
+            def create(self, model, config):
+                self.n += 1
+                create_calls.append((model, config))
+                return SimpleNamespace(name=f"cachedContents/stream_{self.n}")
+
+        class FakeModels:
+            def generate_content_stream(self, model, contents, config):
+                stream_calls.append((contents, config))
+                return iter([SimpleNamespace(text="part1 ", candidates=[]), SimpleNamespace(text="part2", candidates=[])])
+
+        fake_client = SimpleNamespace(caches=FakeCaches(), models=FakeModels(), files=MagicMock())
+        with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_S1"]), \
+             patch("core.ai_handler._build_google_client", return_value=fake_client):
+            out = "".join(
+                ai_handler.call_ai_engine_stream(
+                    sys_prompt, "USER_STREAM", "Google API", "gemini-3.8-flash", is_json=True
+                )
+            )
+        self.assertEqual(out, "part1 part2")
+        self.assertEqual(len(create_calls), 1)
+        self.assertEqual(create_calls[0][1].system_instruction, static_prefix)
+        self.assertEqual(stream_calls[0][1].cached_content, "cachedContents/stream_1")
+        self.assertIsNone(stream_calls[0][1].system_instruction)
+        self.assertIn(dynamic_tail, stream_calls[0][0])
+        self.assertIn("USER_STREAM", stream_calls[0][0])
+
+        # 2. Stale 404 / 403 mid-call evicts cache & recovers cleanly without failing request
+        for err_msg in ("404 NOT_FOUND: cachedContents/stale", "403 PERMISSION_DENIED: cache expired"):
+            ai_handler.clear_ai_caches()
+
+            class StaleStreamModels:
+                def __init__(self):
+                    self.attempts = []
+
+                def generate_content_stream(self, model, contents, config):
+                    self.attempts.append(config.cached_content)
+                    if config.cached_content is not None:
+                        raise RuntimeError(err_msg)
+                    return iter([SimpleNamespace(text="recovered", candidates=[])])
+
+            stale_models = StaleStreamModels()
+            stale_client = SimpleNamespace(caches=FakeCaches(), models=stale_models, files=MagicMock())
+            with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_S2"]), \
+                 patch("core.ai_handler._build_google_client", return_value=stale_client):
+                rec = "".join(
+                    ai_handler.call_ai_engine_stream(
+                        sys_prompt, "U_REC", "Google API", "gemini-3.8-flash", is_json=True
+                    )
+                )
+            self.assertEqual(rec, "recovered")
+            self.assertEqual(stale_models.attempts, ["cachedContents/stream_1", None])
+            self.assertEqual(len(ai_handler._CONTEXT_CACHE), 0)
+
+        # 3. Gemma stream bypasses files.upload and caches.create
+        mock_gemma = MagicMock()
+        mock_gemma.models.generate_content_stream.return_value = iter([SimpleNamespace(text="gemma_ok", candidates=[])])
+        with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_SG"]), \
+             patch("core.ai_handler._build_google_client", return_value=mock_gemma):
+            g_out = "".join(
+                ai_handler.call_ai_engine_stream(
+                    sys_prompt, "U_GEM", "Google API", "gemma-4-31b-it", files=self._dummy_pdf_files()
+                )
+            )
+        self.assertEqual(g_out, "gemma_ok")
+        mock_gemma.files.upload.assert_not_called()
+        mock_gemma.caches.create.assert_not_called()
 
 
 if __name__ == "__main__":

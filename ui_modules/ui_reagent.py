@@ -1,7 +1,5 @@
 import streamlit as st
-import streamlit.components.v1 as components
 import html
-import json
 import os
 import time
 import re
@@ -9,13 +7,10 @@ import io
 import csv
 from datetime import datetime
 from core.ai_handler import call_ai_engine
+from core.custom_components import paste_image
 from core.key_manager import load_model_config, get_default_model_for_task
 from core.doc_processor import prepare_file_for_ai, safe_json_loads as _core_safe_json_loads
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
-
-_parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_paste_component_dir = os.path.join(_parent_dir, "core", "paste_image_component")
-paste_image = components.declare_component("paste_image_v4", path=_paste_component_dir)
 
 REAGENT_FILE = resolve_repo_path("reagent_library.json")
 PAGE_SIZE = 10
@@ -299,45 +294,11 @@ def render_reagent_library():
         if key not in st.session_state:
             st.session_state[key] = default
 
-    # Global CSS
-    st.markdown("""
-        <style>
-        .rg-container { margin-bottom: 12px; }
-        div[data-testid="stButton"] button[kind="secondary"] {
-            border-radius: 980px !important;
-            border: 1px solid #d2d2d7 !important;
-            font-weight: 600 !important;
-            transition: all 0.15s !important;
-        }
-        div[data-testid="stButton"] button[kind="secondary"]:hover {
-            background-color: #f5f5f7 !important;
-            border-color: #86868b !important;
-        }
-        div[data-testid="stExpander"] summary {
-            font-size: 13px !important;
-            font-weight: 500 !important;
-        }
-        /* Căn chỉnh cột nút hành động thẳng đứng */
-        .rg-action-col {
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: flex-start;
-            padding-top: 4px;
-            gap: 6px;
-        }
-        /* Không để container lồng nhau tạo padding thừa */
-        div[data-testid="stVerticalBlock"] > div[data-testid="element-container"] {
-            margin-bottom: 0 !important;
-        }
-        </style>
-    """, unsafe_allow_html=True)
-
     # Page header
     st.markdown(
         "<h2 style='text-align:center;color:#0071e3;font-weight:700;"
         "letter-spacing:-0.02em;margin-bottom:4px;'>🧪 Thư Viện Dung Dịch & Thuốc Thử</h2>"
-        "<p style='text-align:center;color:#86868b;margin-bottom:28px;font-size:15px;'>"
+        "<p style='text-align:center;color:#525866;margin-bottom:28px;font-size:15px;'>"
         "Tra cứu · Lưu trữ · Dịch thuật quy trình pha chế từ Dược điển quốc tế</p>",
         unsafe_allow_html=True,
     )
@@ -521,11 +482,11 @@ def render_reagent_library():
                             )
                         with col_actions:
                             if st.button("✏️", key=f"btn_edit_{r_id}", help="Chỉnh sửa",
-                                         use_container_width=True):
+                                         width="stretch"):
                                 st.session_state.editing_reagent_id = r_id
                                 st.rerun()
                             if st.button("🗑️", key=f"btn_del_{r_id}", help="Xóa",
-                                         use_container_width=True):
+                                         width="stretch"):
                                 del lib_data[r_id]
                                 save_reagent_lib(lib_data)
                                 st.success("Đã xóa thành công!")
@@ -551,7 +512,7 @@ def render_reagent_library():
                     with pc_prev:
                         st.button(
                             "⬅️ Trang trước", 
-                            use_container_width=True,
+                            width="stretch",
                             disabled=(st.session_state.reagent_page == 0),
                             on_click=prev_page
                         )
@@ -580,7 +541,7 @@ def render_reagent_library():
                     with pc_next:
                         st.button(
                             "Trang sau ➡️", 
-                            use_container_width=True,
+                            width="stretch",
                             disabled=(st.session_state.reagent_page >= page_count - 1),
                             on_click=next_page
                         )
@@ -598,7 +559,7 @@ def render_reagent_library():
                     data=_export_csv(lib_data),
                     file_name=f"thu_vien_thuoc_thu_{datetime.now().strftime('%Y%m%d')}.csv",
                     mime="text/csv",
-                    use_container_width=True,
+                    width="stretch",
                 )
 
     # ══════════════════════════════════════════
@@ -618,7 +579,7 @@ def render_reagent_library():
                     label_visibility="collapsed",
                 )
             with c_ai_btn:
-                if st.button("✨ Dịch ngay", key="btn_ai_suggest_vi", use_container_width=True):
+                if st.button("✨ Dịch ngay", key="btn_ai_suggest_vi", width="stretch"):
                     if ai_en_input.strip():
                         _p, _m = get_default_model_for_task("fast")
                         with st.spinner("Đang dịch..."):
@@ -735,7 +696,7 @@ def render_reagent_library():
             m_ai = st.selectbox("Model", _rg_models, key="reagent_ai_model")
 
         # Scan button
-        if st.button("🚀 Quét & Dịch Bằng AI", type="primary", use_container_width=True):
+        if st.button("🚀 Quét & Dịch Bằng AI", type="primary", width="stretch"):
             if not uploaded_files and not pasted_text.strip() and not pasted_img:
                 st.error("⚠️ Vui lòng tải lên file, dán văn bản hoặc dán ảnh cần quét!")
             else:
@@ -876,7 +837,7 @@ def render_reagent_library():
             with btn_save:
                 if st.button(
                     f"💾 Lưu {num_selected} mục đã chọn vào Thư Viện",
-                    type="primary", use_container_width=True,
+                    type="primary", width="stretch",
                     disabled=(num_selected == 0),
                 ):
                     added = 0
@@ -905,6 +866,6 @@ def render_reagent_library():
                     st.rerun()
 
             with btn_clear:
-                if st.button("❌ Hủy bỏ kết quả quét", use_container_width=True):
+                if st.button("❌ Hủy bỏ kết quả quét", width="stretch"):
                     _cleanup_reagent_scan_state(increment_key=True)
                     st.rerun()

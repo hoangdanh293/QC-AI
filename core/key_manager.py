@@ -1,15 +1,30 @@
 """
 API Key & Model Configuration Manager.
-Supports transparent encryption/decryption via an active session DEK.
+Protects API keys at rest using a randomly generated Fernet DEK wrapped by Windows DPAPI.
 """
+from __future__ import annotations
+
 import copy
-import json
-import os
 import datetime
-import uuid
+import logging
+import os
+from pathlib import Path
+import tempfile
+
 from cryptography.fernet import Fernet
-from core.crypto_utils import encrypt_value, decrypt_value, is_encrypted
-from core.storage import BASE_DIR, atomic_write_json, resolve_repo_path, safe_read_json
+
+from core.crypto_utils import (
+    _ENC_PREFIX,
+    decrypt_legacy_enc_value,
+    decrypt_value,
+    dpapi_protect,
+    dpapi_unprotect,
+    encrypt_value,
+    is_encrypted,
+)
+from core.storage import BASE_DIR, atomic_write_json, get_path_lock, resolve_repo_path, safe_read_json
+
+logger = logging.getLogger(__name__)
 
 _BASE_DIR = BASE_DIR
 API_KEY_FILE = resolve_repo_path("api_key.json", _BASE_DIR)
@@ -82,32 +97,54 @@ def resolve_model_alias(model: str | None) -> str:
     cleaned = (model or "").strip()
     return GOOGLE_MODEL_ALIASES.get(cleaned, cleaned)
 
-# ── Session DEK singleton (set once when user logs in) ──
-_session_dek: bytes | None = None
+
+def _get_dpapi_dek_path() -> Path:
+    """Return `.dpapi` sidecar path resolved adjacent to `API_KEY_FILE`."""
+    return Path(os.path.abspath(os.fspath(API_KEY_FILE))).with_suffix(".dpapi")
 
 
-def set_session_dek(dek_raw: bytes):
-    """Called by UI after successful login to activate encryption."""
-    global _session_dek
-    _session_dek = dek_raw
+def _atomic_write_bytes(target_path: Path, payload: bytes) -> None:
+    target = Path(os.path.abspath(os.fspath(target_path)))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(target.parent),
+            prefix=f".{target.name}.tmp_",
+            suffix=".dpapi",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, str(target))
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError as rm_exc:
+                logger.debug("Failed removing temp DPAPI file %s: %s", tmp_path, rm_exc)
+        raise
 
 
-def clear_session_dek():
-    """Clear the session DEK on logout."""
-    global _session_dek
-    _session_dek = None
+def _get_fernet() -> Fernet:
+    """
+    Load or initialize the DPAPI-protected random 32-byte Fernet DEK stored in
+    `Path(API_KEY_FILE).with_suffix(".dpapi")`.
+    """
+    dpapi_path = _get_dpapi_dek_path()
+    with get_path_lock(dpapi_path):
+        if dpapi_path.is_file() and dpapi_path.stat().st_size > 0:
+            blob = dpapi_path.read_bytes()
+            dek_bytes = dpapi_unprotect(blob)
+            return Fernet(dek_bytes)
 
-
-def _get_static_fernet() -> Fernet:
-    from core.crypto_utils import derive_fernet_key
-    return derive_fernet_key("QC_AI_CPC1HN_STATIC_DEK_SECRET_KEY")
-
-
-def _get_fernet() -> Fernet | None:
-    # Luôn sử dụng static key để mã hóa/giải mã API keys trên đĩa.
-    # Nhờ vậy hệ thống có thể tự động giải mã khóa để gọi AI mà không cần đăng nhập trước.
-    return _get_static_fernet()
-
+        dek_bytes = Fernet.generate_key()
+        protected_blob = dpapi_protect(dek_bytes)
+        _atomic_write_bytes(dpapi_path, protected_blob)
+        return Fernet(dek_bytes)
 
 
 # ══════════════════════════════════════════════
@@ -131,25 +168,27 @@ def save_model_config(data: dict):
 
 
 # ══════════════════════════════════════════════
-#  API Key I/O  (with transparent encryption)
+#  API Key I/O  (with transparent DPAPI encryption & 1-way migration)
 # ══════════════════════════════════════════════
 
 def _init_api_key_data() -> dict:
     return {
         "last_cleared_month": datetime.date.today().strftime("%Y-%m"),
-        "keys": []
+        "keys": [],
     }
 
 
 def load_api_keys(fernet: Fernet | None = None) -> dict:
     """
     Load API keys from disk.
-    If a Fernet key is provided (or a session DEK is active),
-    key_string values are decrypted before returning.
+    Decrypts `dpapi:` (and legacy `enc:`) key_string values in memory.
+    When `fernet is None`, seamlessly auto-migrates cleanly decrypted legacy `enc:`
+    entries to `dpapi:` via `atomic_write_json` without touching corrupt files or
+    persisting failed decryptions.
     """
     f = fernet or _get_fernet()
 
-    data, _meta = safe_read_json(
+    data, meta = safe_read_json(
         API_KEY_FILE,
         default_factory=_init_api_key_data,
         create_if_missing=True,
@@ -158,21 +197,51 @@ def load_api_keys(fernet: Fernet | None = None) -> dict:
         indent=4,
     )
 
-    # Ghi lại tháng hiện tại nếu chưa có (không tự động xóa keys)
+    can_migrate_disk = (
+        fernet is None
+        and meta.get("ok") is True
+        and meta.get("status") == "ok"
+        and os.path.isfile(API_KEY_FILE)
+    )
+    disk_copy = copy.deepcopy(data) if can_migrate_disk else None
+    migrated_count = 0
+
     current_month = datetime.date.today().strftime("%Y-%m")
     if data.get("last_cleared_month") != current_month:
         data["last_cleared_month"] = current_month
-        # Lưu ý: KHÔNG xóa keys khi đổi tháng (đã tắt tính năng auto-clear)
 
     if not isinstance(data.get("keys"), list):
         data["keys"] = []
 
-    # Decrypt key_string values in memory (never write back here)
     if f is not None:
-        for item in data.get("keys", []):
-            if isinstance(item, dict) and is_encrypted(item.get("key_string", "")):
-                decrypted = decrypt_value(f, item["key_string"])
+        for idx, item in enumerate(data.get("keys", [])):
+            if not isinstance(item, dict):
+                continue
+            ks = item.get("key_string", "")
+            if not is_encrypted(ks):
+                continue
+
+            if fernet is None and ks.startswith(_ENC_PREFIX):
+                decrypted = decrypt_legacy_enc_value(ks)
+                if decrypted:
+                    item["key_string"] = decrypted
+                    if (
+                        disk_copy is not None
+                        and isinstance(disk_copy.get("keys"), list)
+                        and idx < len(disk_copy["keys"])
+                        and isinstance(disk_copy["keys"][idx], dict)
+                    ):
+                        disk_copy["keys"][idx]["key_string"] = encrypt_value(f, decrypted)
+                        migrated_count += 1
+                else:
+                    logger.warning("Failed migrating legacy enc: API key at index %d", idx)
+                    item["key_string"] = "[GIẢI MÃ THẤT BẠI]"
+            else:
+                decrypted = decrypt_value(f, ks)
                 item["key_string"] = decrypted if decrypted else "[GIẢI MÃ THẤT BẠI]"
+
+    if can_migrate_disk and disk_copy is not None and migrated_count > 0:
+        atomic_write_json(API_KEY_FILE, disk_copy, indent=4)
 
     return data
 
@@ -180,8 +249,8 @@ def load_api_keys(fernet: Fernet | None = None) -> dict:
 def save_api_keys(data: dict, fernet: Fernet | None = None):
     """
     Save API keys to disk.
-    If a Fernet key is provided (or a session DEK is active),
-    key_string values are encrypted before writing.
+    Encrypts plaintext `key_string` values with the DPAPI-protected DEK (`dpapi:`)
+    before writing atomically.
     """
     f = fernet or _get_fernet()
 
@@ -204,16 +273,17 @@ def get_active_keys(provider: str, model: str, fernet: Fernet | None = None) -> 
     Resolves both requested model and stored key model through resolve_model_alias()
     so legacy model IDs (e.g. gemini-3.7-flash, gemini-3.1-pro) remain compatible.
     """
-    f = fernet or _get_fernet()
-    data = load_api_keys(fernet=f)
+    data = load_api_keys(fernet=fernet)
     target_model = resolve_model_alias(model)
 
     active = []
     for item in data.get("keys", []):
         item_model = resolve_model_alias(item.get("model"))
-        if (item.get("provider") == provider
-                and item_model == target_model
-                and item.get("is_active") is True):
+        if (
+            item.get("provider") == provider
+            and item_model == target_model
+            and item.get("is_active") is True
+        ):
             ks = item.get("key_string", "")
             if ks and ks != "[GIẢI MÃ THẤT BẠI]" and not is_encrypted(ks):
                 active.append(ks)
@@ -238,7 +308,8 @@ def get_default_model_for_task(
         raw_config = load_model_config()
         if not isinstance(raw_config, dict):
             raw_config = {}
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed loading model_config.json: %s", exc)
         raw_config = {}
 
     normalized_config: dict[str, list[str]] = {}
@@ -259,7 +330,8 @@ def get_default_model_for_task(
         key_data = load_api_keys()
         if not isinstance(key_data, dict):
             key_data = {}
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed loading api_key.json: %s", exc)
         key_data = {}
 
     active_model_keys: set[tuple[str, str]] = set()
@@ -289,11 +361,9 @@ def get_default_model_for_task(
         config_models = normalized_config.get(prov, [])
         config_set = set(config_models)
         candidates = tier_prefs.get(prov, [])
-        # 4a: First tier candidate in model_config with a model-specific (or alias-matched) active key
         for candidate in candidates:
             if candidate in config_set and (prov, candidate) in active_model_keys:
                 return (prov, candidate)
-        # First tier candidate present in model_config (used by 4b & 4c)
         first_in_config = next((c for c in candidates if c in config_set), None)
         if not first_in_config:
             first_in_config = config_models[0] if config_models else candidates[0]
@@ -306,38 +376,4 @@ def get_default_model_for_task(
     if other_provider in active_providers:
         return _pick_for_provider(other_provider)
 
-    # 4c: No active keys anywhere
     return _pick_for_provider(chosen_provider)
-
-
-def migrate_keys_to_static_dek(user_dek: bytes):
-    """
-    Di chuyển các API key từ mã hóa bằng user_dek sang static_dek.
-    Hàm này được gọi một lần khi người dùng đăng nhập thành công.
-    """
-    user_fernet = Fernet(user_dek)
-    
-    if os.path.exists(API_KEY_FILE):
-        data, meta = safe_read_json(
-            API_KEY_FILE,
-            default_factory=dict,
-            create_if_missing=False,
-            expected_type=dict,
-            allow_overwrite_on_corrupt=False,
-        )
-        if not meta["ok"] or meta["status"] == "missing":
-            return
-        
-        # Giải mã bằng user key cũ
-        for item in data.get("keys", []):
-            ks = item.get("key_string", "")
-            if ks and ks.startswith("enc:"):
-                try:
-                    dec = decrypt_value(user_fernet, ks)
-                    if dec:
-                        item["key_string"] = dec
-                except Exception:
-                    pass
-        
-        # Lưu lại tự động mã hóa bằng static key mới
-        save_api_keys(data)

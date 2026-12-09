@@ -10,7 +10,10 @@ Hỗ trợ 2 phương thức xác thực:
 Cấu hình lưu tại: drive_config.json (thư mục gốc ứng dụng)
 """
 
+from collections import OrderedDict
+from collections.abc import MutableMapping
 import copy
+import logging
 import os
 import io
 import json
@@ -31,6 +34,8 @@ from core.storage import (
     get_path_lock,
     safe_read_json,
 )
+
+logger = logging.getLogger(__name__)
 
 # ─────────────────────────────────────────────────
 #  Config file path
@@ -152,8 +157,8 @@ def _atomic_write_bytes(file_path: str, data: bytes) -> None:
         try:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
-        except OSError:
-            pass
+        except OSError as rm_exc:
+            logger.debug("Failed removing temp Drive file %s: %s", tmp_path, rm_exc)
         raise
 
 
@@ -167,15 +172,15 @@ def _safe_remove_file(file_path: str) -> None:
     try:
         if os.path.exists(file_path):
             os.remove(file_path)
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning("Failed removing file %s: %s", file_path, exc)
 
 
 def _backup_corrupt_file(file_path: str) -> None:
     try:
         backup_corrupt_file(file_path)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed backing up corrupt file %s: %s", file_path, exc)
 
 
 def _default_token_rel_path(base_dir: str = _BASE_DIR) -> str:
@@ -432,7 +437,8 @@ def authenticate_drive(
         if token_file and os.path.exists(token_file):
             try:
                 creds = Credentials.from_authorized_user_file(token_file, SCOPES)
-            except Exception:
+            except Exception as exc:
+                logger.warning("Failed loading stored Drive OAuth token %s: %s", token_file, exc)
                 _safe_remove_file(token_file)
                 creds = None
 
@@ -441,7 +447,8 @@ def authenticate_drive(
             if creds and creds.expired and creds.refresh_token:
                 try:
                     creds.refresh(Request())
-                except RefreshError:
+                except RefreshError as exc:
+                    logger.warning("Drive OAuth refresh token invalid/revoked: %s", exc)
                     _safe_remove_file(token_file)
                     creds = None
                 except Exception as exc:
@@ -449,6 +456,7 @@ def authenticate_drive(
                         raise ConnectionError(
                             f"Lỗi kết nối mạng tạm thời khi làm mới phiên Google Drive: {exc}"
                         ) from exc
+                    logger.warning("Unexpected error refreshing Drive OAuth token: %s", exc)
                     _safe_remove_file(token_file)
                     creds = None
 
@@ -496,7 +504,8 @@ def authenticate_drive(
         from google_auth_httplib2 import AuthorizedHttp  # noqa: F401
         authed_http = _ThreadLocalAuthorizedHttp(creds, timeout=30)
         service = build("drive", "v3", http=authed_http, cache_discovery=False)
-    except Exception:
+    except Exception as exc:
+        logger.debug("Falling back to default Google Drive transport: %s", exc)
         service = build("drive", "v3", credentials=creds, cache_discovery=False)
     return service
 
@@ -544,8 +553,8 @@ def get_connected_account_info(
             user = about.get("user", {}) if isinstance(about, dict) else {}
             info["email"] = str(user.get("emailAddress") or "")
             info["display_name"] = str(user.get("displayName") or "")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Unable to fetch Drive about().get() user info: %s", exc)
 
     if not info["email"] and auth_type == "service_account" and isinstance(cfg, dict):
         creds_path = resolve_drive_path(cfg.get("credentials_file", ""), base_dir=base_dir)
@@ -554,8 +563,8 @@ def get_connected_account_info(
                 with open(creds_path, "r", encoding="utf-8") as f:
                     sa_data = json.load(f)
                 info["email"] = str(sa_data.get("client_email") or "")
-            except Exception:
-                pass
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                logger.debug("Unable to read service_account email from %s: %s", creds_path, exc)
 
     return info
 
@@ -614,8 +623,8 @@ def _reset_service_connections(service) -> None:
         for conn in list(conns.values()):
             try:
                 conn.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Error closing Drive httplib2 connection: %s", exc)
         conns.clear()
 
 
@@ -710,7 +719,8 @@ def get_folder_path(service, folder_id: str) -> list[dict]:
             path.insert(0, {"id": meta["id"], "name": meta["name"]})
             parents = meta.get("parents", [])
             fid = parents[0] if parents else None
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed fetching Drive folder path for %s: %s", fid, exc)
             break
 
     return path
@@ -764,7 +774,90 @@ def list_files(service, folder_id: str, name_query: str = "") -> list[dict]:
     return results
 
 
-_FOLDER_PARENTS_CACHE = {}  # folder_id -> list of parent folder_ids
+class _BoundedTTLCache(MutableMapping):
+    """Thread-safe bounded LRU + TTL cache compatible with dict semantics."""
+
+    def __init__(self, maxsize: int = 1024, ttl: float = 300.0):
+        self.maxsize = maxsize
+        self.ttl = ttl
+        self._lock = threading.RLock()
+        self._data: OrderedDict[str, tuple[object, float]] = OrderedDict()
+
+    def _purge_expired_locked(self, now: float | None = None) -> None:
+        cur = time.monotonic() if now is None else now
+        expired_keys = [k for k, (_val, exp) in self._data.items() if exp <= cur]
+        for k in expired_keys:
+            del self._data[k]
+
+    def __getitem__(self, key):
+        with self._lock:
+            now = time.monotonic()
+            item = self._data.get(key)
+            if item is None:
+                raise KeyError(key)
+            val, exp = item
+            if exp <= now:
+                del self._data[key]
+                raise KeyError(key)
+            self._data.move_to_end(key)
+            return val
+
+    def __setitem__(self, key, value):
+        with self._lock:
+            now = time.monotonic()
+            self._purge_expired_locked(now)
+            if key in self._data:
+                del self._data[key]
+            elif len(self._data) >= self.maxsize:
+                self._data.popitem(last=False)
+            self._data[key] = (value, now + self.ttl)
+
+    def __delitem__(self, key):
+        with self._lock:
+            del self._data[key]
+
+    def __iter__(self):
+        with self._lock:
+            self._purge_expired_locked()
+            return iter(list(self._data.keys()))
+
+    def __len__(self):
+        with self._lock:
+            self._purge_expired_locked()
+            return len(self._data)
+
+    def __contains__(self, key):
+        with self._lock:
+            now = time.monotonic()
+            item = self._data.get(key)
+            if item is None:
+                return False
+            if item[1] <= now:
+                del self._data[key]
+                return False
+            return True
+
+    def clear(self):
+        with self._lock:
+            self._data.clear()
+
+    def __bool__(self):
+        return len(self) > 0
+
+    def __eq__(self, other):
+        if isinstance(other, dict):
+            with self._lock:
+                self._purge_expired_locked()
+                return {k: v for k, (v, _exp) in self._data.items()} == other
+        return super().__eq__(other)
+
+    def __repr__(self):
+        with self._lock:
+            self._purge_expired_locked()
+            return repr({k: v for k, (v, _exp) in self._data.items()})
+
+
+_FOLDER_PARENTS_CACHE = _BoundedTTLCache(maxsize=1024, ttl=300.0)  # folder_id -> list of parent folder_ids
 
 def _is_descendant(
     service,
@@ -785,9 +878,8 @@ def _is_descendant(
     visited.add(folder_id)
 
     # Kiểm tra trong cache trước
-    if folder_id in _FOLDER_PARENTS_CACHE:
-        parents = _FOLDER_PARENTS_CACHE[folder_id]
-    else:
+    parents = _FOLDER_PARENTS_CACHE.get(folder_id)
+    if parents is None:
         try:
             meta = _execute_with_retry(
                 service,
@@ -795,7 +887,8 @@ def _is_descendant(
             )
             parents = meta.get("parents", [])
             _FOLDER_PARENTS_CACHE[folder_id] = parents
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed resolving parents for Drive folder %s: %s", folder_id, exc)
             parents = []
             _FOLDER_PARENTS_CACHE[folder_id] = parents
 
@@ -1027,7 +1120,8 @@ def format_datetime(dt_str: str) -> str:
         dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
         local_dt = dt.astimezone()
         return local_dt.strftime("%d/%m/%Y %H:%M")
-    except Exception:
+    except (ValueError, TypeError) as exc:
+        logger.debug("Unable to parse Drive datetime %r: %s", dt_str, exc)
         return dt_str[:10]
 
 

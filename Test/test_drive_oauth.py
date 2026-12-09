@@ -1,7 +1,9 @@
+import ast
 import json
 import os
 import socket
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -418,6 +420,67 @@ class TestDriveAndUiStaticHygiene(unittest.TestCase):
             qlhs_src = f.read()
         self.assertIn("_drive_creds_upload_sha256", qlhs_src)
         self.assertIn('st.session_state["drive_creds_path"]', qlhs_src)
+
+    def test_folder_parents_cache_ttl_maxsize_thread_safety_and_dict_compat(self):
+        cache = drive_manager._BoundedTTLCache(maxsize=3, ttl=0.05)
+        # dict-compatibility when empty
+        self.assertFalse(bool(cache))
+        self.assertEqual(cache, {})
+        self.assertEqual(len(cache), 0)
+
+        # LRU eviction at maxsize=3
+        cache["a"] = ["1"]
+        cache["b"] = ["2"]
+        cache["c"] = ["3"]
+        _ = cache["a"]  # refresh 'a'
+        cache["d"] = ["4"]  # evicts 'b'
+        self.assertNotIn("b", cache)
+        self.assertIn("a", cache)
+        self.assertEqual(len(cache), 3)
+
+        # TTL expiration
+        import time
+        time.sleep(0.08)
+        self.assertNotIn("a", cache)
+        self.assertEqual(len(cache), 0)
+
+        # Thread-safety on shared cache
+        concurrent_cache = drive_manager._BoundedTTLCache(maxsize=64, ttl=30.0)
+        errors = []
+
+        def worker(tid):
+            try:
+                for i in range(50):
+                    k = f"k_{tid}_{i}"
+                    concurrent_cache[k] = [str(i)]
+                    _ = concurrent_cache.get(k)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertLessEqual(len(concurrent_cache), 64)
+
+        # Live _FOLDER_PARENTS_CACHE uses bounded TTL cache
+        self.assertIsInstance(drive_manager._FOLDER_PARENTS_CACHE, drive_manager._BoundedTTLCache)
+        self.assertEqual(drive_manager._FOLDER_PARENTS_CACHE.maxsize, 1024)
+        self.assertEqual(drive_manager._FOLDER_PARENTS_CACHE.ttl, 300.0)
+
+    def test_zero_bare_except_or_silent_pass_in_ops_and_drive_modules(self):
+        base_dir = drive_manager._BASE_DIR
+        for rel in ("run_app.py", os.path.join("core", "updater.py"), os.path.join("core", "drive_manager.py")):
+            fpath = os.path.join(base_dir, rel)
+            with open(fpath, "r", encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=fpath)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ExceptHandler):
+                    self.assertIsNotNone(node.type, f"Bare except at {rel}:{node.lineno}")
+                    is_pass = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
+                    self.assertFalse(is_pass, f"Silent except:pass at {rel}:{node.lineno}")
 
 
 if __name__ == "__main__":

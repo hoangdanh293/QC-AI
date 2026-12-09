@@ -4,6 +4,7 @@ import streamlit as st
 # NHẬP KHẨU GIAO DIỆN & THEME
 from core.ui_theme import inject_theme
 from core import updater
+from core.version import APP_VERSION
 from ui_modules import (
     ui_ho_so,
     ui_thu_vien,
@@ -19,15 +20,6 @@ from ui_modules import (
 
 # Cấu hình chung cho toàn bộ app
 st.set_page_config(page_title="QC AI CPC1HN", layout="wide", page_icon="logo.ico")
-
-# Khởi tạo các biến toàn cục (Session State cơ sở)
-if "is_done" not in st.session_state:
-    st.session_state.is_done = False
-    st.session_state.translated_text = ""
-    st.session_state.extra_text_display = ""
-    st.session_state.json_data = {}
-    st.session_state.final_io = None
-    st.session_state.file_name = "KQ.docx"
 
 # Áp dụng Design System & Motion Tokens dùng chung
 inject_theme()
@@ -60,7 +52,7 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-    if st.button("🔍 Kiểm tra cập nhật GitHub", type="primary", use_container_width=True, key="sb_check_upd"):
+    if st.button("🔍 Kiểm tra cập nhật GitHub", type="primary", width="stretch", key="sb_check_upd"):
         with st.spinner("Đang kiểm tra..."):
             st.session_state["sidebar_upd_info"] = updater.check_for_updates()
 
@@ -77,7 +69,7 @@ with st.sidebar:
         else:
             msg_part = f" — {sb_upd.get('commit_message')}" if sb_upd.get("commit_message") else ""
             st.info(f"🆕 Bản mới: `{sb_upd.get('remote_short_sha')}`{msg_part}")
-            if st.button("⬇️ Cập nhật ngay", type="primary", use_container_width=True, key="sb_apply_upd"):
+            if st.button("⬇️ Cập nhật ngay", type="primary", width="stretch", key="sb_apply_upd"):
                 with st.spinner("Đang tải và cập nhật..."):
                     res = updater.apply_update(remote_info=sb_upd)
                 if res.get("ok"):
@@ -92,16 +84,17 @@ with st.sidebar:
 
     col_restart, col_shutdown = st.columns(2)
     with col_restart:
-        if st.button("🔄 Nạp lại", type="secondary", help="Khởi động lại dịch vụ Streamlit", use_container_width=True):
+        if st.button("🔄 Nạp lại", type="secondary", help="Khởi động lại dịch vụ Streamlit", width="stretch"):
             updater.trigger_restart()
             st.info("Đang nạp lại...")
             st.stop()
 
     with col_shutdown:
-        if st.button("🔴 Tắt", type="secondary", help="Đóng hoàn toàn dịch vụ chạy ngầm", use_container_width=True):
+        if st.button("🔴 Tắt", type="secondary", help="Đóng hoàn toàn dịch vụ chạy ngầm", width="stretch"):
             shutdown_file = os.path.join(os.path.dirname(__file__), "shutdown.txt")
-            with open(shutdown_file, "w") as f:
+            with open(shutdown_file, "w", encoding="utf-8") as f:
                 f.write("shutdown")
+            st.session_state["_qc_ai_shutting_down"] = True
             st.warning("Hệ thống đã tắt.")
             st.stop()
 
@@ -109,8 +102,9 @@ with st.sidebar:
     _local_ver = updater.get_local_version()
     _short_sha = (_local_ver.get("commit_sha") or "")[:7]
     _ver_suffix = f" • {_short_sha}" if _short_sha else ""
+    _ver_label = APP_VERSION if str(APP_VERSION).startswith("v") else f"v{APP_VERSION}"
     st.markdown(
-        f"<div style='text-align:center;'><span class='qc-version-pill'>QC CPC1HN v3.7{_ver_suffix}</span></div>",
+        f"<div style='text-align:center;'><span class='qc-version-pill'>QC CPC1HN {_ver_label}{_ver_suffix}</span></div>",
         unsafe_allow_html=True,
     )
 
@@ -134,5 +128,11 @@ elif app_mode == "🎨 Training AI":
 elif app_mode == "🔑 Quản Lý API Keys & Cấu hình":
     ui_api_key.render_api_key_manager()
 
-# Gọi Bong bóng nổi Trợ lý AI ở mọi chức năng của hệ thống
-ui_tro_ly.render_floating_assistant()
+# Gọi Bong bóng nổi Trợ lý AI (ẩn ở màn hình cấu hình API Keys hoặc khi tắt hệ thống)
+_is_shutting_down = (
+    os.path.exists(os.path.join(os.path.dirname(__file__), "shutdown.txt"))
+    or bool(st.session_state.get("_qc_ai_shutting_down"))
+)
+ui_tro_ly.render_floating_assistant(
+    visible=(app_mode != "🔑 Quản Lý API Keys & Cấu hình" and not _is_shutting_down)
+)

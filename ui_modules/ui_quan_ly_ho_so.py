@@ -14,12 +14,9 @@ Chức năng:
 import hashlib
 import html
 import os
-import io
-import json
 import socket
 import traceback
 import streamlit as st
-import streamlit.components.v1 as components
 
 from core.cache_utils import clean_print_cache, get_safe_cache_path
 from core.drive_manager import (
@@ -28,113 +25,9 @@ from core.drive_manager import (
     validate_drive_credentials_bytes, save_uploaded_credentials,
     list_folders, list_files, search_files_global,
     create_folder, upload_file, download_file,
-    get_folder_path, get_file_metadata,
     format_file_size, format_datetime,
     get_file_icon, is_printable
 )
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  CSS
-# ─────────────────────────────────────────────────────────────────────────────
-_CSS = """
-<style>
-/* ─ Drive Cards ─ */
-.drive-card {
-    background: #fff;
-    border: 1px solid rgba(60,60,67,0.12);
-    border-radius: 13px;
-    padding: 14px 18px;
-    margin-bottom: 8px;
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    transition: all 0.18s ease;
-    cursor: pointer;
-}
-.drive-card:hover {
-    border-color: rgba(0,113,227,0.35);
-    box-shadow: 0 4px 16px rgba(0,113,227,0.08);
-    transform: translateY(-1px);
-}
-.drive-folder-card {
-    background: linear-gradient(135deg,#fffbf0 0%,#fff 100%);
-    border-left: 4px solid #ff9500;
-}
-.drive-file-card {
-    border-left: 4px solid #0071e3;
-}
-.drive-icon { font-size: 26px; flex-shrink: 0; }
-.drive-title {
-    font-weight: 600;
-    font-size: 14px;
-    color: #1d1d1f;
-    letter-spacing: -0.01em;
-    margin-bottom: 2px;
-}
-.drive-meta {
-    font-size: 12px;
-    color: #86868b;
-    line-height: 1.4;
-}
-.drive-badge {
-    display: inline-flex; align-items: center;
-    background: #e8f1fd; color: #0071e3;
-    border-radius: 980px; padding: 2px 10px;
-    font-size: 11px; font-weight: 600;
-    margin-left: 6px;
-}
-.drive-badge-green { background: #e8fdf0; color: #1a7f37; }
-.drive-badge-orange { background: #fff3e0; color: #e65100; }
-
-/* ─ Breadcrumb ─ */
-.breadcrumb {
-    display: flex; align-items: center; flex-wrap: wrap;
-    gap: 4px; padding: 10px 14px;
-    background: #f9f9fb; border-radius: 10px;
-    border: 1px solid rgba(60,60,67,0.08);
-    margin-bottom: 12px; font-size: 13px;
-}
-.breadcrumb-sep { color: #aeaeb2; }
-.breadcrumb-item { color: #0071e3; font-weight: 500; }
-.breadcrumb-current { color: #1d1d1f; font-weight: 600; }
-
-/* ─ Auth Card ─ */
-.auth-card {
-    background: linear-gradient(135deg,#f0f7ff 0%,#fff 100%);
-    border: 1px solid rgba(0,113,227,0.15);
-    border-radius: 18px;
-    padding: 28px 32px;
-    margin-bottom: 20px;
-    box-shadow: 0 4px 20px rgba(0,113,227,0.07);
-}
-.auth-step {
-    display: flex; align-items: flex-start; gap: 12px;
-    padding: 12px 16px; border-radius: 10px;
-    background: #f9f9fb; margin-bottom: 8px;
-    border: 1px solid rgba(60,60,67,0.08);
-    font-size: 13px; line-height: 1.5;
-}
-.auth-step-num {
-    background: #0071e3; color: #fff;
-    border-radius: 50%; width: 22px; height: 22px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 12px; font-weight: 700; flex-shrink: 0;
-}
-
-/* ─ Print Panel ─ */
-.print-panel {
-    background: linear-gradient(135deg,#f0fff8 0%,#fff 100%);
-    border: 1px solid rgba(52,199,89,0.25);
-    border-radius: 13px;
-    padding: 16px 20px;
-    margin-top: 12px;
-}
-
-/* ─ Search result highlight ─ */
-.search-result-name { font-weight: 600; color: #0071e3; }
-.search-highlight { background: #fff3cd; border-radius: 3px; padding: 0 2px; }
-</style>
-"""
 
 def _safe_https_url(url) -> str:
     if isinstance(url, str):
@@ -195,8 +88,6 @@ def _require_connected():
 #  Tab: Cài Đặt Drive
 # ─────────────────────────────────────────────────────────────────────────────
 def _render_settings_tab():
-    st.markdown(_CSS, unsafe_allow_html=True)
-
     cfg = load_drive_config()
 
     st.markdown("### ⚙️ Cài Đặt Kết Nối Google Drive")
@@ -332,12 +223,12 @@ Vào <b>APIs & Services → Credentials → Create Credentials → Service Accou
     col_s1, col_s2, col_s3 = st.columns([1, 1, 2])
 
     with col_s1:
-        if st.button("💾 Lưu Cấu Hình", use_container_width=True, key="drive_save_cfg"):
+        if st.button("💾 Lưu Cấu Hình", width="stretch", key="drive_save_cfg"):
             save_drive_config(cfg)
             st.success("✅ Đã lưu cấu hình!")
 
     with col_s2:
-        if st.button("🔗 Kết Nối Drive", use_container_width=True, key="drive_connect_btn", type="primary"):
+        if st.button("🔗 Kết Nối Drive", width="stretch", key="drive_connect_btn", type="primary"):
             save_drive_config(cfg)
             with st.spinner("Đang kết nối Google Drive (vui lòng hoàn tất đăng nhập trên trình duyệt nếu được yêu cầu)…"):
                 try:
@@ -453,7 +344,7 @@ def _render_breadcrumb():
                         unsafe_allow_html=True
                     )
                 else:
-                    if st.button(label, key=f"bc_{crumb['id']}_{i}", use_container_width=False):
+                    if st.button(label, key=f"bc_{crumb['id']}_{i}", width="content"):
                         # Cắt path về crumb này
                         idx = next(
                             (j for j, p in enumerate(st.session_state.drive_folder_path)
@@ -522,7 +413,7 @@ def _render_print_panel(file_meta: dict, prefix: str = "browser"):
     with col_p2:
         # Tải về & mở trực tiếp bằng Word/PDF trên Windows
         svc = _get_service()
-        if svc and st.button("⚡ Tải & Mở In Ngay (Cache)", key=f"{prefix}_local_open_{file_meta.get('id', 'f')}", use_container_width=True):
+        if svc and st.button("⚡ Tải & Mở In Ngay (Cache)", key=f"{prefix}_local_open_{file_meta.get('id', 'f')}", width="stretch"):
             try:
                 with st.spinner("Đang tải & mở file…"):
                     # Dọn dẹp cache cũ trước, giới hạn tối đa 30 file
@@ -555,7 +446,7 @@ def _render_print_panel(file_meta: dict, prefix: str = "browser"):
     with col_p3:
         if dl_link:
             # Tải về thủ công để lưu trữ lâu dài
-            if svc and st.button("⬇️ Tải Về Máy", key=f"{prefix}_dl_{file_meta.get('id', 'f')}", use_container_width=True):
+            if svc and st.button("⬇️ Tải Về Máy", key=f"{prefix}_dl_{file_meta.get('id', 'f')}", width="stretch"):
                 try:
                     file_bytes = download_file(svc, file_meta["id"])
                     st.download_button(
@@ -607,7 +498,7 @@ def _render_browser_tab():
     # Nút làm mới & Ô lọc nhanh trong thư mục
     col_rf, col_search = st.columns([1.5, 4.5])
     with col_rf:
-        if st.button("🔄 Làm mới", key="browser_refresh", use_container_width=True):
+        if st.button("🔄 Làm mới", key="browser_refresh", width="stretch"):
             # Clear cache key để force reload
             for k in list(st.session_state.keys()):
                 if k.startswith("_drive_cache_"):
@@ -666,7 +557,7 @@ def _render_browser_tab():
                     unsafe_allow_html=True
                 )
             with col_btn:
-                if st.button("Mở →", key=f"open_folder_{folder['id']}", use_container_width=True):
+                if st.button("Mở →", key=f"open_folder_{folder['id']}", width="stretch"):
                     st.session_state.drive_current_folder = {"id": folder["id"], "name": folder["name"]}
                     st.session_state.drive_folder_path.append({"id": folder["id"], "name": folder["name"]})
                     st.session_state.drive_selected_file = None
@@ -717,7 +608,7 @@ def _render_browser_tab():
                 with ac1:
                     if is_printable(f.get("mimeType", "")):
                         select_label = "✅ Đã chọn" if is_selected else "🖨️ In"
-                        if st.button(select_label, key=f"sel_file_{f['id']}", use_container_width=True):
+                        if st.button(select_label, key=f"sel_file_{f['id']}", width="stretch"):
                             if is_selected:
                                 st.session_state.drive_selected_file = None
                             else:
@@ -768,7 +659,7 @@ def _render_search_tab():
     with col_btn:
         st.markdown("<div style='margin-top:4px'>", unsafe_allow_html=True)
         do_search = st.button("🔍 Tìm Kiếm", key="do_search_btn",
-                              use_container_width=True, type="primary")
+                              width="stretch", type="primary")
         st.markdown("</div>", unsafe_allow_html=True)
 
     current_query = query.strip()
@@ -837,7 +728,7 @@ def _render_search_tab():
                             and st.session_state.drive_selected_file.get("id") == f["id"]
                         )
                         lbl = "✅ Đã chọn" if is_sel else "🖨️ In"
-                        if st.button(lbl, key=f"sr_sel_{f['id']}", use_container_width=True):
+                        if st.button(lbl, key=f"sr_sel_{f['id']}", width="stretch"):
                             st.session_state.drive_selected_file = None if is_sel else f
                             st.rerun()
                 with ac2:
@@ -925,7 +816,7 @@ def _render_upload_tab():
             label_visibility="collapsed"
         )
     with col_nf2:
-        if st.button("➕ Tạo", key="create_folder_btn", use_container_width=True, type="primary"):
+        if st.button("➕ Tạo", key="create_folder_btn", width="stretch", type="primary"):
             if not new_folder_name.strip():
                 st.warning("⚠️ Nhập tên folder.")
             else:
@@ -995,7 +886,6 @@ def _render_upload_tab():
 # ─────────────────────────────────────────────────────────────────────────────
 def render_quan_ly_ho_so():
     """Hàm render chính, được gọi từ main.py."""
-    st.markdown(_CSS, unsafe_allow_html=True)
     _init_state()
 
     # ── Header ──────────────────────────────────────────────────────────────

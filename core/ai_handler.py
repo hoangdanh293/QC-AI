@@ -1,6 +1,10 @@
 import base64
+from collections import OrderedDict
+import hashlib
+import io
 import logging
 import random
+import threading
 import time
 from google import genai
 from google.genai import types
@@ -12,8 +16,21 @@ from core.key_manager import (
     get_default_model_for_task,
     resolve_model_alias,
 )
+from core.processing.prompt_builders import STATIC_PROMPT_BOUNDARY
 
 logger = logging.getLogger(__name__)
+
+MIN_CACHE_CHARS = 4096
+_FILES_CACHE_TTL_SECONDS = 36 * 3600
+_FILES_CACHE_MAXSIZE = 256
+_CONTEXT_CACHE_TTL_SECONDS = 600
+_CONTEXT_CACHE_MAXSIZE = 128
+
+_FILES_CACHE_LOCK = threading.RLock()
+_FILES_CACHE: OrderedDict[tuple[str, str], dict] = OrderedDict()
+
+_CONTEXT_CACHE_LOCK = threading.RLock()
+_CONTEXT_CACHE: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
 
 GOOGLE_FALLBACK_MODELS = [
     "gemini-4-hydrogen",
@@ -67,8 +84,8 @@ def _get_keys_to_try(provider: str, model: str) -> list[str]:
                 and item.get("is_active") is True
                 and _is_usable_key(item.get("key_string", ""))
             ]
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("Fallback load_api_keys failed for %s: %s", provider, e)
 
     if not keys_to_try:
         raise Exception(
@@ -207,8 +224,8 @@ def _check_finish_reason_max_tokens(response, target_model: str) -> None:
                 target_model,
                 finish_reason,
             )
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("Could not inspect finish_reason for %s: %s", target_model, e)
 
 
 def _extract_pdf_for_openai(pdf_bytes: bytes, file_label: str) -> list[dict]:
@@ -263,8 +280,8 @@ def _build_openai_user_content(user_content: str, files=None) -> list[dict]:
                         "type": "text",
                         "text": f"Nội dung file {file_label}:\n{text_content}",
                     })
-                except Exception:
-                    pass
+                except Exception as text_err:
+                    logger.debug("Failed to decode text attachment '%s': %s", file_label, text_err)
             elif mime_type == "application/pdf" or str(file_label).lower().endswith(".pdf"):
                 try:
                     pdf_bytes = base64.b64decode(file_data)
@@ -279,6 +296,210 @@ def _build_openai_user_content(user_content: str, files=None) -> list[dict]:
     return messages_content
 
 
+def clear_ai_caches() -> None:
+    """Clear in-memory Gemini Files API and Explicit Context Caches."""
+    with _FILES_CACHE_LOCK:
+        _FILES_CACHE.clear()
+    with _CONTEXT_CACHE_LOCK:
+        _CONTEXT_CACHE.clear()
+
+
+def _hash_api_key(api_key: str | None) -> str:
+    if not isinstance(api_key, str) or not api_key.strip():
+        return "anon"
+    return hashlib.sha256(api_key.strip().encode("utf-8")).hexdigest()
+
+
+def _split_system_instruction(system_instruction: str | None) -> tuple[str, str]:
+    """Split system_instruction at STATIC_PROMPT_BOUNDARY into (static_prefix, dynamic_tail)."""
+    if not system_instruction:
+        return "", ""
+    if STATIC_PROMPT_BOUNDARY in system_instruction:
+        static_prefix, dynamic_tail = system_instruction.split(STATIC_PROMPT_BOUNDARY, 1)
+        return static_prefix, dynamic_tail
+    return system_instruction, ""
+
+
+def _evict_file_cache_keys(cache_keys: list[tuple[str, str]]) -> None:
+    if not cache_keys:
+        return
+    with _FILES_CACHE_LOCK:
+        for ck in cache_keys:
+            _FILES_CACHE.pop(ck, None)
+
+
+def _evict_context_cache_key(cache_key: tuple[str, str, str] | None) -> None:
+    if not cache_key:
+        return
+    with _CONTEXT_CACHE_LOCK:
+        _CONTEXT_CACHE.pop(cache_key, None)
+
+
+def _get_or_upload_google_file_part(
+    client,
+    file_bytes: bytes,
+    mime_type: str,
+    file_label: str,
+    api_key_hash: str,
+    force_reupload: bool = False,
+) -> tuple[types.Part, tuple[str, str], bool]:
+    """
+    Return (Part, cache_key, used_uri).
+    Uses thread-safe TTL cache keyed by (sha256(file_bytes), api_key_hash).
+    Falls back safely to types.Part.from_bytes on any upload or validation error.
+    """
+    file_sha256 = hashlib.sha256(file_bytes).hexdigest()
+    cache_key = (file_sha256, api_key_hash)
+    now = time.time()
+
+    if not force_reupload:
+        with _FILES_CACHE_LOCK:
+            entry = _FILES_CACHE.get(cache_key)
+            if entry is not None:
+                if (now - entry["created_at"]) < _FILES_CACHE_TTL_SECONDS:
+                    _FILES_CACHE.move_to_end(cache_key)
+                    return (
+                        types.Part.from_uri(
+                            file_uri=entry["file_uri"],
+                            mime_type=entry["mime_type"],
+                        ),
+                        cache_key,
+                        True,
+                    )
+                _FILES_CACHE.pop(cache_key, None)
+    else:
+        with _FILES_CACHE_LOCK:
+            _FILES_CACHE.pop(cache_key, None)
+
+    try:
+        uploaded = client.files.upload(
+            file=io.BytesIO(file_bytes),
+            config=types.UploadFileConfig(
+                mime_type=mime_type,
+                display_name=str(file_label or "attachment"),
+            ),
+        )
+        file_uri = getattr(uploaded, "uri", None)
+        file_name = getattr(uploaded, "name", None)
+        state = getattr(uploaded, "state", None)
+        if state is not None and str(state).upper().endswith("FAILED"):
+            raise RuntimeError(f"Uploaded file state={state}")
+        if not isinstance(file_uri, str) or not file_uri.strip():
+            raise ValueError("Invalid file_uri returned by client.files.upload")
+
+        entry = {
+            "file_uri": file_uri.strip(),
+            "file_name": file_name.strip() if isinstance(file_name, str) else "",
+            "mime_type": mime_type,
+            "created_at": time.time(),
+        }
+        with _FILES_CACHE_LOCK:
+            _FILES_CACHE[cache_key] = entry
+            _FILES_CACHE.move_to_end(cache_key)
+            while len(_FILES_CACHE) > _FILES_CACHE_MAXSIZE:
+                _FILES_CACHE.popitem(last=False)
+
+        return (
+            types.Part.from_uri(file_uri=entry["file_uri"], mime_type=mime_type),
+            cache_key,
+            True,
+        )
+    except Exception as upload_err:
+        logger.debug("Gemini Files API upload failed for '%s', falling back to inline bytes: %s", file_label, upload_err)
+        return types.Part.from_bytes(data=file_bytes, mime_type=mime_type), cache_key, False
+
+
+def _get_or_create_context_cache(
+    client,
+    bare_model: str,
+    target_model: str,
+    static_prefix: str,
+    api_key_hash: str,
+) -> tuple[str | None, tuple[str, str, str]]:
+    """
+    Return (cache_name_or_None, cache_key).
+    Thread-safe cache keyed by (bare_model, sha256(static_prefix), api_key_hash).
+    Only returns a cache_name when isinstance(cache_name, str) and non-empty.
+    """
+    prefix_sha256 = hashlib.sha256(static_prefix.encode("utf-8")).hexdigest()
+    cache_key = (bare_model, prefix_sha256, api_key_hash)
+    now = time.time()
+
+    with _CONTEXT_CACHE_LOCK:
+        entry = _CONTEXT_CACHE.get(cache_key)
+        if entry is not None:
+            if now < entry["expires_at"]:
+                _CONTEXT_CACHE.move_to_end(cache_key)
+                return entry.get("cache_name"), cache_key
+            _CONTEXT_CACHE.pop(cache_key, None)
+
+    try:
+        cache_obj = client.caches.create(
+            model=target_model,
+            config=types.CreateCachedContentConfig(
+                ttl=f"{_CONTEXT_CACHE_TTL_SECONDS}s",
+                system_instruction=static_prefix,
+            ),
+        )
+        cache_name = getattr(cache_obj, "name", None)
+        if not isinstance(cache_name, str) or not cache_name.strip():
+            logger.debug("Ignoring non-string cache_name from client.caches.create: %r", type(cache_name).__name__)
+            return None, cache_key
+
+        clean_name = cache_name.strip()
+        expires_at = time.time() + max(60, _CONTEXT_CACHE_TTL_SECONDS - 30)
+        with _CONTEXT_CACHE_LOCK:
+            _CONTEXT_CACHE[cache_key] = {
+                "cache_name": clean_name,
+                "expires_at": expires_at,
+            }
+            _CONTEXT_CACHE.move_to_end(cache_key)
+            while len(_CONTEXT_CACHE) > _CONTEXT_CACHE_MAXSIZE:
+                _CONTEXT_CACHE.popitem(last=False)
+        return clean_name, cache_key
+    except Exception as cache_err:
+        err_msg = str(cache_err).lower()
+        is_deterministic_ineligible = any(
+            tok in err_msg
+            for tok in ("too small", "min", "minimum", "unsupported", "not support", "invalid_argument")
+        )
+        if is_deterministic_ineligible:
+            with _CONTEXT_CACHE_LOCK:
+                _CONTEXT_CACHE[cache_key] = {
+                    "cache_name": None,
+                    "expires_at": time.time() + _CONTEXT_CACHE_TTL_SECONDS,
+                }
+                _CONTEXT_CACHE.move_to_end(cache_key)
+                while len(_CONTEXT_CACHE) > _CONTEXT_CACHE_MAXSIZE:
+                    _CONTEXT_CACHE.popitem(last=False)
+        logger.debug(
+            "Explicit Context Caching skipped for model '%s' (falling back to standard system_instruction): %s",
+            target_model,
+            cache_err,
+        )
+        return None, cache_key
+
+
+def _is_stale_cache_error(err: Exception, cache_meta: dict) -> bool:
+    """Return True if err likely stems from a stale file URI or expired/invalid explicit cache."""
+    if not (cache_meta.get("used_file_cache") or cache_meta.get("used_explicit_cache")):
+        return False
+    msg = str(err).lower()
+    if any(
+        tok in msg
+        for tok in (
+            "403", "404", "not_found", "not found", "permission_denied",
+            "permission", "file", "uri", "cached", "cache", "expired",
+        )
+    ):
+        return True
+    if cache_meta.get("used_explicit_cache") and any(
+        tok in msg for tok in ("400", "invalid_argument")
+    ):
+        return True
+    return False
+
+
 def _build_google_contents_and_config(
     target_model: str,
     system_instruction: str,
@@ -290,12 +511,20 @@ def _build_google_contents_and_config(
     response_schema=None,
     thinking_level=None,
     max_output_tokens=None,
+    client=None,
+    api_key: str | None = None,
+    allow_file_cache: bool = True,
+    allow_context_cache: bool = True,
+    force_file_reupload: bool = False,
+    cache_meta: dict | None = None,
 ):
     """Build Google GenAI contents and GenerateContentConfig using target_model (already resolved)."""
     bare_model = (target_model or "").lower().removeprefix("models/")
     is_gemma = "gemma" in bare_model
     is_gemma_4 = bare_model.startswith("gemma-4")
-    is_gemini = "gemini" in bare_model
+    is_gemini = bare_model.startswith("gemini") and not is_gemma
+    api_key_hash = _hash_api_key(api_key)
+
     config_args = {
         "temperature": temperature,
         "safety_settings": safety_settings,
@@ -307,13 +536,35 @@ def _build_google_contents_and_config(
     if thinking_cfg is not None:
         config_args["thinking_config"] = thinking_cfg
 
+    file_cache_keys: list[tuple[str, str]] = []
+    used_file_cache = False
+    used_explicit_cache = False
+    context_cache_key: tuple[str, str, str] | None = None
+
     def _attach_files(prompt_text: str):
+        nonlocal used_file_cache
         if not files:
             return prompt_text
         parts = []
         for f in files:
             file_bytes = base64.b64decode(f["data"])
-            parts.append(types.Part.from_bytes(data=file_bytes, mime_type=f["mime_type"]))
+            mime_type = f.get("mime_type", "application/octet-stream")
+            file_label = f.get("file_name") or f.get("name") or "attachment"
+            if is_gemini and client is not None and allow_file_cache and file_bytes:
+                part, f_key, used_uri = _get_or_upload_google_file_part(
+                    client=client,
+                    file_bytes=file_bytes,
+                    mime_type=mime_type,
+                    file_label=file_label,
+                    api_key_hash=api_key_hash,
+                    force_reupload=force_file_reupload,
+                )
+                if used_uri:
+                    used_file_cache = True
+                    file_cache_keys.append(f_key)
+                parts.append(part)
+            else:
+                parts.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
         parts.append(prompt_text)
         return parts
 
@@ -322,13 +573,51 @@ def _build_google_contents_and_config(
         gemma_prompt = f"{json_enforce_prefix}{system_instruction}\n\nYêu cầu:\n{user_content}"
         contents = _attach_files(gemma_prompt)
     else:
-        config_args["system_instruction"] = system_instruction
         if (is_gemini or is_gemma_4) and is_json:
             config_args["response_mime_type"] = "application/json"
         if response_schema is not None and (is_gemini or is_gemma_4):
             config_args["response_schema"] = response_schema
             config_args.setdefault("response_mime_type", "application/json")
-        contents = _attach_files(user_content)
+
+        static_prefix, dynamic_tail = _split_system_instruction(system_instruction)
+        cache_name = None
+        c_key = None
+        if (
+            is_gemini
+            and client is not None
+            and allow_context_cache
+            and len(static_prefix) >= MIN_CACHE_CHARS
+        ):
+            cache_name, c_key = _get_or_create_context_cache(
+                client=client,
+                bare_model=bare_model,
+                target_model=target_model,
+                static_prefix=static_prefix,
+                api_key_hash=api_key_hash,
+            )
+
+        if isinstance(cache_name, str) and cache_name.strip():
+            # google-genai==2.7.0 rule: NEVER pass system_instruction alongside cached_content
+            config_args["cached_content"] = cache_name.strip()
+            used_explicit_cache = True
+            context_cache_key = c_key
+            dyn_clean = dynamic_tail.strip()
+            effective_prompt = f"{dyn_clean}\n\n{user_content}" if dyn_clean else user_content
+            contents = _attach_files(effective_prompt)
+        else:
+            config_args["system_instruction"] = system_instruction
+            contents = _attach_files(user_content)
+
+    if cache_meta is not None:
+        cache_meta.update(
+            {
+                "used_file_cache": used_file_cache,
+                "used_explicit_cache": used_explicit_cache,
+                "file_cache_keys": file_cache_keys,
+                "context_cache_key": context_cache_key,
+                "api_key_hash": api_key_hash,
+            }
+        )
 
     return contents, types.GenerateContentConfig(**config_args), is_gemma
 
@@ -389,6 +678,7 @@ def call_ai_engine(
                 for attempt in range(max_attempts):
                     try:
                         client = _build_google_client(key)
+                        cache_meta: dict = {}
                         contents, config, is_gemma = _build_google_contents_and_config(
                             target_model=target_model,
                             system_instruction=system_instruction,
@@ -400,10 +690,71 @@ def call_ai_engine(
                             response_schema=response_schema,
                             thinking_level=thinking_level,
                             max_output_tokens=max_output_tokens,
+                            client=client,
+                            api_key=key,
+                            cache_meta=cache_meta,
                         )
-                        response = client.models.generate_content(
-                            model=target_model, contents=contents, config=config
-                        )
+                        try:
+                            response = client.models.generate_content(
+                                model=target_model, contents=contents, config=config
+                            )
+                        except Exception as first_err:
+                            if not _is_stale_cache_error(first_err, cache_meta):
+                                raise
+                            if cache_meta.get("used_file_cache"):
+                                _evict_file_cache_keys(cache_meta.get("file_cache_keys", []))
+                            if cache_meta.get("used_explicit_cache"):
+                                _evict_context_cache_key(cache_meta.get("context_cache_key"))
+                            logger.debug("Evicted stale Google cache after error (%s), retrying", first_err)
+                            retry_meta: dict = {}
+                            contents, config, is_gemma = _build_google_contents_and_config(
+                                target_model=target_model,
+                                system_instruction=system_instruction,
+                                user_content=user_content,
+                                is_json=is_json,
+                                temperature=temperature,
+                                safety_settings=safety_settings,
+                                files=files,
+                                response_schema=response_schema,
+                                thinking_level=thinking_level,
+                                max_output_tokens=max_output_tokens,
+                                client=client,
+                                api_key=key,
+                                allow_file_cache=True,
+                                allow_context_cache=False,
+                                force_file_reupload=bool(cache_meta.get("used_file_cache")),
+                                cache_meta=retry_meta,
+                            )
+                            try:
+                                response = client.models.generate_content(
+                                    model=target_model, contents=contents, config=config
+                                )
+                            except Exception as second_err:
+                                if not (
+                                    retry_meta.get("used_file_cache")
+                                    and _is_stale_cache_error(second_err, retry_meta)
+                                ):
+                                    raise
+                                _evict_file_cache_keys(retry_meta.get("file_cache_keys", []))
+                                contents, config, is_gemma = _build_google_contents_and_config(
+                                    target_model=target_model,
+                                    system_instruction=system_instruction,
+                                    user_content=user_content,
+                                    is_json=is_json,
+                                    temperature=temperature,
+                                    safety_settings=safety_settings,
+                                    files=files,
+                                    response_schema=response_schema,
+                                    thinking_level=thinking_level,
+                                    max_output_tokens=max_output_tokens,
+                                    client=client,
+                                    api_key=key,
+                                    allow_file_cache=False,
+                                    allow_context_cache=False,
+                                )
+                                response = client.models.generate_content(
+                                    model=target_model, contents=contents, config=config
+                                )
                         _check_finish_reason_max_tokens(response, target_model)
                         raw_text = response.text if response.text else "{}"
                         if is_gemma and is_json and raw_text:
@@ -507,6 +858,7 @@ def call_ai_engine_stream(
                     yielded_any = False
                     try:
                         client = _build_google_client(key)
+                        cache_meta: dict = {}
                         contents, config, _ = _build_google_contents_and_config(
                             target_model=target_model,
                             system_instruction=system_instruction,
@@ -518,15 +870,85 @@ def call_ai_engine_stream(
                             response_schema=response_schema,
                             thinking_level=thinking_level,
                             max_output_tokens=max_output_tokens,
+                            client=client,
+                            api_key=key,
+                            cache_meta=cache_meta,
                         )
-                        response_stream = client.models.generate_content_stream(
-                            model=target_model, contents=contents, config=config
-                        )
-                        for chunk in response_stream:
-                            _check_finish_reason_max_tokens(chunk, target_model)
-                            if chunk.text:
-                                yielded_any = True
-                                yield chunk.text
+                        try:
+                            response_stream = client.models.generate_content_stream(
+                                model=target_model, contents=contents, config=config
+                            )
+                            for chunk in response_stream:
+                                _check_finish_reason_max_tokens(chunk, target_model)
+                                if chunk.text:
+                                    yielded_any = True
+                                    yield chunk.text
+                        except Exception as first_err:
+                            if yielded_any or not _is_stale_cache_error(first_err, cache_meta):
+                                raise
+                            if cache_meta.get("used_file_cache"):
+                                _evict_file_cache_keys(cache_meta.get("file_cache_keys", []))
+                            if cache_meta.get("used_explicit_cache"):
+                                _evict_context_cache_key(cache_meta.get("context_cache_key"))
+                            retry_meta: dict = {}
+                            contents, config, _ = _build_google_contents_and_config(
+                                target_model=target_model,
+                                system_instruction=system_instruction,
+                                user_content=user_content,
+                                is_json=is_json,
+                                temperature=temperature,
+                                safety_settings=safety_settings,
+                                files=files,
+                                response_schema=response_schema,
+                                thinking_level=thinking_level,
+                                max_output_tokens=max_output_tokens,
+                                client=client,
+                                api_key=key,
+                                allow_file_cache=True,
+                                allow_context_cache=False,
+                                force_file_reupload=bool(cache_meta.get("used_file_cache")),
+                                cache_meta=retry_meta,
+                            )
+                            try:
+                                response_stream = client.models.generate_content_stream(
+                                    model=target_model, contents=contents, config=config
+                                )
+                                for chunk in response_stream:
+                                    _check_finish_reason_max_tokens(chunk, target_model)
+                                    if chunk.text:
+                                        yielded_any = True
+                                        yield chunk.text
+                            except Exception as second_err:
+                                if yielded_any or not (
+                                    retry_meta.get("used_file_cache")
+                                    and _is_stale_cache_error(second_err, retry_meta)
+                                ):
+                                    raise
+                                _evict_file_cache_keys(retry_meta.get("file_cache_keys", []))
+                                contents, config, _ = _build_google_contents_and_config(
+                                    target_model=target_model,
+                                    system_instruction=system_instruction,
+                                    user_content=user_content,
+                                    is_json=is_json,
+                                    temperature=temperature,
+                                    safety_settings=safety_settings,
+                                    files=files,
+                                    response_schema=response_schema,
+                                    thinking_level=thinking_level,
+                                    max_output_tokens=max_output_tokens,
+                                    client=client,
+                                    api_key=key,
+                                    allow_file_cache=False,
+                                    allow_context_cache=False,
+                                )
+                                response_stream = client.models.generate_content_stream(
+                                    model=target_model, contents=contents, config=config
+                                )
+                                for chunk in response_stream:
+                                    _check_finish_reason_max_tokens(chunk, target_model)
+                                    if chunk.text:
+                                        yielded_any = True
+                                        yield chunk.text
                         return
                     except Exception as e:
                         if yielded_any:

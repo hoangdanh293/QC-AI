@@ -3,7 +3,6 @@ import json
 import os
 import re
 import streamlit as st
-import streamlit.components.v1 as components
 from core.ai_handler import call_ai_engine_stream, clean_translation_prefix
 from core.key_manager import get_default_model_for_task
 
@@ -273,15 +272,42 @@ _ROBOT_SVG_AVATAR = """<svg class="cpc-robot-svg" viewBox="0 0 100 100" xmlns="h
 _JS_TEMPLATE = """
 (function () {
     'use strict';
-    var P = window.parent;
-    var D = P.document;
+    var W = window;
+    var D = document;
 
     var robotSvgBubble = '{robot_svg_bubble}';
     var robotSvgAvatar = '{robot_svg_avatar}';
     var popWidth = {popWidth};
     var popHeight = {popHeight};
 
-    /* ===== 1. Inject CSS vào <head> parent ===== */
+    function getPop() {
+        var anchor = D.querySelector('.qc-assistant-anchor');
+        if (anchor) {
+            var p = anchor.closest('div[data-testid="stPopover"]');
+            if (p) return p;
+        }
+        return D.querySelector('div[data-testid="stPopover"].qc-assistant-popover');
+    }
+    function getPopBody() {
+        var anchor = D.querySelector('.qc-assistant-anchor');
+        if (anchor) {
+            var b = anchor.closest('div[data-testid="stPopoverBody"]');
+            if (b) return b;
+        }
+        var bodies = D.querySelectorAll('div[data-testid="stPopoverBody"]');
+        for (var i = 0; i < bodies.length; i++) {
+            if (bodies[i].querySelector('.qc-assistant-anchor') || bodies[i].classList.contains('qc-assistant-popover-body')) {
+                return bodies[i];
+            }
+        }
+        return null;
+    }
+    function getBtn2() {
+        var p = getPop();
+        return p ? p.querySelector('button') : null;
+    }
+
+    /* ===== 1. Inject scoped CSS vào <head> ===== */
     var s = D.getElementById('cpc-copilot-style');
     if (!s) {
         s = D.createElement('style');
@@ -302,13 +328,15 @@ _JS_TEMPLATE = """
         '  display:inline-block; animation:cpc-blink 1.6s infinite;',
         '  box-shadow:0 0 0 2px rgba(52,199,89,0.2);',
         '}',
-        /* ── Bong bóng nổi ── */
-        'div[data-testid="stPopover"] {',
+        /* ── Bong bóng nổi (cô lập bằng class .qc-assistant-popover) ── */
+        'div[data-testid="stPopover"].qc-assistant-popover,',
+        'div[data-testid="stPopover"]:has(.qc-assistant-anchor) {',
         '  position:fixed !important; bottom:24px !important; right:24px !important;',
         '  left:auto !important; top:auto !important;',
         '  z-index:2147483646 !important; touch-action:none !important;',
         '}',
-        'div[data-testid="stPopover"] > button {',
+        'div[data-testid="stPopover"].qc-assistant-popover > button,',
+        'div[data-testid="stPopover"]:has(.qc-assistant-anchor) > button {',
         '  border-radius:50% !important;',
         '  width:60px !important; height:60px !important;',
         '  min-width:60px !important; max-width:60px !important;',
@@ -319,15 +347,20 @@ _JS_TEMPLATE = """
         '  transition:transform .18s cubic-bezier(.34,1.56,.64,1) !important;',
         '  display:flex !important; align-items:center !important; justify-content:center !important;',
         '}',
-        'div[data-testid="stPopover"] > button:hover { transform:scale(1.09) !important; }',
-        'div[data-testid="stPopover"] > button:active { cursor:grabbing !important; transform:scale(0.94) !important; }',
-        'div[data-testid="stPopover"] > button svg { display:none !important; }',
-        'div[data-testid="stPopover"] > button > div {',
+        'div[data-testid="stPopover"].qc-assistant-popover > button:hover,',
+        'div[data-testid="stPopover"]:has(.qc-assistant-anchor) > button:hover { transform:scale(1.09) !important; }',
+        'div[data-testid="stPopover"].qc-assistant-popover > button:active,',
+        'div[data-testid="stPopover"]:has(.qc-assistant-anchor) > button:active { cursor:grabbing !important; transform:scale(0.94) !important; }',
+        'div[data-testid="stPopover"].qc-assistant-popover > button svg,',
+        'div[data-testid="stPopover"]:has(.qc-assistant-anchor) > button svg { display:none !important; }',
+        'div[data-testid="stPopover"].qc-assistant-popover > button > div,',
+        'div[data-testid="stPopover"]:has(.qc-assistant-anchor) > button > div {',
         '  width:100% !important; height:100% !important;',
         '  display:flex !important; align-items:center !important; justify-content:center !important;',
         '}',
-        /* ── Khung popover ── */
-        'div[data-testid="stPopoverBody"] {',
+        /* ── Khung popover (cô lập bằng .qc-assistant-popover-body) ── */
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body,',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) {',
         '  width:' + popWidth + 'px !important;',
         '  max-height:' + popHeight + 'px !important;',
         '  border-radius:16px !important;',
@@ -335,67 +368,77 @@ _JS_TEMPLATE = """
         '  border:1px solid rgba(0,0,0,0.07) !important;',
         '  padding:0 !important; overflow:hidden !important;',
         '  background:#f4f5f7 !important;',
-        /* clip để popover không tràn ra ngoài màn hình */
         '  contain:layout !important;',
         '}',
-        'div[data-testid="stPopoverBody"] footer { display:none !important; }',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body footer,',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) footer { display:none !important; }',
         /* ── Scrollbar ── */
-        'div[data-testid="stPopoverBody"] ::-webkit-scrollbar { width:5px !important; }',
-        'div[data-testid="stPopoverBody"] ::-webkit-scrollbar-thumb { background:rgba(0,0,0,0.14) !important; border-radius:10px !important; }',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body ::-webkit-scrollbar,',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) ::-webkit-scrollbar { width:5px !important; }',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body ::-webkit-scrollbar-thumb,',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) ::-webkit-scrollbar-thumb { background:rgba(0,0,0,0.14) !important; border-radius:10px !important; }',
         /* ── Chat feed area ── */
-        'div[data-testid="stPopoverBody"] div[data-testid="stChatMessageContainer"] { background:#f4f5f7 !important; padding:10px 12px !important; }',
-        'div[data-testid="stPopoverBody"] div[data-testid="stChatMessage"] { background:transparent !important; padding:0 !important; margin-bottom:10px !important; border:none !important; }',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body div[data-testid="stChatMessageContainer"],',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) div[data-testid="stChatMessageContainer"] { background:#f4f5f7 !important; padding:10px 12px !important; }',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body div[data-testid="stChatMessage"],',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) div[data-testid="stChatMessage"] { background:transparent !important; padding:0 !important; margin-bottom:10px !important; border:none !important; }',
         /* ── Tin nhắn người dùng ── */
-        '.cpc-user-msg { flex-direction:row-reverse !important; }',
-        '.cpc-user-msg div[data-testid="stChatMessageContent"] {',
+        '.qc-assistant-popover-body .cpc-user-msg { flex-direction:row-reverse !important; }',
+        '.qc-assistant-popover-body .cpc-user-msg div[data-testid="stChatMessageContent"] {',
         '  background:#0055c4 !important; color:#fff !important;',
         '  border-radius:16px 16px 4px 16px !important;',
         '  padding:9px 13px !important; box-shadow:0 2px 8px rgba(0,85,196,.18) !important;',
         '}',
-        '.cpc-user-msg div[data-testid="stChatMessageContent"] p,',
-        '.cpc-user-msg div[data-testid="stChatMessageContent"] li { color:#fff !important; }',
-        '.cpc-user-msg [data-testid="stChatMessageAvatar"] { display:none !important; }',
+        '.qc-assistant-popover-body .cpc-user-msg div[data-testid="stChatMessageContent"] p,',
+        '.qc-assistant-popover-body .cpc-user-msg div[data-testid="stChatMessageContent"] li { color:#fff !important; }',
+        '.qc-assistant-popover-body .cpc-user-msg [data-testid="stChatMessageAvatar"] { display:none !important; }',
         /* ── Tin nhắn trợ lý ── */
-        '.cpc-assistant-msg div[data-testid="stChatMessageContent"] {',
+        '.qc-assistant-popover-body .cpc-assistant-msg div[data-testid="stChatMessageContent"] {',
         '  background:#fff !important; color:#1d1d1f !important;',
         '  border-radius:16px 16px 16px 4px !important;',
         '  padding:9px 13px !important;',
         '  box-shadow:0 1px 6px rgba(0,0,0,0.05) !important;',
         '  border:1px solid #eef0f3 !important;',
         '}',
-        '.cpc-assistant-msg div[data-testid="stChatMessageContent"] p,',
-        '.cpc-assistant-msg div[data-testid="stChatMessageContent"] li { color:#1d1d1f !important; }',
-        '.cpc-assistant-msg [data-testid="stChatMessageAvatar"] {',
+        '.qc-assistant-popover-body .cpc-assistant-msg div[data-testid="stChatMessageContent"] p,',
+        '.qc-assistant-popover-body .cpc-assistant-msg div[data-testid="stChatMessageContent"] li { color:#1d1d1f !important; }',
+        '.qc-assistant-popover-body .cpc-assistant-msg [data-testid="stChatMessageAvatar"] {',
         '  background:transparent !important; border:none !important;',
         '  width:30px !important; height:30px !important; margin-right:6px !important;',
         '}',
         /* ── Input area - FULL WIDTH ── */
-        'div[data-testid="stPopoverBody"] div[data-testid="stChatInput"] {',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body div[data-testid="stChatInput"],',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) div[data-testid="stChatInput"] {',
         '  background:#fff !important;',
         '  border-top:1px solid rgba(0,0,0,0.06) !important;',
         '  padding:8px 10px !important;',
         '  width:100% !important; box-sizing:border-box !important;',
         '}',
-        'div[data-testid="stPopoverBody"] div[data-testid="stChatInput"] > div {',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body div[data-testid="stChatInput"] > div,',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) div[data-testid="stChatInput"] > div {',
         '  width:100% !important; box-sizing:border-box !important;',
         '  background:#f4f5f7 !important; border:1px solid #e5e5ea !important;',
         '  border-radius:20px !important; padding:0 !important; overflow:hidden !important;',
         '}',
-        'div[data-testid="stPopoverBody"] div[data-testid="stChatInput"] textarea {',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body div[data-testid="stChatInput"] textarea,',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) div[data-testid="stChatInput"] textarea {',
         '  width:100% !important; box-sizing:border-box !important;',
         '  background:transparent !important; border:none !important;',
         '  box-shadow:none !important; color:#1d1d1f !important;',
         '  font-size:14px !important; padding:10px 45px 10px 14px !important;',
         '  line-height:1.45 !important; resize:none !important;',
         '}',
-        'div[data-testid="stPopoverBody"] div[data-testid="stChatInput"] textarea:focus {',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body div[data-testid="stChatInput"] textarea:focus,',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) div[data-testid="stChatInput"] textarea:focus {',
         '  outline:none !important;',
         '}',
-        'div[data-testid="stPopoverBody"] div[data-testid="stChatInput"] > div:focus-within {',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body div[data-testid="stChatInput"] > div:focus-within,',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) div[data-testid="stChatInput"] > div:focus-within {',
         '  border-color:#0055c4 !important;',
         '  box-shadow:0 0 0 3px rgba(0,85,196,0.12) !important;',
         '}',
-        'div[data-testid="stPopoverBody"] div[data-testid="stChatInput"] button {',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body div[data-testid="stChatInput"] button,',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) div[data-testid="stChatInput"] button {',
         '  background:#0055c4 !important; color:#fff !important;',
         '  border:none !important; border-radius:50% !important;',
         '  width:32px !important; height:32px !important;',
@@ -403,36 +446,45 @@ _JS_TEMPLATE = """
         '  padding:0 !important; cursor:pointer !important;',
         '  transition:background .15s !important;',
         '}',
-        'div[data-testid="stPopoverBody"] div[data-testid="stChatInput"] button:hover {',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body div[data-testid="stChatInput"] button:hover,',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) div[data-testid="stChatInput"] button:hover {',
         '  background:#003fa3 !important;',
         '}',
         /* ── Header action buttons ── */
-        'div[data-testid="stPopoverBody"] div[data-testid="stHorizontalBlock"] div[data-testid="column"] button {',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body div[data-testid="stHorizontalBlock"] div[data-testid="stColumn"] button,',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) div[data-testid="stHorizontalBlock"] div[data-testid="stColumn"] button {',
         '  background:transparent !important; border:none !important;',
-        '  color:#86868b !important; font-size:17px !important;',
+        '  color:#525866 !important; font-size:17px !important;',
         '  padding:0 !important; min-height:auto !important;',
         '  height:30px !important; width:30px !important;',
         '  border-radius:6px !important;',
         '  display:flex !important; align-items:center !important; justify-content:center !important;',
         '  transition:background .15s, color .15s !important;',
         '}',
-        'div[data-testid="stPopoverBody"] div[data-testid="stHorizontalBlock"] div[data-testid="column"] button:hover {',
+        'div[data-testid="stPopoverBody"].qc-assistant-popover-body div[data-testid="stHorizontalBlock"] div[data-testid="stColumn"] button:hover,',
+        'div[data-testid="stPopoverBody"]:has(.qc-assistant-anchor) div[data-testid="stHorizontalBlock"] div[data-testid="stColumn"] button:hover {',
         '  background:#ebebf0 !important; color:#1d1d1f !important;',
         '}'
     ].join('\\n');
 
     /* ===== 2. Hàm ép style và nội dung nút ===== */
     function fixPopover() {
-        var pop = D.querySelector('div[data-testid="stPopover"]');
+        var pop = getPop();
         if (!pop) return false;
+        pop.classList.add('qc-assistant-popover');
 
-        if (P.__fcp_left === undefined) {
+        var popBody = getPopBody();
+        if (popBody) {
+            popBody.classList.add('qc-assistant-popover-body');
+        }
+
+        if (W.__fcp_left === undefined) {
             pop.style.cssText = 'position:fixed !important; bottom:24px !important; right:24px !important; left:auto !important; top:auto !important; z-index:2147483646 !important;';
         } else {
-            var maxL = P.innerWidth - popWidth - 16;
-            var cl = Math.min(P.__fcp_left, maxL);
+            var maxL = W.innerWidth - popWidth - 16;
+            var cl = Math.min(W.__fcp_left, maxL);
             cl = Math.max(8, cl);
-            pop.style.cssText = 'position:fixed !important; bottom:auto !important; right:auto !important; left:' + cl + 'px !important; top:' + P.__fcp_top + 'px !important; z-index:2147483646 !important;';
+            pop.style.cssText = 'position:fixed !important; bottom:auto !important; right:auto !important; left:' + cl + 'px !important; top:' + W.__fcp_top + 'px !important; z-index:2147483646 !important;';
         }
 
         var btn = pop.querySelector('button');
@@ -454,7 +506,9 @@ _JS_TEMPLATE = """
     }
 
     function styleMessages() {
-        var messages = D.querySelectorAll('div[data-testid="stChatMessage"]');
+        var scope = getPopBody() || getPop();
+        if (!scope) return;
+        var messages = scope.querySelectorAll('div[data-testid="stChatMessage"]');
         for (var i = 0; i < messages.length; i++) {
             var msg = messages[i];
             var avt = msg.querySelector('[data-testid="stChatMessageAvatar"]');
@@ -474,24 +528,40 @@ _JS_TEMPLATE = """
         }
     }
 
+    function attachObserver() {
+        if (W.__qcAssistantObserver) {
+            try { W.__qcAssistantObserver.disconnect(); } catch (_err) {}
+            W.__qcAssistantObserver = null;
+        }
+        var target = getPop();
+        if (!target) return false;
+        var obs = new MutationObserver(function() { fixPopover(); });
+        obs.observe(target, { childList: true, subtree: true });
+        var bodyTarget = getPopBody();
+        if (bodyTarget && !target.contains(bodyTarget)) {
+            obs.observe(bodyTarget, { childList: true, subtree: true });
+        }
+        W.__qcAssistantObserver = obs;
+        return true;
+    }
+
     var tries = 0;
     function retry() {
-        if (!fixPopover() && tries++ < 30) P.setTimeout(retry, 200);
+        var ok = fixPopover();
+        if (ok) {
+            attachObserver();
+        } else if (tries++ < 30) {
+            W.setTimeout(retry, 200);
+        }
     }
     retry();
 
-    var obs = new MutationObserver(function() { fixPopover(); });
-    obs.observe(D.body, { childList: true, subtree: true });
-
     /* ===== 3. Drag & Drop ===== */
-    if (P.__fcp_drag_ok) return;
-    P.__fcp_drag_ok = true;
+    if (W.__fcp_drag_ok) return;
+    W.__fcp_drag_ok = true;
 
     var drag = false, dragEl = null;
     var sx = 0, sy = 0, il = 0, it = 0, moved = false;
-
-    function getPop()  { return D.querySelector('div[data-testid="stPopover"]'); }
-    function getBtn2() { var p = getPop(); return p ? p.querySelector('button') : null; }
 
     D.addEventListener('mousedown', function(e) {
         var btn = getBtn2();
@@ -509,10 +579,10 @@ _JS_TEMPLATE = """
         if (!drag || !dragEl) return;
         var dx = e.clientX - sx, dy = e.clientY - sy;
         if (Math.abs(dx) > 5 || Math.abs(dy) > 5) moved = true;
-        var nL = Math.max(8, Math.min(il + dx, P.innerWidth - popWidth - 10));
-        var nT = Math.max(8, Math.min(it + dy, P.innerHeight - 80));
+        var nL = Math.max(8, Math.min(il + dx, W.innerWidth - popWidth - 10));
+        var nT = Math.max(8, Math.min(it + dy, W.innerHeight - 80));
         dragEl.style.left = nL + 'px'; dragEl.style.top = nT + 'px';
-        P.__fcp_left = nL; P.__fcp_top = nT;
+        W.__fcp_left = nL; W.__fcp_top = nT;
     });
 
     D.addEventListener('mouseup', function() {
@@ -538,10 +608,10 @@ _JS_TEMPLATE = """
         var t = e.touches[0];
         var dx = t.clientX - sx, dy = t.clientY - sy;
         if (Math.abs(dx) > 5 || Math.abs(dy) > 5) moved = true;
-        var nL = Math.max(8, Math.min(il + dx, P.innerWidth - popWidth - 10));
-        var nT = Math.max(8, Math.min(it + dy, P.innerHeight - 80));
+        var nL = Math.max(8, Math.min(il + dx, W.innerWidth - popWidth - 10));
+        var nT = Math.max(8, Math.min(it + dy, W.innerHeight - 80));
         dragEl.style.left = nL + 'px'; dragEl.style.top = nT + 'px';
-        P.__fcp_left = nL; P.__fcp_top = nT;
+        W.__fcp_left = nL; W.__fcp_top = nT;
         e.preventDefault();
     }, { passive: false });
 
@@ -562,47 +632,24 @@ _JS_TEMPLATE = """
 """
 
 
-def render_floating_assistant():
-    """
-    Bong bóng Trợ lý AI QA/QC Co-pilot — nổi tự do, kéo thả được.
-    v5: AI fallback với trích dẫn nguồn, chat input full-width, popover không tràn.
-    """
-    # ── Session state ──────────────────────────────────────────────────────────
-    if "copilot_messages" not in st.session_state:
-        st.session_state.copilot_messages = [
-            {
-                "role": "assistant",
-                "content": (
-                    "👋 Xin chào! Tôi là **Trợ lý AI QC** của CPC1HN.\n\n"
-                    "Tôi có thể giúp:\n"
-                    "- 🔍 **Tra cứu thuốc thử & dung dịch** từ thư viện hệ thống (EP, USP, BP, DĐVN...)\n"
-                    "- 📋 **Hỏi đáp chuyên môn** QA/QC Dược phẩm — có trích dẫn nguồn cụ thể\n"
-                    "- 🗂️ **Hướng dẫn** quy trình SOP & vận hành hệ thống\n\n"
-                    "Hãy gửi câu hỏi cho tôi nhé!"
-                ),
-            }
-        ]
-    if "copilot_expanded" not in st.session_state:
-        st.session_state.copilot_expanded = False
-    if "copilot_popover_open" not in st.session_state:
-        st.session_state.copilot_popover_open = False
-
+@st.fragment
+def _render_assistant_fragment() -> None:
+    """Isolated fragment for floating QA/QC assistant popover and chat streaming."""
     def close_copilot_popover():
         st.session_state.copilot_popover_open = False
 
-    # ── Kích thước động ───────────────────────────────────────────────────────
-    popWidth  = 720 if st.session_state.copilot_expanded else 420
+    popWidth = 720 if st.session_state.copilot_expanded else 420
     popHeight = 690 if st.session_state.copilot_expanded else 590
     chat_height = 490 if st.session_state.copilot_expanded else 400
 
-    # ── Inject CSS + JS vào parent document ────────────────────────────────────
+    # ── Inject CSS + JS trực tiếp vào DOM chính qua st.html ──────────────────
     js_code = _JS_TEMPLATE
     js_code = js_code.replace("{robot_svg_bubble}", _ROBOT_SVG_BUBBLE.replace("\n", " "))
     js_code = js_code.replace("{robot_svg_avatar}", _ROBOT_SVG_AVATAR.replace("\n", " "))
     js_code = js_code.replace("{popWidth}", str(popWidth))
     js_code = js_code.replace("{popHeight}", str(popHeight))
 
-    components.html(f"<script>{js_code}</script>", height=0, width=0)
+    st.html(f"<script>{js_code}</script>", unsafe_allow_javascript=True)
 
     # ── Popover chính ─────────────────────────────────────────────────────────
     with st.popover("🤖", key="copilot_popover_open", on_change="rerun"):
@@ -613,7 +660,7 @@ def render_floating_assistant():
         with hcol_left:
             st.markdown(
                 f"""
-                <div style="display:flex;align-items:center;gap:8px;padding:2px 0;">
+                <div class="qc-assistant-anchor" data-qc-assistant="1" style="display:flex;align-items:center;gap:8px;padding:2px 0;">
                      <div style="width:32px;height:32px;border-radius:50%;overflow:hidden;border:1.5px solid #ff3b30;background:#fff;display:flex;align-items:center;justify-content:center;flex-shrink:0;">
                         {_ROBOT_SVG_AVATAR}
                     </div>
@@ -633,13 +680,13 @@ def render_floating_assistant():
                 st.session_state.copilot_messages = [
                     {"role": "assistant", "content": "🗑️ Lịch sử đã dọn dẹp. Tôi sẵn sàng hỗ trợ!"}
                 ]
-                st.rerun()
+                st.rerun(scope="fragment")
 
         with hcol_expand:
             icon_expand = "🗗" if st.session_state.copilot_expanded else "🗖"
             if st.button(icon_expand, key="copilot_toggle_size", help="Phóng to / Thu nhỏ"):
                 st.session_state.copilot_expanded = not st.session_state.copilot_expanded
-                st.rerun()
+                st.rerun(scope="fragment")
 
         with hcol_close:
             st.button("➖", key="copilot_close_btn", help="Ẩn trợ lý", on_click=close_copilot_popover)
@@ -749,10 +796,41 @@ def render_floating_assistant():
                         )
                         st.markdown(cleaned_response)
 
-            # Lưu phản hồi
+            # Lưu phản hồi (không gọi st.rerun() sau write_stream để tránh tải lại toàn trang)
             st.session_state.copilot_messages.append({
                 "role": "assistant",
                 "content": cleaned_response,
                 "source": source_label if db_context else None,
             })
-            st.rerun()
+
+
+def render_floating_assistant(visible: bool = True):
+    """
+    Bong bóng Trợ lý AI QA/QC Co-pilot — nổi tự do, kéo thả được.
+    v6: Chạy trong @st.fragment, dùng st.html(..., unsafe_allow_javascript=True),
+    cô lập CSS popover và MutationObserver theo container trợ lý.
+    """
+    if not visible:
+        return
+
+    # ── Session state ──────────────────────────────────────────────────────────
+    if "copilot_messages" not in st.session_state:
+        st.session_state.copilot_messages = [
+            {
+                "role": "assistant",
+                "content": (
+                    "👋 Xin chào! Tôi là **Trợ lý AI QC** của CPC1HN.\n\n"
+                    "Tôi có thể giúp:\n"
+                    "- 🔍 **Tra cứu thuốc thử & dung dịch** từ thư viện hệ thống (EP, USP, BP, DĐVN...)\n"
+                    "- 📋 **Hỏi đáp chuyên môn** QA/QC Dược phẩm — có trích dẫn nguồn cụ thể\n"
+                    "- 🗂️ **Hướng dẫn** quy trình SOP & vận hành hệ thống\n\n"
+                    "Hãy gửi câu hỏi cho tôi nhé!"
+                ),
+            }
+        ]
+    if "copilot_expanded" not in st.session_state:
+        st.session_state.copilot_expanded = False
+    if "copilot_popover_open" not in st.session_state:
+        st.session_state.copilot_popover_open = False
+
+    _render_assistant_fragment()

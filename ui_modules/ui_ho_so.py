@@ -10,28 +10,31 @@ import unicodedata
 import re
 import concurrent.futures
 
+from core.custom_components import _drag_drop_reorder
 from core.doc_processor import (
     tcnl_scan_criteria_and_limits,
     tcnl_ai_semantic_reconciliation,
-    tcnl_extract_monograph_name,
     clean_bilingual_slashes_to_vietnamese,
     node_phase_2_deep_extract,
     node_phase_2_deep_extract_v2,
-    node_phase_2_extract_other_criteria,
     prepare_file_for_ai,
     safe_json_loads,
     invalidate_instruction_cache,
 )
+from core.processing.tcnl_ui_logic import (
+    _extract_relevant_snippets,
+    _find_matched_sop,
+    _highlight_keywords_in_text,
+    _load_master as _core_load_master,
+    _match_name_to_master_id as _core_match_name_to_master_id,
+    _merge_criteria_union,
+    _normalize_name,
+    extract_raw_docs_pages,
+    load_sop_lib,
+)
 from core.word_exporter import node_4_generate_word
 from core.key_manager import load_model_config, get_default_model_for_task
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
-
-# Import fuzzy matching and snippet utilities from ui_tcnl
-from ui_modules.ui_tcnl import (
-    _normalize_name, _fuzzy_match_single, _fuzzy_match, _merge_criteria_union, _find_matched_sop,
-    _highlight_keywords_in_text, _extract_relevant_snippets
-)
-from ui_modules.ui_sop_library import load_sop_lib
 from core.ai_handler import (
     call_ai_engine,
     clean_translation_prefix,
@@ -39,12 +42,21 @@ from core.ai_handler import (
     translate_text_to_vietnamese_only,
 )
 
-import streamlit.components.v1 as components
 
-# Khai báo component kéo thả (Module level để tránh đăng ký lại nhiều lần)
-_parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_component_dir = os.path.join(_parent_dir, "core", "drag_drop_component")
-_drag_drop_reorder = components.declare_component("drag_drop_reorder", path=_component_dir)
+def _ensure_ho_so_state() -> None:
+    """Khởi tạo các biến session state cơ sở và phase cho ui_ho_so."""
+    defaults = {
+        "is_done": False,
+        "translated_text": "",
+        "extra_text_display": "",
+        "json_data": {},
+        "final_io": None,
+        "file_name": "KQ.docx",
+        "ho_so_phase": 0,
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
 
 # Callbacks for bilingual translations to avoid StreamlitAPIException
 def translate_ho_so_name_callback(key):
@@ -273,23 +285,12 @@ METHOD_FILE = resolve_repo_path("method_library.json")
 # TIỆN ÍCH
 # =====================================================================
 def _load_master():
-    target = resolve_repo_path(MASTER_FILE)
-    data, meta = safe_read_json(
-        target,
-        default_factory=dict,
-        expected_type=dict,
-        allow_overwrite_on_corrupt=False,
-    )
-    if not meta["ok"]:
+    def _on_err(msg: str):
         try:
-            st.error(
-                f"❌ Không thể đọc {os.path.basename(target)}: {meta['error']}. "
-                "Dữ liệu gốc được giữ nguyên (không ghi đè)."
-            )
+            st.error(msg)
         except Exception:
             pass
-        return {}
-    return data
+    return _core_load_master(MASTER_FILE, on_error=_on_err)
 
 MAX_HSNL_SLOTS = 50  # Số slot tối đa cho chỉ tiêu không có bảng
 
@@ -310,54 +311,12 @@ def _criteria_has_table(ma_id, master_data):
         return False
     return bool(master_data[ma_id].get("bang_di_kem", ""))
 
-def _contains_whole_phrase(haystack: str, needle: str) -> bool:
-    if not haystack or not needle:
-        return False
-    return bool(re.search(r'(?<!\w)' + re.escape(needle) + r'(?!\w)', haystack))
-
 
 def _match_name_to_master_id(name, master_data):
     """Tìm Mã ID trong criteria_master.json khớp với tên chỉ tiêu AI quét được.
-    Trả về (ma_id, ten_hien_thi) hoặc (None, None) nếu không khớp.
+    Ủy quyền về core.processing.tcnl_ui_logic._match_name_to_master_id.
     """
-    if not name:
-        return None, None
-    norm_name = _normalize_name(name)
-    
-    # 1. Khớp chính xác (Normalized hoặc khớp với key)
-    for ma_id, config in master_data.items():
-        ten_hien_thi = config.get("ten_hien_thi", "")
-        if _normalize_name(ten_hien_thi) == norm_name or norm_name == _normalize_name(ma_id):
-            return ma_id, ten_hien_thi
-            
-    # 2. Xử lý đặc biệt cho Định tính
-    if "dinh tinh" in norm_name or "identification" in norm_name:
-        return "dinh_tinh", master_data.get("dinh_tinh", {}).get("ten_hien_thi", "Định tính (Nhóm I, II / Chung)")
-
-    # 3. Khớp chuỗi con có ranh giới từ (Whole-word/phrase guard)
-    ash_words = {"tro", "ash", "ignition", "nung", "can"}
-    name_words = set(norm_name.split())
-    has_ash_scanned = bool(name_words & ash_words)
-    for ma_id, config in master_data.items():
-        ten_hien_thi = config.get("ten_hien_thi", "")
-        norm_master = _normalize_name(ten_hien_thi)
-        if not norm_master:
-            continue
-        if _contains_whole_phrase(norm_name, norm_master) or _contains_whole_phrase(norm_master, norm_name):
-            master_words = set(norm_master.split())
-            has_ash_master = bool(master_words & ash_words)
-            if has_ash_scanned != has_ash_master:
-                continue
-            return ma_id, ten_hien_thi
-            
-    # 4. Khớp mờ (Fuzzy matching)
-    if len(norm_name) > 2:
-        for ma_id, config in master_data.items():
-            ten_hien_thi = config.get("ten_hien_thi", "")
-            if _fuzzy_match(name, ten_hien_thi):
-                return ma_id, ten_hien_thi
-            
-    return None, None
+    return _core_match_name_to_master_id(name, master_data)
 
 def draw_progress(placeholder, percent, text_status):
     esc_percent = html.escape(str(percent), quote=True)
@@ -387,6 +346,7 @@ def draw_node(placeholder, status, title, desc=""):
 # =====================================================================
 def render_ho_so_phase_1():
     """Hiển thị bảng chỉ tiêu AI đã quét để user tích chọn, gán SOP và sắp xếp (Bước 2a, 2ab, 2b)."""
+    _ensure_ho_so_state()
     st.divider()
     
     # Khởi tạo subphase
@@ -452,7 +412,7 @@ def render_ho_so_phase_1():
             st.button(
                 "⚡ Nghiêm ngặt nhất",
                 key="btn_ho_so_tightest",
-                use_container_width=True,
+                width="stretch",
                 help="Tự động áp dụng giới hạn có khoảng hẹp hơn / mức tạp thấp hơn",
                 on_click=_on_ho_so_apply_bulk_mode,
                 args=("tightest",),
@@ -461,7 +421,7 @@ def render_ho_so_phase_1():
             st.button(
                 "📘 Theo Dược điển",
                 key="btn_ho_so_all_dd",
-                use_container_width=True,
+                width="stretch",
                 help="Áp dụng toàn bộ giới hạn theo quy định Dược điển",
                 on_click=_on_ho_so_apply_bulk_mode,
                 args=("dd",),
@@ -470,13 +430,13 @@ def render_ho_so_phase_1():
             st.button(
                 "📙 Theo COA",
                 key="btn_ho_so_all_coa",
-                use_container_width=True,
+                width="stretch",
                 help="Áp dụng toàn bộ giới hạn theo phiếu kiểm nghiệm COA",
                 on_click=_on_ho_so_apply_bulk_mode,
                 args=("coa",),
             )
         with b_c4:
-            if st.button("🔍 AI Quét bù chỉ tiêu sót", key="btn_ho_so_ai_audit", use_container_width=True, help="AI sẽ rà soát lại toàn bộ tài liệu gốc theo từng dòng để phát hiện và bổ sung bất kỳ chỉ tiêu nào bị bỏ sót"):
+            if st.button("🔍 AI Quét bù chỉ tiêu sót", key="btn_ho_so_ai_audit", width="stretch", help="AI sẽ rà soát lại toàn bộ tài liệu gốc theo từng dòng để phát hiện và bổ sung bất kỳ chỉ tiêu nào bị bỏ sót"):
                 _sync_ho_so_comparison_editor_data()
                 with st.spinner("🔍 AI đang kiểm toán lại toàn bộ tài liệu gốc để tìm các chỉ tiêu bị bỏ sót..."):
                     try:
@@ -625,7 +585,7 @@ KẾT QUẢ: Trả về JSON Array:
                         
                     new_add_final = st.text_area("Giới hạn chốt cho Hồ sơ (* Bắt buộc):", key="ho_so_card_add_final_inp", placeholder="Nhập giới hạn chốt...")
                     
-                    if st.button("💾 Lưu & Thêm Chỉ Tiêu Này Vào Danh Sách", type="primary", use_container_width=True, key="btn_ho_so_save_new_crit"):
+                    if st.button("💾 Lưu & Thêm Chỉ Tiêu Này Vào Danh Sách", type="primary", width="stretch", key="btn_ho_so_save_new_crit"):
                         if not new_add_name.strip():
                             st.error("⚠️ Vui lòng nhập tên chỉ tiêu trước khi lưu!")
                         else:
@@ -752,7 +712,7 @@ KẾT QUẢ: Trả về JSON Array:
                                 st.button(
                                     btn_label,
                                     key=f"btn_get_src_{src_name}_{row_id}",
-                                    use_container_width=True,
+                                    width="stretch",
                                     on_click=_on_ho_so_apply_single_limit,
                                     args=(row_id, val_src),
                                 )
@@ -761,7 +721,7 @@ KẾT QUẢ: Trả về JSON Array:
                         st.button(
                             "🗑️ Xóa",
                             key=f"btn_ho_so_del_card_{row_id}",
-                            use_container_width=True,
+                            width="stretch",
                             help="Xóa chỉ tiêu này khỏi hồ sơ",
                             on_click=_on_ho_so_delete_card,
                             args=(row_id,),
@@ -790,7 +750,7 @@ KẾT QUẢ: Trả về JSON Array:
                 disabled=source_labels + (["Đánh giá & Khuyến nghị"] if "Đánh giá & Khuyến nghị" in display_cols else []),
                 num_rows="dynamic",
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
                 key=f"ho_so_comparison_editor_{editor_ver}",
                 on_change=sync_ho_so_comparison_editor_callback,
             )
@@ -945,7 +905,7 @@ KẾT QUẢ: Trả về JSON Array:
         st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
         
         # Nút chuyển sang bước gán SOP mẫu
-        if st.button("➡️ Xác Nhận Chốt & Chọn Phương Pháp Mẫu", type="primary", use_container_width=True):
+        if st.button("➡️ Xác Nhận Chốt & Chọn Phương Pháp Mẫu", type="primary", width="stretch"):
             if tbl_view_mode != "📑 Xuống dòng đầy đủ (Xem chi tiết 100%)":
                 _sync_ho_so_comparison_editor_data()
             df_to_save = _ensure_row_ids(st.session_state.ho_so_scan_df).copy().reset_index(drop=True)
@@ -1033,11 +993,11 @@ KẾT QUẢ: Trả về JSON Array:
         
         c_back, c_next = st.columns(2)
         with c_back:
-            if st.button("⬅️ Quay lại Bước 2a: Chốt lại chỉ tiêu", use_container_width=True):
+            if st.button("⬅️ Quay lại Bước 2a: Chốt lại chỉ tiêu", width="stretch"):
                 st.session_state.ho_so_chot_done = False
                 st.rerun()
         with c_next:
-            if st.button("➡️ Xác Nhận Phương Pháp & Tiếp Tục Sắp Xếp", type="primary", use_container_width=True):
+            if st.button("➡️ Xác Nhận Phương Pháp & Tiếp Tục Sắp Xếp", type="primary", width="stretch"):
                 for idx, row in sorted_df.iterrows():
                     row_id = str(row["_row_id"])
                     st.session_state.ho_so_selected_sops[row_id] = st.session_state[f"ho_so_sel_sop_{row_id}"]
@@ -1073,16 +1033,16 @@ KẾT QUẢ: Trả về JSON Array:
         # Hiển thị bảng xem trước thứ tự (read-only)
         st.markdown("##### 👁️ Bảng xem trước thứ tự chỉ tiêu:")
         preview_df = sorted_df[["STT", "Tên Chỉ Tiêu", "Giới hạn chốt"]].copy()
-        st.dataframe(preview_df, use_container_width=True, hide_index=True)
+        st.dataframe(preview_df, width="stretch", hide_index=True)
         
         c_back, c_next = st.columns(2)
         with c_back:
-            if st.button("⬅️ Quay lại Bước 2ab: Chọn lại phương pháp mẫu", use_container_width=True):
+            if st.button("⬅️ Quay lại Bước 2ab: Chọn lại phương pháp mẫu", width="stretch"):
                 st.session_state.ho_so_sop_done = False
                 st.rerun()
                 
         with c_next:
-            if st.button("🚀 Bước 2: Chốt & Bóc Tách Chi Tiết", type="primary", use_container_width=True):
+            if st.button("🚀 Bước 2: Chốt & Bóc Tách Chi Tiết", type="primary", width="stretch"):
                 # Thu thập chỉ tiêu đã sắp xếp
                 sorted_df = _ensure_row_ids(sorted_df)
                 selected = []
@@ -1371,6 +1331,7 @@ KẾT QUẢ: Trả về JSON Array:
 # PHASE 2: BẢN NHÁP + CHỈNH SỬA
 # =====================================================================
 def render_ho_so_phase_2():
+    _ensure_ho_so_state()
     sop_library = load_sop_lib()
     master_data = st.session_state.ho_so_master_data
     st.divider()
@@ -1438,7 +1399,7 @@ def render_ho_so_phase_2():
     with c_hdr_col:
         st.markdown("#### 📋 Các chỉ tiêu đã bóc tách:")
     with c_trans_col:
-        if st.button(_btn_label, type="secondary", use_container_width=True, help=_btn_help):
+        if st.button(_btn_label, type="secondary", width="stretch", help=_btn_help):
             _def_p3, _def_m3 = get_default_model_for_task("fast", provider_preference=st.session_state.get("ho_so_p3"))
             p3 = st.session_state.get("ho_so_p3") or _def_p3
             m3 = st.session_state.get("ho_so_m3") or _def_m3
@@ -1633,7 +1594,7 @@ def render_ho_so_phase_2():
                             with col:
                                 c_hdr, c_btn = st.columns([2.5, 1.5])
                                 c_hdr.markdown(f"**{title}**")
-                                if c_btn.button(btn_label, key=f"{key_prefix}_{k}_{display_idx}", use_container_width=True):
+                                if c_btn.button(btn_label, key=f"{key_prefix}_{k}_{display_idx}", width="stretch"):
                                     st.session_state[f"edit_crit_{k}"] = val
                                     st.rerun()
                                 st.text_area(
@@ -1769,7 +1730,7 @@ def render_ho_so_phase_2():
                         with col:
                             c_hdr_h, c_btn_h = st.columns([2, 1.5])
                             c_hdr_h.markdown(f"**{title}**")
-                            if c_btn_h.button("📋 Sử dụng", key=f"{key_prefix_h}_{hk}", use_container_width=True):
+                            if c_btn_h.button("📋 Sử dụng", key=f"{key_prefix_h}_{hk}", width="stretch"):
                                 st.session_state[f"edit_hsnl_pp_{hk}"] = val
                                 st.rerun()
                             st.text_area(
@@ -1825,7 +1786,7 @@ def render_ho_so_phase_2():
                 )
 
     st.divider()
-    if st.button("🚀 Bước 3: Xác Nhận & Xuất File Word", type="primary", use_container_width=True):
+    if st.button("🚀 Bước 3: Xác Nhận & Xuất File Word", type="primary", width="stretch"):
         ph_node = st.empty()
         draw_node(ph_node, "running", "Node 3: Kết xuất Word", "Đang nạp dữ liệu vào template...")
 
@@ -1965,18 +1926,21 @@ def render_ho_so_phase_2():
                     
                     final_json[_sub_k] = _formatted_dt
 
-            # --- XỬ LÝ CÁC THAM SỐ ĐIỀU KIỆN SẮC KÝ HPLC ---
-            HPLC_CONDITION_PARAMS = [
-                "gioi_han", "cot", "detector", "toc_do_dong",
+            # --- XỬ LÝ CÁC THAM SỐ ĐIỀU KIỆN SẮC KÝ HPLC (CÔ LẬP NAMESPACE dl_ / tc1_ / tc2_ / tc3_) ---
+            _HPLC_PARAM_NAMES = (
+                "cot", "detector", "toc_do_dong",
                 "nhiet_do_cot", "nhiet_do_buong_tiem", "the_tich_tiem",
-                "thoi_gian_chay", "chuan_doi_chieu",
+                "thoi_gian_chay",
+            )
+            HPLC_CONDITION_PARAMS = [
+                "gioi_han", *_HPLC_PARAM_NAMES, "chuan_doi_chieu",
                 "thich_hop_he_thong_1", "thich_hop_he_thong_2",
                 "thich_hop_he_thong_3", "thich_hop_he_thong_4",
                 "cot_2", "detector_2", "toc_do_dong_2", "nhiet_do_cot_2", "nhiet_do_buong_tiem_2", "the_tich_tiem_2", "thoi_gian_chay_2",
-                "cot_3", "detector_3", "toc_do_dong_3", "nhiet_do_cot_3", "nhiet_do_buong_tiem_3", "the_tich_tiem_3", "thoi_gian_chay_3"
+                "cot_3", "detector_3", "toc_do_dong_3", "nhiet_do_cot_3", "nhiet_do_buong_tiem_3", "the_tich_tiem_3", "thoi_gian_chay_3",
             ]
             hplc_val = str(final_json.get("dinh_luong_hplc", "XOA_HANG")).strip().upper()
-            is_hplc_val_active = hplc_val and hplc_val not in ["XOA_HANG", "XOA_DONG"]
+            is_hplc_val_active = bool(hplc_val and hplc_val not in ["XOA_HANG", "XOA_DONG"])
 
             # Thu thập danh sách các phép thử tạp chất HPLC riêng biệt
             tc_list = []
@@ -1994,7 +1958,6 @@ def render_ho_so_phase_2():
                 params = {}
                 if not text:
                     return params
-                import re
                 lines = str(text).replace("\\n", "\n").split("\n")
                 for line in lines:
                     line_str = line.strip()
@@ -2005,7 +1968,7 @@ def render_ho_so_phase_2():
                         parts = line_clean.split(":", 1)
                         key_part = parts[0].strip().lower()
                         val_part = parts[1].strip()
-                        
+
                         if any(k in key_part for k in ["cột sắc ký", "cột", "column"]):
                             params["cot"] = val_part
                         elif any(k in key_part for k in ["detector", "đầu dò", "spectrophotometer"]):
@@ -2023,34 +1986,11 @@ def render_ho_so_phase_2():
                             params["thoi_gian_chay"] = val_part
                 return params
 
-            extracted_params = {}
-            if is_hplc_val_active:
-                extracted_params = extract_hplc_param_from_text(final_json.get("dinh_luong_hplc", ""))
-            
-            if is_tc_active:
-                tc_extracted = extract_hplc_param_from_text(tc_list[0])
-                for pk, pv in tc_extracted.items():
-                    if not extracted_params.get(pk) and pv:
-                        extracted_params[pk] = pv
-
-            for param in HPLC_CONDITION_PARAMS:
-                if param == "gioi_han":
-                    final_json[param] = "" if is_hplc_val_active else "XOA_HANG"
-                elif param.endswith("_2") or param.endswith("_3"):
-                    # Các tham số phụ cho Form 2 & Form 3 tạp chất
-                    final_json[param] = "XOA_HANG"
-                else:
-                    if param in extracted_params and extracted_params[param]:
-                        final_json[param] = extracted_params[param]
-                    elif param not in final_json or not str(final_json.get(param, "")).strip():
-                        final_json[param] = "" if is_hplc_active else "XOA_HANG"
-
             # Tự động lược bỏ phần "A. Điều kiện sắc ký" và bảng chương trình chạy Gradient để không lặp lại trong nội dung kết xuất
             def strip_hplc_conditions_section(text):
                 if not text or str(text).strip() in ["XOA_HANG", "XOA_DONG", ""]:
                     return text
-                import re
-                
+
                 def line_clean_for_regex(s):
                     return s.replace("**", "").replace("*", "").replace("__", "").replace("_", "").strip()
 
@@ -2058,31 +1998,31 @@ def render_ho_so_phase_2():
                 lines = normalized_text.split("\n")
                 new_lines = []
                 in_section_a = False
-                
+
                 a_pattern = re.compile(r'^\s*(đại|điều kiện sắc ký|chromatographic conditions)', re.IGNORECASE)
                 b_pattern = re.compile(r'^\s*(nội dung|cách tiến hành|chuẩn bị mẫu|procedure|thích hợp hệ thống|system suitability)', re.IGNORECASE)
-                
+
                 for line in lines:
                     line_strip = line.strip()
                     cleaned_line = line_clean_for_regex(line_strip)
-                    
+
                     if line_strip.count("|") >= 2:
                         continue
-                    
+
                     cleaned_without_prefix = re.sub(r'^[a-zA-Z]\.\s*', '', cleaned_line).strip()
-                    
+
                     if a_pattern.match(cleaned_without_prefix):
                         in_section_a = True
                         continue
-                        
+
                     if b_pattern.match(cleaned_without_prefix):
                         in_section_a = False
-                        
+
                     if in_section_a:
                         continue
-                        
+
                     new_lines.append(line)
-                    
+
                 result_text = "\n".join(new_lines)
                 result_text = re.sub(r'\n{3,}', '\n\n', result_text)
                 return result_text.strip()
@@ -2091,27 +2031,27 @@ def render_ho_so_phase_2():
                 rows = []
                 if not text or str(text).strip() in ["XOA_HANG", "XOA_DONG", ""]:
                     return rows
-                
+
                 lines = str(text).replace("\\n", "\n").split("\n")
                 for line in lines:
                     line_str = line.strip()
                     if not line_str:
                         continue
-                    
+
                     if "|" in line_str:
                         parts = [p.strip() for p in line_str.split("|")]
                         if line_str.startswith("|"):
                             parts = parts[1:]
                         if line_str.endswith("|"):
                             parts = parts[:-1]
-                            
+
                         if any(p and all(c in "-: " for c in p) for p in parts):
                             continue
-                            
+
                         parts_joined = " ".join(parts).lower()
                         if any(w in parts_joined for w in ["thời gian", "time", "pha động", "dung dịch", "a (%)", "b (%)"]):
                             continue
-                            
+
                         if len(parts) >= 2:
                             tg = parts[0]
                             pha_a = parts[1]
@@ -2126,7 +2066,7 @@ def render_ho_so_phase_2():
             def split_tap_chat_at_gradient(text, has_gradient):
                 if not has_gradient or not text:
                     return text, ""
-                
+
                 lines = text.split("\n")
                 gradient_heading_idx = None
                 for idx, line in enumerate(lines):
@@ -2138,10 +2078,10 @@ def render_ho_so_phase_2():
                     ]):
                         gradient_heading_idx = idx
                         break
-                
+
                 if gradient_heading_idx is None:
                     return text, ""
-                
+
                 part_a_lines = lines[:gradient_heading_idx + 1]
                 remaining = lines[gradient_heading_idx + 1:]
                 part_b_lines = []
@@ -2150,94 +2090,114 @@ def render_ho_so_phase_2():
                     if ln_strip.startswith("|") or (ln_strip and all(c in "-| " for c in ln_strip)):
                         continue
                     part_b_lines.append(ln)
-                
+
                 part_a = "\n".join(part_a_lines).rstrip("\n")
                 part_b = "\n".join(part_b_lines).lstrip("\n")
                 return part_a, part_b
 
-            # Trích xuất chương trình chạy Gradient
-            gradient_rows = []
-            if is_hplc_val_active:
-                gradient_rows = extract_gradient_table_from_text(final_json.get("dinh_luong_hplc", ""))
-            if not gradient_rows and is_tc_active:
-                gradient_rows = extract_gradient_table_from_text(tc_list[0])
-            
-            has_gradient = len(gradient_rows) > 0
-            final_json["bang_gradient"] = "" if has_gradient else "GR_XOA"
-            
-            for i in range(1, 16):
-                tg_key = f"gr_tg_{i}"
-                a_key = f"gr_a_{i}"
-                b_key = f"gr_b_{i}"
-                if has_gradient and (i - 1) < len(gradient_rows):
-                    row_data = gradient_rows[i - 1]
-                    final_json[tg_key] = row_data["thoi_gian"]
-                    final_json[a_key] = row_data["pha_a"]
-                    final_json[b_key] = row_data["pha_b"]
-                else:
-                    final_json[tg_key] = "GR_XOA"
-                    final_json[a_key] = "GR_XOA"
-                    final_json[b_key] = "GR_XOA"
+            def _populate_gradient_namespace(target_dict, ns_prefix, grad_rows):
+                has_grad = len(grad_rows) > 0
+                target_dict[f"{ns_prefix}bang_gradient"] = "" if has_grad else "GR_XOA"
+                for i in range(1, 16):
+                    if has_grad and (i - 1) < len(grad_rows):
+                        row_data = grad_rows[i - 1]
+                        target_dict[f"{ns_prefix}gr_tg_{i}"] = row_data["thoi_gian"]
+                        target_dict[f"{ns_prefix}gr_a_{i}"] = row_data["pha_a"]
+                        target_dict[f"{ns_prefix}gr_b_{i}"] = row_data["pha_b"]
+                    else:
+                        target_dict[f"{ns_prefix}gr_tg_{i}"] = "GR_XOA"
+                        target_dict[f"{ns_prefix}gr_a_{i}"] = "GR_XOA"
+                        target_dict[f"{ns_prefix}gr_b_{i}"] = "GR_XOA"
+                return has_grad
 
-            # Áp dụng strip để lược bỏ A. Điều kiện sắc ký và bảng Gradient
+            # ── 1. ĐỊNH LƯỢNG HPLC (dl_*) ────────────────────────────────────
+            dl_raw_hplc = final_json.get("dinh_luong_hplc", "") if is_hplc_val_active else ""
+            dl_extracted = extract_hplc_param_from_text(dl_raw_hplc) if is_hplc_val_active else {}
+            for p_name in _HPLC_PARAM_NAMES:
+                if is_hplc_val_active:
+                    final_json[f"dl_{p_name}"] = dl_extracted.get(p_name) or str(final_json.get(f"dl_{p_name}", "") or "").strip()
+                else:
+                    final_json[f"dl_{p_name}"] = "XOA_HANG"
+
+            dl_gradient_rows = extract_gradient_table_from_text(dl_raw_hplc) if is_hplc_val_active else []
+            dl_has_gradient = _populate_gradient_namespace(final_json, "dl_", dl_gradient_rows)
+
             if is_hplc_val_active:
-                stripped_hplc = strip_hplc_conditions_section(final_json.get("dinh_luong_hplc", ""))
-                dl_part_a, dl_part_b = split_tap_chat_at_gradient(stripped_hplc, has_gradient)
+                stripped_hplc = strip_hplc_conditions_section(dl_raw_hplc)
+                dl_part_a, dl_part_b = split_tap_chat_at_gradient(stripped_hplc, dl_has_gradient)
+                final_json["dl_hplc_a"] = dl_part_a
+                final_json["dl_hplc_b"] = dl_part_b
                 final_json["dinh_luong_hplc_a"] = dl_part_a
                 final_json["dinh_luong_hplc_b"] = dl_part_b
                 final_json["dinh_luong_hplc"] = stripped_hplc
                 final_json["bang_dinh_luong_hplc"] = ""
             else:
+                final_json["dl_hplc_a"] = "XOA_HANG"
+                final_json["dl_hplc_b"] = "XOA_HANG"
                 final_json["dinh_luong_hplc_a"] = "XOA_HANG"
                 final_json["dinh_luong_hplc_b"] = "XOA_HANG"
                 final_json["dinh_luong_hplc"] = "XOA_HANG"
                 final_json["bang_dinh_luong_hplc"] = "XOA_HANG"
-            
-            # --- ĐIỀN CHÍNH XÁC VÀO CÁC FORM TẠP CHẤT HPLC (1, 2, 3) ---
-            # Form 1:
-            if len(tc_list) >= 1:
-                tc1_raw = tc_list[0]
-                stripped_tc1 = strip_hplc_conditions_section(tc1_raw)
-                tc1_a, tc1_b = split_tap_chat_at_gradient(stripped_tc1, has_gradient)
-                final_json["tap_chat_1_gh"] = ""
-                final_json["tap_chat_1_a"] = tc1_a
-                final_json["tap_chat_1_b"] = tc1_b
-                final_json["tap_chat_hplc_a"] = tc1_a
-                final_json["tap_chat_hplc_b"] = tc1_b
-                final_json["tap_chat_hplc"] = stripped_tc1
-            else:
-                final_json["tap_chat_1_gh"] = "XOA_HANG"
-                final_json["tap_chat_1_a"] = "XOA_HANG"
-                final_json["tap_chat_1_b"] = "XOA_HANG"
-                final_json["tap_chat_hplc_a"] = "XOA_HANG"
-                final_json["tap_chat_hplc_b"] = "XOA_HANG"
-                final_json["tap_chat_hplc"] = "XOA_HANG"
 
-            # Form 2:
-            if len(tc_list) >= 2:
-                tc2_raw = tc_list[1]
-                stripped_tc2 = strip_hplc_conditions_section(tc2_raw)
-                tc2_a, tc2_b = split_tap_chat_at_gradient(stripped_tc2, False)
-                final_json["tap_chat_2_gh"] = ""
-                final_json["tap_chat_2_a"] = tc2_a
-                final_json["tap_chat_2_b"] = tc2_b
-            else:
-                final_json["tap_chat_2_gh"] = "XOA_HANG"
-                final_json["tap_chat_2_a"] = "XOA_HANG"
-                final_json["tap_chat_2_b"] = "XOA_HANG"
+            # ── 2. TẠP CHẤT HPLC 1, 2, 3 (tc1_*, tc2_*, tc3_*) ───────────────
+            tc1_gradient_rows = []
+            for tc_idx, tc_prefix in ((0, "tc1"), (1, "tc2"), (2, "tc3")):
+                slot_num = tc_idx + 1
+                if len(tc_list) > tc_idx:
+                    tc_raw = tc_list[tc_idx]
+                    tc_params = extract_hplc_param_from_text(tc_raw)
+                    for p_name in _HPLC_PARAM_NAMES:
+                        final_json[f"{tc_prefix}_{p_name}"] = tc_params.get(p_name, "") or ""
+                    tc_grad_rows = extract_gradient_table_from_text(tc_raw)
+                    if tc_idx == 0:
+                        tc1_gradient_rows = tc_grad_rows
+                    tc_has_grad = _populate_gradient_namespace(final_json, f"{tc_prefix}_", tc_grad_rows)
+                    stripped_tc = strip_hplc_conditions_section(tc_raw)
+                    tc_a, tc_b = split_tap_chat_at_gradient(stripped_tc, tc_has_grad)
+                    final_json[f"{tc_prefix}_a"] = tc_a
+                    final_json[f"{tc_prefix}_b"] = tc_b
+                    final_json[f"tap_chat_{slot_num}_gh"] = ""
+                    final_json[f"tap_chat_{slot_num}_a"] = tc_a
+                    final_json[f"tap_chat_{slot_num}_b"] = tc_b
+                    if tc_idx == 0:
+                        final_json["tap_chat_hplc_a"] = tc_a
+                        final_json["tap_chat_hplc_b"] = tc_b
+                        final_json["tap_chat_hplc"] = stripped_tc
+                else:
+                    for p_name in _HPLC_PARAM_NAMES:
+                        final_json[f"{tc_prefix}_{p_name}"] = "XOA_HANG"
+                    _populate_gradient_namespace(final_json, f"{tc_prefix}_", [])
+                    final_json[f"{tc_prefix}_a"] = "XOA_HANG"
+                    final_json[f"{tc_prefix}_b"] = "XOA_HANG"
+                    final_json[f"tap_chat_{slot_num}_gh"] = "XOA_HANG"
+                    final_json[f"tap_chat_{slot_num}_a"] = "XOA_HANG"
+                    final_json[f"tap_chat_{slot_num}_b"] = "XOA_HANG"
+                    if tc_idx == 0:
+                        final_json["tap_chat_hplc_a"] = "XOA_HANG"
+                        final_json["tap_chat_hplc_b"] = "XOA_HANG"
+                        final_json["tap_chat_hplc"] = "XOA_HANG"
 
-            # Form 3:
-            if len(tc_list) >= 3:
-                tc3_raw = tc_list[2]
-                stripped_tc3 = strip_hplc_conditions_section(tc3_raw)
-                tc3_a, tc3_b = split_tap_chat_at_gradient(stripped_tc3, False)
-                final_json["tap_chat_3_gh"] = ""
-                final_json["tap_chat_3_a"] = tc3_a
-                final_json["tap_chat_3_b"] = tc3_b
-            else:
-                final_json["tap_chat_3_gh"] = "XOA_HANG"
-                final_json["tap_chat_3_a"] = "XOA_HANG"
-                final_json["tap_chat_3_b"] = "XOA_HANG"
+            # ── 3. TƯƠNG THÍCH NGƯỢC CÁC KEY CŨ (Legacy shared keys) ──────────
+            legacy_params = dict(dl_extracted)
+            if is_tc_active:
+                tc1_extracted = extract_hplc_param_from_text(tc_list[0])
+                for pk, pv in tc1_extracted.items():
+                    if not legacy_params.get(pk) and pv:
+                        legacy_params[pk] = pv
+
+            for param in HPLC_CONDITION_PARAMS:
+                if param == "gioi_han":
+                    final_json[param] = "" if is_hplc_val_active else "XOA_HANG"
+                elif param.endswith("_2") or param.endswith("_3"):
+                    final_json[param] = "XOA_HANG"
+                else:
+                    if param in legacy_params and legacy_params[param]:
+                        final_json[param] = legacy_params[param]
+                    elif param not in final_json or not str(final_json.get(param, "")).strip():
+                        final_json[param] = "" if is_hplc_active else "XOA_HANG"
+
+            legacy_gradient_rows = dl_gradient_rows if dl_gradient_rows else tc1_gradient_rows
+            _populate_gradient_namespace(final_json, "", legacy_gradient_rows)
 
             # Xử lý bảng đi kèm (hỗ trợ các bảng dùng chung bởi nhiều chỉ tiêu)
             # Gom nhóm các chỉ tiêu (parent) theo từng bảng đi kèm (table_key)
@@ -2292,6 +2252,7 @@ def render_ho_so_phase_2():
 # PHASE 3: TẢI XUỐNG
 # =====================================================================
 def render_ho_so_phase_3():
+    _ensure_ho_so_state()
     st.divider()
     st.success("🎉 Bước 4: Hồ sơ kiểm nghiệm đã được tạo thành công!")
 
@@ -2311,10 +2272,10 @@ def render_ho_so_phase_3():
                 file_name=st.session_state.ho_so_file_name,
                 mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 type="primary",
-                use_container_width=True
+                width="stretch"
             )
         with col_rs:
-            if st.button("🔄 Làm mới để tạo hồ sơ khác", use_container_width=True):
+            if st.button("🔄 Làm mới để tạo hồ sơ khác", width="stretch"):
                 for key in list(st.session_state.keys()):
                     if key.startswith("ho_so_"):
                         del st.session_state[key]
@@ -2467,12 +2428,9 @@ def render_ho_so_phase_3():
 # RENDER CHÍNH
 # =====================================================================
 def render_ho_so():
+    _ensure_ho_so_state()
     st.markdown("<h2 style='text-align: center; color: #1d1d1f !important; font-weight: 600; letter-spacing: -0.02em; margin-bottom: 0;'>Lập Hồ Sơ Kiểm Nghiệm Nguyên Liệu</h2>", unsafe_allow_html=True)
     st.markdown("<p style='text-align: center; margin-bottom: 30px;'>Hệ thống AI tự động quét, bóc tách SOP và xuất hồ sơ kiểm nghiệm hoàn chỉnh.</p>", unsafe_allow_html=True)
-
-    # Khởi tạo session state
-    if 'ho_so_phase' not in st.session_state:
-        st.session_state.ho_so_phase = 0
 
     # ─── CẤU HÌNH AI ─────────────────────────────────────────────────
     model_config = load_model_config()
@@ -2574,7 +2532,7 @@ def render_ho_so():
 
         st.markdown("<div style='margin-top: 20px;'></div>", unsafe_allow_html=True)
 
-        if st.button("🚀 Bước 1: Quét Chỉ Tiêu Từ Tài Liệu", type="primary", use_container_width=True):
+        if st.button("🚀 Bước 1: Quét Chỉ Tiêu Từ Tài Liệu", type="primary", width="stretch"):
             has_any = dd_files or tcnl_files or coa_files or moa_files
             if not has_any:
                 st.error("Vui lòng tải lên ít nhất 1 tài liệu đầu vào (Dược điển, Tiêu chuẩn nguyên liệu, COA, hoặc MOA)!")
@@ -2618,39 +2576,7 @@ def render_ho_so():
                 if moa_files: source_buckets["MOA"] = moa_files
 
                 # Trích xuất văn bản thô theo trang để phục vụ Dual Document Inspector
-                raw_docs_text = {}
-                for label, files in source_buckets.items():
-                    raw_pages = []
-                    for f_obj in files:
-                        try:
-                            f_name = getattr(f_obj, "name", "file.pdf")
-                            f_bytes = f_obj.getvalue() if hasattr(f_obj, "getvalue") else f_obj.read()
-                            if hasattr(f_obj, "seek"): f_obj.seek(0)
-                            
-                            if f_name.lower().endswith(".pdf"):
-                                try:
-                                    import pypdf
-                                    import io
-                                    reader = pypdf.PdfReader(io.BytesIO(f_bytes))
-                                    for p_idx, page in enumerate(reader.pages):
-                                        p_txt = page.extract_text() or ""
-                                        if p_txt.strip():
-                                            raw_pages.append({"page": p_idx + 1, "text": p_txt})
-                                except Exception:
-                                    pass
-                            elif f_name.lower().endswith(".docx"):
-                                try:
-                                    import docx
-                                    import io
-                                    doc_in = docx.Document(io.BytesIO(f_bytes))
-                                    all_p = "\n".join([p.text for p in doc_in.paragraphs if p.text.strip()])
-                                    if all_p:
-                                        raw_pages.append({"page": 1, "text": all_p})
-                                except Exception:
-                                    pass
-                        except Exception:
-                            pass
-                    raw_docs_text[label] = raw_pages
+                raw_docs_text = extract_raw_docs_pages(source_buckets)
 
                 draw_node(ph_node, "running", "Node 1: AI đang quét từng rổ tài liệu...", f"Đang xử lý {len(source_buckets)} nguồn song song.")
 

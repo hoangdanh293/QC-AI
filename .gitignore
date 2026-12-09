@@ -1,9 +1,12 @@
 # Local secrets & machine-specific configuration
 api_key.json
+api_key.dpapi
+*.dpapi
 drive_token.json
 drive_config.json
 github_token.json
 updater_cache.json
+pending_pip_install.flag
 drive/*.json
 drive/*.bak
 **/client_secret*.json
