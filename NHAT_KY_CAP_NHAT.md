@@ -1,7 +1,7 @@
 # NHẬT KÝ CẬP NHẬT & KẾ HOẠCH NÂNG CẤP THEO GIAI ĐOẠN — QC AI CPC1HN
 
 > [!IMPORTANT]
-> **Trạng thái hiện tại:** **Đã hoàn thành & push lên `origin/main` trọn gói Giai đoạn 0 (`0.1`–`0.13`), Giai đoạn 1 (`1.1`–`1.14`), Giai đoạn 2 (`2.1`–`2.11`) và Giai đoạn 3 (`3.1`–`3.13`) (`2026-12-09`, commits `fb5b363`, `66137fe`, `885bbbd`, `e1dfa0b`, `a5738c6`, `24066c5`, `cacf396`, `3b9a735`, `5a85f43`)** — **`75 / 75` mã lỗi kiểm toán đã đóng 100%** (cộng 11 hạng mục tính năng mở rộng `0.12`–`0.13` & `3.5`–`3.13` + gia cố chống `ImportError` khi hot-reload), **`211 / 211` unit tests offline PASS** & **`62 / 62` file Python `py_compile` OK**. Chỉ còn Giai đoạn 4 ở trạng thái mở rộng tùy chọn dài hạn.  
+> **Trạng thái hiện tại:** **Đã hoàn thành & push lên `origin/main` trọn gói Giai đoạn 0 (`0.1`–`0.13`), Giai đoạn 1 (`1.1`–`1.14`), Giai đoạn 2 (`2.1`–`2.11`) và Giai đoạn 3 (`3.1`–`3.18`) (`2026-12-09`, commits `fb5b363`, `66137fe`, `885bbbd`, `e1dfa0b`, `a5738c6`, `24066c5`, `cacf396`, `3b9a735`, `5a85f43`, `e97bd6e` và đợt tối ưu `3.14`–`3.18`)** — **`75 / 75` mã lỗi kiểm toán đã đóng 100%** (cộng 16 hạng mục tính năng & tối ưu mở rộng `0.12`–`0.13` & `3.5`–`3.18` + gia cố chống `ImportError` khi hot-reload), **`233 / 233` unit tests offline PASS** & **`63 / 63` file Python `py_compile` OK**. Chỉ còn Giai đoạn 4 ở trạng thái mở rộng tùy chọn dài hạn.  
 > **Ngày lập & đối chiếu tài liệu Google AI chính thức:** `2026-12-09`  
 > **Môi trường nền tảng:** Python `3.14` · Streamlit `1.58.0` (port `2903`) · `google-genai==2.7.0` · `openai==2.40.0` · `docxtpl==0.20.2` · `python-docx==1.2.0` · `pymupdf==1.27.2.3` · `cryptography==48.0.0`.
 
@@ -22,9 +22,9 @@
 | **Giai đoạn 0** | Dọn sạch Git (OAuth/API Key), Hotfix P0 Mất dữ liệu, Model Google AI, Sửa GitHub Updater `HTTP 429` & Per-Device Google OAuth | **20 mã kiểm toán** + `0.12`/`0.13` (`13 P0 · 4 P1 · 2 P2 · 1 P3`) | **Khẩn cấp** | `✅ Hoàn thành` | `2026-12-09` |
 | **Giai đoạn 1** | Ổn định Logic Cốt lõi, Xuất Word OOXML, SDK `google-genai` & Bộ Test Offline | **24 mã kiểm toán** (`16 P1 · 8 P2` — tổng `44/75` đã đóng) | **Cao** | `✅ Hoàn thành` | `2026-12-09` |
 | **Giai đoạn 2** | Tái cấu trúc Kiến trúc, Mã hóa DPAPI, Updater Rollback, Gỡ API Sắp hết hạn & Context Caching | **26 mã kiểm toán** (`1 P0 · 9 P1 · 11 P2 · 5 P3` — tổng `70/75` đã đóng) | **Cao (trước `2026-06-01`)** | `✅ Hoàn thành` | `2026-12-09` |
-| **Giai đoạn 3** | Nâng cấp UX Kiểm nghiệm viên, Cài đặt Định tuyến + DeepSeek, Đo Token, Realtime AI Monitor, Key theo Provider, Auto-Restart & Thông báo bản mới | **5 mã kiểm toán** + **9 tính năng mới** (`3.5`–`3.13` — tổng `75/75` đã đóng) | **Trung bình – Cao** | `✅ Hoàn thành` | `2026-12-09` |
+| **Giai đoạn 3** | Nâng cấp UX Kiểm nghiệm viên, Cài đặt Định tuyến + DeepSeek, Đo Token, Realtime AI Monitor, Key theo Provider, Auto-Restart, Thông báo bản mới & Tối ưu Chi phí Token (`3.14`–`3.18`) | **5 mã kiểm toán** + **14 tính năng & tối ưu mới** (`3.5`–`3.18` — tổng `75/75` đã đóng) | **Trung bình – Cao** | `✅ Hoàn thành` | `2026-12-09` |
 | **Giai đoạn 4** | Kiến trúc Nội bộ CPC1HN Thế hệ Mới (On-Premise FastAPI + ALCOA+ Audit Trail + Batch COA) | Định hướng mở rộng | **Dài hạn (tùy chọn)** | `⬜ Chưa thực hiện` | — |
-| **TỔNG CỘNG** | **Toàn bộ hệ thống Desktop Hardened (`3.8/10` → `≥ 8.5/10`)** | **75 / 75 lỗi kiểm toán (100%)** + 11 tính năng mới | — | `4 / 5 Giai đoạn` | `2026-12-09` |
+| **TỔNG CỘNG** | **Toàn bộ hệ thống Desktop Hardened (`3.8/10` → `≥ 8.5/10`)** | **75 / 75 lỗi kiểm toán (100%)** + 16 tính năng & tối ưu mới | — | `4 / 5 Giai đoạn` | `2026-12-09` |
 
 ```mermaid
 flowchart LR
@@ -368,9 +368,9 @@ python -B -m unittest discover -s Test -p "test_*.py" -v
 
 ---
 
-## GIAI ĐOẠN 3 — Nâng cấp UX Kiểm nghiệm viên, Cài đặt Định tuyến Mô hình (Ưu tiên/Dự phòng), Đo Token, Realtime Monitor, Auto-Restart & Benchmark Chuẩn
+## GIAI ĐOẠN 3 — Nâng cấp UX Kiểm nghiệm viên, Cài đặt Định tuyến Mô hình (Ưu tiên/Dự phòng), Đo Token, Realtime Monitor, Auto-Restart, Benchmark Chuẩn & Tối ưu Chi phí Token
 
-- **Trạng thái:** `✅ Hoàn thành (2026-12-09)` — Commits `24066c5`, `cacf396`, `3b9a735`, `5a85f43` đã push lên `origin/main`
+- **Trạng thái:** `✅ Hoàn thành (2026-12-09)` — Commits `24066c5`, `cacf396`, `3b9a735`, `5a85f43`, `e97bd6e` và đợt tối ưu `3.14`–`3.18` đã hoàn tất & push lên `origin/main`
 - **Điều kiện tiên quyết:** Đã nghiệm thu **Giai đoạn 2** (`a5738c6`).
 - **Mục tiêu cốt lõi:**
   1. Đưa quy trình kiểm duyệt **Review-by-Exception 3 Màu** và **Visual Row-Matcher (xem ảnh trang PDF gốc song song)** vào ứng dụng Desktop Python hiện tại (kế thừa các điểm sáng UX mà không cần viết lại sang Cloudflare).
@@ -487,12 +487,42 @@ flowchart TD
   - **File:** [core/updater.py](core/updater.py), [main.py](main.py), [Test/test_phase3_38_313.py](Test/test_phase3_38_313.py) *(mới)*
   - **Hành động đã thực hiện:** Bổ sung kiểm tra cập nhật nền không chặn UI (`get_update_status_nonblocking(1800)` + daemon thread dùng chung cache/ETag/Atom chống 429) và `@st.fragment(run_every="30m")` trên `main.py` hiển thị Banner toàn cục (nút 1-click **"⬇️ Cập nhật & Tự khởi động lại ngay"** + **"Để sau"** theo `dismissed_update_sha`), badge Sidebar `🆕 Bản mới` và `st.toast` 1 lần cho mỗi commit mới.
 
+#### Nhóm E — Tối ưu Chi phí Token, Implicit Prefix Caching & Chuẩn hóa Thinking Level (3.14–3.18)
+- [x] **3.14 `[OPT-THINKING-KEYS]` Chuẩn hóa `thinking_level`, Sticky Key Affinity & Cooldown Key hết Quota (`429`)**
+  - **File:** [core/ai_handler.py](core/ai_handler.py)
+  - **Hành động đã thực hiện:**
+    1. Chuẩn hóa `_build_thinking_config()` theo ma trận hỗ trợ thực tế từng model: tự động nâng `"minimal"` → `"low"` trên model không hỗ trợ (`gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.1-pro-preview`) và hạ `"xhigh"` → `"high"` trên các model không hỗ trợ (`_MODELS_SUPPORTING_MINIMAL_THINKING` / `_MODELS_SUPPORTING_XHIGH_THINKING`), chấm dứt lỗi `400 INVALID_ARGUMENT`.
+    2. Bỏ `random.shuffle(keys_to_try)`, thay bằng **Sticky Key Affinity** (`_LAST_SUCCESS_KEY[(provider, model)]` giữ nguyên 1 API key khỏe xuyên suốt các lô cùng tài liệu để tối đa Cache Hit) kết hợp in-memory thread-safe **`_KEY_COOLDOWN_UNTIL`** (`_KEY_STATE_LOCK` `RLock`, dùng `_hash_api_key` không giữ plaintext key): lỗi `429`/quota cooldown `300s` (lỗi hạn mức ngày `PerDay` / `limit: 0` cooldown `1800s`), đẩy key cạn xuống cuối hàng đợi (vẫn thử lại nếu mọi key đang cooldown) và dọn sạch qua `clear_ai_caches()`.
+- [x] **3.15 `[OPT-PREFIX-CACHE]` Golden Prefix Ordering, Implicit Cache Mặc định & Cache Warm-up Gate**
+  - **File:** [core/ai_handler.py](core/ai_handler.py), [core/processing/tcnl_reconciler.py](core/processing/tcnl_reconciler.py), [core/processing/hsnl_extractor.py](core/processing/hsnl_extractor.py)
+  - **Hành động đã thực hiện:**
+    1. Chuyển **Implicit Prefix Caching** làm mặc định (`use_explicit_cache=False`, `$0` phí lưu trữ, chỉ dùng `caches.create` khi opt-in `use_explicit_cache=True`) và bỏ hoàn toàn `client.caches.create(...)` trên dòng **Gemini 4** (`gemini-4-*`).
+    2. Áp dụng **Golden Prefix Ordering** cho cả Google API lẫn nhánh OpenAI/DeepSeek (sync & stream): `static_prefix` đặt trong `system_instruction`/`system`, toàn bộ `files` đặt trước, và `dynamic_tail + user_content` đặt sau `files` để prefix `[system + files]` khớp byte-for-byte giữa các lô.
+    3. Triển khai **Cache Warm-up Gate** tại `tcnl_generate_methods`, `node_phase_2_deep_extract` và `node_phase_2_deep_extract_v2`: khi có `>= 2` lô trên cùng tài liệu, chạy **Lô 1** trước để làm ấm prefix cache rồi mới thả song song **Lô 2..N**.
+- [x] **3.16 `[OPT-PROMPT-BATCH]` Thu gọn Prompt Theo Lô, Cắt Trang 1 PDF, Smart Retry Guard, COA Fast-Path & Mặc định `chunk_size=6`**
+  - **File:** [core/processing/style_cache.py](core/processing/style_cache.py), [core/processing/prompt_builders.py](core/processing/prompt_builders.py), [core/processing/file_ingestion.py](core/processing/file_ingestion.py), [core/processing/tcnl_reconciler.py](core/processing/tcnl_reconciler.py), [core/processing/hsnl_extractor.py](core/processing/hsnl_extractor.py), [core/processing/__init__.py](core/processing/__init__.py), [core/doc_processor.py](core/doc_processor.py), [ui_modules/ui_tcnl.py](ui_modules/ui_tcnl.py), [ui_modules/ui_ho_so.py](ui_modules/ui_ho_so.py)
+  - **Hành động đã thực hiện:**
+    1. Xây dựng `get_relevant_method_instructions()` (giảm `>= 65%` dung lượng từ `36.233` ký tự xuống còn đúng chỉ tiêu/phương pháp của lô, giữ 100% khái niệm Mức 1/3 + fallback tóm tắt gọn cho `__unmapped_`), dùng `_RELEVANT_METHOD_CACHE` (`OrderedDict` LRU=128) bảo vệ bởi `_CACHE_LOCK` + bộ đếm thế hệ `_CACHE_GEN` chống TOCTOU khi `invalidate_instruction_cache()` chạy đồng thời.
+    2. Tách `DOCUMENT_SCAN_TRAINING` gọn cho Bước 1 quét chỉ tiêu (giữ 100% Row-Anchoring, Spec vs Result, Assay vs Water, Heavy Metals, [C4] 5 cặp, tách CHARACTERS/IDENTIFICATION & luật tu chính USP-NF, bỏ ví dụ viết SOP HPLC/LOD chỉ dùng ở Bước 2).
+    3. Thêm `extract_first_page_payload()` bằng `fitz` cho `tcnl_extract_monograph_name` (cắt trang 1 `text/plain` ≤ 2.500 ký tự hoặc PDF 1 trang nếu scan).
+    4. Thêm Smart Retry Guard `_is_valid_short_sop()` (không retry thừa các SOP ngắn hợp lệ như `"Theo tiêu chuẩn của nhà sản xuất"` hoặc phép định tính/cảm quan đủ Phương pháp + Yêu cầu ≥ 45 ký tự; vẫn retry nếu rỗng/sentinel/cắt cụt); bật **COA fast-path** (`max_examples=0` khi `source_label == "COA"`) trong `hsnl_extractor.py` & bỏ lặp mô tả tag trong `criteria_desc`.
+    5. Nâng mặc định `ui_tcnl.py` & `ui_ho_so.py` lên `chunk_size=6`, `max_workers=3` (và `node_phase_2_deep_extract_v2` `chunk_size=6`), sửa cảnh báo `tcnl_bilingual_toggle` (bỏ truyền trùng `value=` khi đã khởi tạo trong `st.session_state`), và re-export đầy đủ qua `core/processing/__init__.py` & `core/doc_processor.py` (`78` dòng).
+- [x] **3.17 `[OPT-PRICING-PRESETS]` Bảng giá Live `2026-12-09`, Preset A2/B2 Bền vững 2027 & Ghi chú Định tuyến Tab 3**
+  - **File:** [core/token_tracker.py](core/token_tracker.py), [core/model_routing.py](core/model_routing.py), [core/key_manager.py](core/key_manager.py), [ui_modules/ui_api_key.py](ui_modules/ui_api_key.py)
+  - **Hành động đã thực hiện:**
+    1. Cập nhật `MODEL_PRICING_PER_1M_USD` theo bảng giá live `2026-12-09` (phản ánh chiết khấu **95% Implicit Cache** cho dòng Gemini 4, giá promo `gemini-3.8-flash` trước `2027-01-01`, và giá off-peak DeepSeek `deepseek-flash`/`deepseek-v4-pro`).
+    2. Cập nhật `PRESETS`: **`balanced`** sang **Phương án A2** (`gemini-4-neon` `low` + `gemini-4-hydrogen` `low` + `gemini-3.5-flash-lite` `minimal` — ~5.040 đ/bài, chuẩn GMP bền vững 2027), **`economy`** sang **Phương án B2** (`gemini-4-hydrogen` `low` + `gemini-3.5-flash-lite` `low` + `gemini-3.5-flash-lite` `minimal` — ~2.300 đ/bài), giữ nguyên **`max_accuracy`**.
+    3. Bổ sung `get_routing_pricing_tip_markdown()` trong `core/model_routing.py` và hiển thị tại Tab 3 của `ui_api_key.py` (kèm cảnh báo mốc tăng giá `2027-01-01` của `gemini-3.8-flash` ngang giá `gemini-4-hydrogen` & hướng dẫn 1 dòng Hybrid DeepSeek — giữ `0` chuỗi tên model hardcode trong `ui_modules/*.py`).
+- [x] **3.18 `[OPT-TESTS-DOCS]` Bộ Test Offline Tối ưu Chi phí (`+22` Tests), Đồng bộ Tài liệu & Push Git Sạch**
+  - **File:** [Test/test_cost_optimization.py](Test/test_cost_optimization.py) *(mới)*, [Test/test_ai_handler.py](Test/test_ai_handler.py), [Test/test_key_manager.py](Test/test_key_manager.py), [Test/test_model_routing_and_tokens.py](Test/test_model_routing_and_tokens.py), [Test/test_phase0_hotfixes.py](Test/test_phase0_hotfixes.py), [Test/test_phase3_38_313.py](Test/test_phase3_38_313.py), [NHAT_KY_CAP_NHAT.md](NHAT_KY_CAP_NHAT.md)
+  - **Hành động đã thực hiện:** Tạo mới `Test/test_cost_optimization.py` (`+22` unit tests 100% offline kiểm chứng toàn bộ `3.14`–`3.17` và chống TOCTOU cache); cập nhật assertion preset A2/B2 và Golden Prefix trên 5 tệp test liên quan; nghiệm thu Gate 1 (`233/233` PASS, `63/63` `py_compile`) + Gate 2 Reviewers/Challenger, đồng bộ nhật ký repo-portable và push sạch lên `origin/main`.
+
 ### Cổng Nghiệm thu Giai đoạn 3 (Phase 3 Gate)
 ```powershell
 python -B -m unittest discover -s Test -p "test_*.py" -v
 ```
 - **Tiêu chí đạt:**
-  1. `100%` offline unit tests PASS (bao gồm toàn bộ test cũ + `Test/test_model_routing_and_tokens.py` + `Test/test_phase3_38_313.py`); `0` secret/`model_routing_config.json`/`token_usage.json` bị track trong Git; `0` `use_container_width` / `st.components.v1.html` / `time.sleep` / hardcode model mới phát sinh.
+  1. `100%` offline unit tests PASS (bao gồm toàn bộ test cũ + `Test/test_model_routing_and_tokens.py` + `Test/test_phase3_38_313.py` + `Test/test_cost_optimization.py`); `0` secret/`model_routing_config.json`/`token_usage.json` bị track trong Git; `0` `use_container_width` / `st.components.v1.html` / `time.sleep` / hardcode model mới phát sinh.
   2. Người dùng quản lý API key theo Provider (không cần chọn model), cấu hình Preset & chuỗi dự phòng tại Tab `🧭 Ưu tiên & Dự phòng`, kiểm soát trực tiếp mô hình đang chạy theo thời gian thực qua Realtime Monitor, và theo dõi lượng token tiêu thụ từng mô hình + xuất CSV tại Tab `📊 Thống kê Token`.
   3. Mọi máy đang mở ứng dụng tự nhận thông báo khi có bản mới và tự khởi động lại + tải lại trình duyệt áp dụng ngay phiên bản mới sau khi bấm Cập nhật.
 - **Nhật ký Hoàn thành Giai đoạn 3 (`2026-12-09`):**
@@ -500,11 +530,13 @@ python -B -m unittest discover -s Test -p "test_*.py" -v
     - `24066c5`: `feat(phase3): Review-by-Exception 3-color UI, Dual PDF Viewer, configurable Model Routing + DeepSeek, Per-Model Token Tracker & normalized benchmarks` (`31 files changed`, `191/191` tests PASS).
     - `cacf396`: `feat(phase3): provider-level keys, realtime AI monitor, auto-restart updates, global update banner & simplified Step 1 (3.8-3.13)` (`24 files changed, 4107 insertions(+), 1105 deletions(-)` — gồm [core/ai_runtime_status.py](core/ai_runtime_status.py) & [Test/test_phase3_38_313.py](Test/test_phase3_38_313.py)).
     - `3b9a735` & `5a85f43`: Gia cố chống `ImportError` khi Streamlit hot-reload sau cập nhật — tự re-exec [run_app.py](run_app.py) (`QC_AI_NO_OPEN_BROWSER=1`), tự `_reload_stale_app_modules()` (`importlib.reload`) trong [main.py](main.py), và cô lập test banner trong [Test/test_phase3_38_313.py](Test/test_phase3_38_313.py) (`41/41` targeted tests PASS, live server `127.0.0.1:2903` `HEALTH: 200 ok`).
-  - **Kết quả kiểm định độc lập (Gate 1 + Gate 2 Reviewers/Challenger 18/18 probes + Post-Push Audit):**
+    - `e97bd6e`: Đồng bộ nhật ký `NHAT_KY_CAP_NHAT.md` qua đợt `3.1`–`3.13`.
+    - Đợt tối ưu `3.14`–`3.18` (`Test/test_cost_optimization.py` mới +22 tests, tối ưu chi phí token, Implicit Prefix Caching & Preset A2/B2 — **233/233 tests PASS**).
+  - **Kết quả kiểm định độc lập (Gate 1 + Gate 2 Reviewers/Challenger + Post-Push Audit):**
     - `git rev-list --left-right --count main...origin/main` → **`0 0`** (đồng bộ hoàn toàn).
-    - `TrackedSensitiveCount` = **0**; `py_compile` trên **62/62** file Python → **0 lỗi**; `core/doc_processor.py` giữ nguyên **73 dòng** (`<150`).
+    - `TrackedSensitiveCount` = **0**; `py_compile` trên **63/63** file Python → **0 lỗi**; `core/doc_processor.py` đạt **78 dòng** (`<150`, `0` định nghĩa `def` trùng lặp ở top-level).
     - Kiểm tra AST & Hygiene: **`0` circular imports**, **`0` cross-UI imports**, **`0` `use_container_width`**, **`0` `st.components.v1.html`**, **`0` `gemini-`/`gemma-`/`deepseek-`/`api_dek`/`ui_cache.dat`** và **`0` `time.sleep(...)`** trong `ui_modules/*.py`.
-    - `python -B -m unittest discover -s Test -p "test_*.py" -v` → **211/211 tests OK** (`31.336s`, 100% offline), cộng 3x lặp concurrency PASS.
+    - `python -B -m unittest discover -s Test -p "test_*.py" -v` → **233/233 tests OK** (`34.264s`, 100% offline).
     - `reagent_library.json` nguyên vẹn **568** mục; `api_key.json` cục bộ nguyên vẹn.
 
 ---

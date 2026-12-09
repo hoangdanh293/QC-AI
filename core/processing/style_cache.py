@@ -12,16 +12,18 @@ import threading
 from collections import OrderedDict
 from datetime import datetime
 
-from core.processing.criteria_matcher import match_criteria_id_by_name
+from core.processing.criteria_matcher import _match_name_to_master, match_criteria_id_by_name
 
 logger = logging.getLogger(__name__)
 
 _CACHE_LOCK = threading.RLock()
 _CACHE_GEN = 0
 _STYLE_EXAMPLES_MAXSIZE = 64
+_RELEVANT_METHOD_MAXSIZE = 128
 _DYNAMIC_METHOD_CACHE = None
 _PERSONAL_STYLE_CACHE = None
 _STYLE_EXAMPLES_CACHE = OrderedDict()
+_RELEVANT_METHOD_CACHE: OrderedDict[tuple, tuple[str, dict, dict]] = OrderedDict()
 
 
 def _get_base_dir() -> str:
@@ -47,6 +49,7 @@ def invalidate_instruction_cache():
         _DYNAMIC_METHOD_CACHE = None
         _PERSONAL_STYLE_CACHE = None
         _STYLE_EXAMPLES_CACHE.clear()
+        _RELEVANT_METHOD_CACHE.clear()
     logger.info("[CACHE] Instruction cache invalidated.")
 
 
@@ -202,6 +205,8 @@ def get_relevant_style_examples(target_criteria_ids=None, max_examples=5):
     Lấy các hồ sơ mẫu từ style_examples_library.json để AI học phong cách.
     Ưu tiên các hồ sơ được đánh dấu là 'mau_vang' (Gold Standard).
     """
+    if max_examples is not None and max_examples <= 0:
+        return ""
     cache_key = (frozenset(target_criteria_ids) if target_criteria_ids else None, max_examples)
     with _CACHE_LOCK:
         if cache_key in _STYLE_EXAMPLES_CACHE:
@@ -325,6 +330,101 @@ def get_relevant_style_examples(target_criteria_ids=None, max_examples=5):
     return result_str
 
 
+def _safe_cap_do_phan_muc(c_info) -> int:
+    if not isinstance(c_info, dict):
+        return 2
+    try:
+        return int(c_info.get("cap_do_phan_muc", 2))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _format_method_block(m_id: str, m_info: dict) -> str:
+    m_name = m_info.get("ten_phuong_phap", m_id)
+    nhan_dien = ", ".join(m_info.get("tu_khoa_nhan_dien", []))
+    loai_tru = ", ".join(m_info.get("tu_khoa_loai_tru", []))
+    cau_truc = m_info.get("cau_truc_dau_ra", {})
+    vi_du_mau = m_info.get("vi_du_mau", [])
+
+    m_desc = f"🔹 Phương pháp: {m_name} (Mã ID: {m_id})\n"
+    if nhan_dien:
+        m_desc += f"  - Từ khóa nhận diện: {nhan_dien}\n"
+    if loai_tru:
+        m_desc += f"  - Từ khóa loại trừ: {loai_tru}\n"
+    if cau_truc:
+        m_desc += "  - Cấu trúc/Thuộc tính (Tag) bắt buộc phải trích xuất:\n"
+        for tag_k, tag_desc in cau_truc.items():
+            m_desc += f"    * `{tag_k}`: {tag_desc}\n"
+    if vi_du_mau and isinstance(vi_du_mau, list):
+        m_desc += "  - Các ví dụ mẫu Few-Shot (Học tập):\n"
+        for idx, ex in enumerate(vi_du_mau):
+            van_ban_goc = ex.get("van_ban_goc", "").strip()
+            ket_qua_mong_muon = ex.get("ket_qua_mong_muon", "").strip()
+            if van_ban_goc and ket_qua_mong_muon:
+                m_desc += f"    * Ví dụ {idx+1}:\n"
+                m_desc += f'      + Văn bản gốc: "{van_ban_goc}"\n'
+                m_desc += f'      + Kết quả mong muốn: "{ket_qua_mong_muon}"\n'
+    return m_desc
+
+
+def _format_definition_block(c_id: str, c_info: dict) -> str:
+    loai = c_info.get("loai_khai_bao", "Chỉ tiêu")
+    ten_hien_thi = c_info.get("ten_hien_thi", c_id)
+    tu_dien = c_info.get("tu_dien_dich", "")
+    quy_tac = c_info.get("quy_tac_ngu_canh", {})
+    muc = c_info.get("cap_do_phan_muc", 2)
+    vi_du_mau = c_info.get("vi_du_mau", [])
+
+    c_desc = f"🔸 Khái niệm/Định nghĩa (Phân cấp Mức {muc} - {loai}): {ten_hien_thi} (Mã ID/Tag: {c_id})\n"
+    if tu_dien:
+        c_desc += f"  - Hướng dẫn dịch/từ điển: {tu_dien}\n"
+    if quy_tac and isinstance(quy_tac, dict):
+        c_desc += "  - Quy tắc phân biệt ngữ cảnh:\n"
+        for src_type, rule_text in quy_tac.items():
+            if rule_text.strip():
+                c_desc += f"    * Khi bóc tách từ nguồn {src_type}: {rule_text.strip()}\n"
+    if vi_du_mau and isinstance(vi_du_mau, list):
+        c_desc += "  - Các ví dụ mẫu Few-Shot (Học tập):\n"
+        for idx, ex in enumerate(vi_du_mau):
+            van_ban_goc = ex.get("van_ban_goc", "").strip()
+            ket_qua_mong_muon = ex.get("ket_qua_mong_muon", "").strip()
+            if van_ban_goc and ket_qua_mong_muon:
+                c_desc += f"    * Ví dụ {idx+1}:\n"
+                c_desc += f'      + Văn bản gốc: "{van_ban_goc}"\n'
+                c_desc += f'      + Kết quả mong muốn: "{ket_qua_mong_muon}"\n'
+    return c_desc
+
+
+def _assemble_training_instructions(dynamic_methods_str: str, dynamic_definitions_str: str) -> str:
+    training_instructions = f"""
+══════════════════════════════════════════════════════
+DỮ LIỆU HUẤN LUYỆN BỔ SUNG: THƯ VIỆN PHƯƠNG PHÁP KIỂM NGHIỆM ĐỘNG (METHOD LIBRARY)
+══════════════════════════════════════════════════════
+Dưới đây là các phương pháp kiểm nghiệm, thuộc tính (Tag) và ví dụ mẫu đi kèm đã được định cấu hình trong hệ thống.
+Khi bóc tách một chỉ tiêu, hãy đối chiếu và BẮT BUỘC trích xuất đầy đủ thông tin của các thuộc tính (Tag) tương ứng để điền vào phần nội dung phương pháp (SOP/Cách làm).
+Nếu chỉ tiêu hoặc phương pháp không nằm trong danh sách huấn luyện cụ thể, hãy tự động phân tích và dịch sát nghĩa chuyên ngành dược điển/kiểm nghiệm chất lượng (QA/QC):
+
+{dynamic_methods_str}
+"""
+
+    if dynamic_definitions_str.strip():
+        training_instructions += f"""
+══════════════════════════════════════════════════════
+DỮ LIỆU HUẤN LUYỆN BỔ SUNG: CÁC KHÁI NIỆM & ĐỊNH NGHĨA NGỮ CẢNH (CONCEPTUAL DICTIONARY)
+══════════════════════════════════════════════════════
+Hệ thống sử dụng cấu trúc phân tầng cấp độ (Mức 1 đến Mức 4) để định nghĩa và tổ chức các khái niệm:
+- **Mức 1 (Nhóm lớn):** Các tiêu đề cha bao quát (Ví dụ: CHARACTERS, IDENTIFICATION). Nhóm lớn này bao gồm các chỉ tiêu con ở Mức 2.
+- **Mức 2 (Chỉ tiêu con):** Các chỉ tiêu thực tế cần bóc tách (Ví dụ: tinh_chat, do_tan, dinh_tinh_a). Mức này nằm trong Mức 1.
+- **Mức 3 (Khái niệm trong chỉ tiêu / Thuộc tính):** Các thông số, tag bóc tách của phương pháp (Ví dụ: cot_sac_ky_hplc, pha_dong, toc_do_dong_hplc). Mức này dùng để mô tả chi tiết cách tiến hành của Mức 2.
+- **Mức 4 (Chi tiết cấu hình con nhỏ hơn):** Các tham số nhỏ/chi tiết cấu hình con của tag mức 3 (Ví dụ: chieu_dai_cot, kich_thuoc_hat). Mức này thuộc về cấu hình của Mức 3.
+
+Hãy áp dụng nghiêm ngặt các khái niệm, từ khóa đồng nghĩa, cấu trúc phân cấp dưới đây khi phân tích và dịch thuật:
+
+{dynamic_definitions_str}
+"""
+    return training_instructions
+
+
 def get_dynamic_method_instructions():
     """
     Nạp dữ liệu từ criteria_master.json và method_library.json
@@ -355,99 +455,145 @@ def get_dynamic_method_instructions():
         read_ok = False
         logger.warning("Lỗi nạp criteria_master/method_library: %s", e)
 
-    dynamic_methods_desc = []
-    for m_id, m_info in method_library.items():
-        m_name = m_info.get("ten_phuong_phap", m_id)
-        nhan_dien = ", ".join(m_info.get("tu_khoa_nhan_dien", []))
-        loai_tru = ", ".join(m_info.get("tu_khoa_loai_tru", []))
-        cau_truc = m_info.get("cau_truc_dau_ra", {})
-        vi_du_mau = m_info.get("vi_du_mau", [])
-
-        m_desc = f"🔹 Phương pháp: {m_name} (Mã ID: {m_id})\n"
-        if nhan_dien:
-            m_desc += f"  - Từ khóa nhận diện: {nhan_dien}\n"
-        if loai_tru:
-            m_desc += f"  - Từ khóa loại trừ: {loai_tru}\n"
-        if cau_truc:
-            m_desc += "  - Cấu trúc/Thuộc tính (Tag) bắt buộc phải trích xuất:\n"
-            for tag_k, tag_desc in cau_truc.items():
-                m_desc += f"    * `{tag_k}`: {tag_desc}\n"
-        if vi_du_mau and isinstance(vi_du_mau, list):
-            m_desc += "  - Các ví dụ mẫu Few-Shot (Học tập):\n"
-            for idx, ex in enumerate(vi_du_mau):
-                van_ban_goc = ex.get("van_ban_goc", "").strip()
-                ket_qua_mong_muon = ex.get("ket_qua_mong_muon", "").strip()
-                if van_ban_goc and ket_qua_mong_muon:
-                    m_desc += f"    * Ví dụ {idx+1}:\n"
-                    m_desc += f'      + Văn bản gốc: "{van_ban_goc}"\n'
-                    m_desc += f'      + Kết quả mong muốn: "{ket_qua_mong_muon}"\n'
-        dynamic_methods_desc.append(m_desc)
-
+    dynamic_methods_desc = [
+        _format_method_block(m_id, m_info)
+        for m_id, m_info in method_library.items()
+    ]
     dynamic_methods_str = "\n".join(dynamic_methods_desc)
 
-    dynamic_definitions_desc = []
     sorted_criteria = sorted(
         criteria_master.items(),
-        key=lambda item: int(item[1].get("cap_do_phan_muc", 2)),
+        key=lambda item: _safe_cap_do_phan_muc(item[1]),
     )
-
-    for c_id, c_info in sorted_criteria:
-        loai = c_info.get("loai_khai_bao", "Chỉ tiêu")
-        ten_hien_thi = c_info.get("ten_hien_thi", c_id)
-        tu_dien = c_info.get("tu_dien_dich", "")
-        quy_tac = c_info.get("quy_tac_ngu_canh", {})
-        muc = c_info.get("cap_do_phan_muc", 2)
-        vi_du_mau = c_info.get("vi_du_mau", [])
-
-        c_desc = f"🔸 Khái niệm/Định nghĩa (Phân cấp Mức {muc} - {loai}): {ten_hien_thi} (Mã ID/Tag: {c_id})\n"
-        if tu_dien:
-            c_desc += f"  - Hướng dẫn dịch/từ điển: {tu_dien}\n"
-        if quy_tac and isinstance(quy_tac, dict):
-            c_desc += "  - Quy tắc phân biệt ngữ cảnh:\n"
-            for src_type, rule_text in quy_tac.items():
-                if rule_text.strip():
-                    c_desc += f"    * Khi bóc tách từ nguồn {src_type}: {rule_text.strip()}\n"
-        if vi_du_mau and isinstance(vi_du_mau, list):
-            c_desc += "  - Các ví dụ mẫu Few-Shot (Học tập):\n"
-            for idx, ex in enumerate(vi_du_mau):
-                van_ban_goc = ex.get("van_ban_goc", "").strip()
-                ket_qua_mong_muon = ex.get("ket_qua_mong_muon", "").strip()
-                if van_ban_goc and ket_qua_mong_muon:
-                    c_desc += f"    * Ví dụ {idx+1}:\n"
-                    c_desc += f'      + Văn bản gốc: "{van_ban_goc}"\n'
-                    c_desc += f'      + Kết quả mong muốn: "{ket_qua_mong_muon}"\n'
-        dynamic_definitions_desc.append(c_desc)
-
+    dynamic_definitions_desc = [
+        _format_definition_block(c_id, c_info)
+        for c_id, c_info in sorted_criteria
+    ]
     dynamic_definitions_str = "\n".join(dynamic_definitions_desc)
 
-    training_instructions = f"""
-══════════════════════════════════════════════════════
-DỮ LIỆU HUẤN LUYỆN BỔ SUNG: THƯ VIỆN PHƯƠNG PHÁP KIỂM NGHIỆM ĐỘNG (METHOD LIBRARY)
-══════════════════════════════════════════════════════
-Dưới đây là các phương pháp kiểm nghiệm, thuộc tính (Tag) và ví dụ mẫu đi kèm đã được định cấu hình trong hệ thống.
-Khi bóc tách một chỉ tiêu, hãy đối chiếu và BẮT BUỘC trích xuất đầy đủ thông tin của các thuộc tính (Tag) tương ứng để điền vào phần nội dung phương pháp (SOP/Cách làm).
-Nếu chỉ tiêu hoặc phương pháp không nằm trong danh sách huấn luyện cụ thể, hãy tự động phân tích và dịch sát nghĩa chuyên ngành dược điển/kiểm nghiệm chất lượng (QA/QC):
-
-{dynamic_methods_str}
-"""
-
-    if dynamic_definitions_str.strip():
-        training_instructions += f"""
-══════════════════════════════════════════════════════
-DỮ LIỆU HUẤN LUYỆN BỔ SUNG: CÁC KHÁI NIỆM & ĐỊNH NGHĨA NGỮ CẢNH (CONCEPTUAL DICTIONARY)
-══════════════════════════════════════════════════════
-Hệ thống sử dụng cấu trúc phân tầng cấp độ (Mức 1 đến Mức 4) để định nghĩa và tổ chức các khái niệm:
-- **Mức 1 (Nhóm lớn):** Các tiêu đề cha bao quát (Ví dụ: CHARACTERS, IDENTIFICATION). Nhóm lớn này bao gồm các chỉ tiêu con ở Mức 2.
-- **Mức 2 (Chỉ tiêu con):** Các chỉ tiêu thực tế cần bóc tách (Ví dụ: tinh_chat, do_tan, dinh_tinh_a). Mức này nằm trong Mức 1.
-- **Mức 3 (Khái niệm trong chỉ tiêu / Thuộc tính):** Các thông số, tag bóc tách của phương pháp (Ví dụ: cot_sac_ky_hplc, pha_dong, toc_do_dong_hplc). Mức này dùng để mô tả chi tiết cách tiến hành của Mức 2.
-- **Mức 4 (Chi tiết cấu hình con nhỏ hơn):** Các tham số nhỏ/chi tiết cấu hình con của tag mức 3 (Ví dụ: chieu_dai_cot, kich_thuoc_hat). Mức này thuộc về cấu hình của Mức 3.
-
-Hãy áp dụng nghiêm ngặt các khái niệm, từ khóa đồng nghĩa, cấu trúc phân cấp dưới đây khi phân tích và dịch thuật:
-
-{dynamic_definitions_str}
-"""
+    training_instructions = _assemble_training_instructions(
+        dynamic_methods_str, dynamic_definitions_str
+    )
     if read_ok:
         with _CACHE_LOCK:
             if _CACHE_GEN == gen:
                 _DYNAMIC_METHOD_CACHE = (training_instructions, criteria_master, method_library)
     return (training_instructions, criteria_master, method_library)
+
+
+def get_relevant_method_instructions(
+    target_criteria_ids=None,
+    target_criteria_names=None,
+) -> tuple[str, dict, dict]:
+    """
+    Lọc thông minh criteria_master & method_library theo đúng danh sách chỉ tiêu của lô hiện tại.
+    Luôn giữ 100% khái niệm toàn cục Mức 1 & Mức 3; chỉ giữ các mục Mức 2 & phương pháp liên quan.
+    Khi có chỉ tiêu chưa map (__unmapped_ hoặc tên lạ), đính kèm tóm tắt ngắn các phương pháp còn lại.
+    """
+    if not target_criteria_ids and not target_criteria_names:
+        return get_dynamic_method_instructions()
+
+    cache_key = (
+        tuple(sorted(str(x) for x in (target_criteria_ids or []))),
+        tuple(sorted(str(x) for x in (target_criteria_names or []))),
+    )
+    with _CACHE_LOCK:
+        if cache_key in _RELEVANT_METHOD_CACHE:
+            _RELEVANT_METHOD_CACHE.move_to_end(cache_key)
+            return _RELEVANT_METHOD_CACHE[cache_key]
+        gen = _CACHE_GEN
+
+    full_instructions, criteria_master, method_library = get_dynamic_method_instructions()
+
+    matched_ids: set[str] = set()
+    has_unmapped = False
+
+    for cid in (target_criteria_ids or []):
+        cid_str = str(cid)
+        if cid_str.startswith("__unmapped_") or cid_str not in criteria_master:
+            has_unmapped = True
+        else:
+            matched_ids.add(cid_str)
+
+    for cname in (target_criteria_names or []):
+        cname_str = str(cname or "").strip()
+        if not cname_str:
+            continue
+        mid = _match_name_to_master(cname_str, criteria_master)
+        if mid and mid in criteria_master:
+            matched_ids.add(mid)
+        else:
+            has_unmapped = True
+
+    global_ids = {
+        c_id
+        for c_id, c_info in criteria_master.items()
+        if _safe_cap_do_phan_muc(c_info) != 2
+    }
+
+    matched_method_ids: set[str] = set()
+    for c_id in matched_ids:
+        c_info = criteria_master.get(c_id, {})
+        if not isinstance(c_info, dict):
+            continue
+        methods = c_info.get("phuong_phap_ap_dung")
+        if isinstance(methods, (list, tuple, set)):
+            for m_id in methods:
+                if m_id in method_library:
+                    matched_method_ids.add(m_id)
+
+    if any(str(c_id).startswith("dinh_tinh") for c_id in matched_ids):
+        matched_method_ids.update(
+            {"dinh_tinh", "dinh_tinh_nhom_1", "dinh_tinh_nhom_2"} & set(method_library.keys())
+        )
+
+    dynamic_methods_desc = [
+        _format_method_block(m_id, m_info)
+        for m_id, m_info in method_library.items()
+        if m_id in matched_method_ids
+    ]
+
+    remaining_methods = [
+        (m_id, m_info)
+        for m_id, m_info in method_library.items()
+        if m_id not in matched_method_ids
+    ]
+    if (has_unmapped or not matched_method_ids) and remaining_methods:
+        summary_lines = ["📋 TÓM TẮT CÁC PHƯƠNG PHÁP KHÁC (CHO CHỈ TIÊU MỚI/CHƯA MAP):"]
+        for m_id, m_info in remaining_methods:
+            m_name = m_info.get("ten_phuong_phap", m_id)
+            cau_truc = m_info.get("cau_truc_dau_ra", {})
+            if isinstance(cau_truc, dict) and cau_truc:
+                tags_csv = ", ".join(str(k) for k in cau_truc.keys())
+                summary_lines.append(f"  - {m_name} (Mã ID: {m_id}) — Tag: {tags_csv}")
+            else:
+                summary_lines.append(f"  - {m_name} (Mã ID: {m_id})")
+        dynamic_methods_desc.append("\n".join(summary_lines))
+
+    dynamic_methods_str = "\n".join(dynamic_methods_desc)
+
+    selected_cids = global_ids | matched_ids
+    sorted_criteria = sorted(
+        ((c_id, c_info) for c_id, c_info in criteria_master.items() if c_id in selected_cids),
+        key=lambda item: _safe_cap_do_phan_muc(item[1]),
+    )
+    dynamic_definitions_desc = [
+        _format_definition_block(c_id, c_info)
+        for c_id, c_info in sorted_criteria
+    ]
+    dynamic_definitions_str = "\n".join(dynamic_definitions_desc)
+
+    training_instructions = _assemble_training_instructions(
+        dynamic_methods_str, dynamic_definitions_str
+    )
+    result = (training_instructions, criteria_master, method_library)
+
+    if criteria_master or method_library:
+        with _CACHE_LOCK:
+            if _CACHE_GEN == gen:
+                _RELEVANT_METHOD_CACHE[cache_key] = result
+                _RELEVANT_METHOD_CACHE.move_to_end(cache_key)
+                while len(_RELEVANT_METHOD_CACHE) > _RELEVANT_METHOD_MAXSIZE:
+                    _RELEVANT_METHOD_CACHE.popitem(last=False)
+
+    return result

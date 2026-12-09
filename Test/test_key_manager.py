@@ -136,10 +136,10 @@ class TestKeyManager(unittest.TestCase):
             })
 
             self.assertEqual(key_manager.get_default_model_for_task("reasoning"), ("Google API", "gemini-4-neon"))
-            self.assertEqual(key_manager.get_default_model_for_task("extraction"), ("Google API", "gemini-3.8-flash"))
+            self.assertEqual(key_manager.get_default_model_for_task("extraction"), ("Google API", "gemini-4-hydrogen"))
             self.assertEqual(key_manager.get_default_model_for_task("fast", provider_preference="OpenAI"), ("OpenAI", "gpt-4o-mini"))
             # Unknown tier safely defaults to extraction
-            self.assertEqual(key_manager.get_default_model_for_task("unknown_tier"), ("Google API", "gemini-3.8-flash"))
+            self.assertEqual(key_manager.get_default_model_for_task("unknown_tier"), ("Google API", "gemini-4-hydrogen"))
 
     def test_dpapi_roundtrip_sidecar_isolation_and_not_hardcoded_decryptable(self):
         dpapi_path = os.path.join(self.root, "api_key.dpapi")

@@ -12,6 +12,7 @@ from core.processing.criteria_matcher import (
     match_name_to_master_tcnl,
 )
 from core.processing.file_ingestion import (
+    extract_first_page_payload,
     extract_pdf_pages_text,
     inspect_pdf_content,
     prepare_file_for_ai,
@@ -40,6 +41,7 @@ from core.processing.prompt_builders import (
     _ANTI_BILINGUAL_HEADER,
     _USP_REVISION_RULES,
     DOCUMENT_COMPONENT_TRAINING,
+    DOCUMENT_SCAN_TRAINING,
     SOP_FORMATTING_GUIDELINES,
 )
 from core.processing.style_cache import (
@@ -49,6 +51,7 @@ from core.processing.style_cache import (
     _parse_ngay_tao,
     get_dynamic_method_instructions,
     get_personal_style_instructions,
+    get_relevant_method_instructions,
     get_relevant_style_examples,
     invalidate_instruction_cache,
 )
@@ -66,6 +69,7 @@ from core.processing.tcnl_scanner import (
 __all__ = [
     "CriteriaMatcher",
     "DOCUMENT_COMPONENT_TRAINING",
+    "DOCUMENT_SCAN_TRAINING",
     "SOP_FORMATTING_GUIDELINES",
     "_ANTI_BILINGUAL_HEADER",
     "_CACHE_LOCK",
@@ -84,10 +88,12 @@ __all__ = [
     "_tokenize_json",
     "_validate_scanned_criteria",
     "clean_bilingual_slashes_to_vietnamese",
+    "extract_first_page_payload",
     "extract_pdf_pages_text",
     "extract_sop_text_from_value",
     "get_dynamic_method_instructions",
     "get_personal_style_instructions",
+    "get_relevant_method_instructions",
     "get_relevant_style_examples",
     "inspect_pdf_content",
     "invalidate_instruction_cache",

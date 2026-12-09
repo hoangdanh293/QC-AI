@@ -50,6 +50,23 @@ _FILES_CACHE: OrderedDict[tuple[str, str], dict] = OrderedDict()
 _CONTEXT_CACHE_LOCK = threading.RLock()
 _CONTEXT_CACHE: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
 
+_KEY_COOLDOWN_DEFAULT_SECONDS = 300.0
+_KEY_COOLDOWN_DAILY_SECONDS = 1800.0
+_KEY_STATE_LOCK = threading.RLock()
+_KEY_COOLDOWN_UNTIL: dict[tuple[str, str], float] = {}
+_LAST_SUCCESS_KEY: dict[tuple[str, str], str] = {}
+
+_MODELS_SUPPORTING_MINIMAL_THINKING: frozenset[str] = frozenset({
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+})
+_MODELS_SUPPORTING_XHIGH_THINKING: frozenset[str] = frozenset({
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+})
+
 GOOGLE_FALLBACK_MODELS = [
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
@@ -89,14 +106,44 @@ def _is_usable_key(ks) -> bool:
     )
 
 
+def _is_quota_429_error(err: Exception) -> bool:
+    """Return True if err indicates a 429 / quota / rate-limit response."""
+    msg = str(err).lower()
+    return any(
+        tok in msg
+        for tok in ("429", "resource_exhausted", "rate_limit", "rate limit", "quota")
+    )
+
+
+def _mark_key_cooldown(provider: str, key: str, err: Exception) -> None:
+    """Put (provider, hashed_key) in in-memory cooldown when a 429/quota error occurs."""
+    if not _is_quota_429_error(err):
+        return
+    msg = str(err).lower()
+    duration = (
+        _KEY_COOLDOWN_DAILY_SECONDS
+        if any(tok in msg for tok in ("perday", "per_day", "limit: 0", "limit:0", "daily"))
+        else _KEY_COOLDOWN_DEFAULT_SECONDS
+    )
+    with _KEY_STATE_LOCK:
+        _KEY_COOLDOWN_UNTIL[(provider, _hash_api_key(key))] = time.time() + duration
+
+
+def _mark_key_success(provider: str, model: str, key: str) -> None:
+    """Record last successful key for sticky affinity and clear any prior cooldown."""
+    with _KEY_STATE_LOCK:
+        _LAST_SUCCESS_KEY[(provider, model)] = key
+        _KEY_COOLDOWN_UNTIL.pop((provider, _hash_api_key(key)), None)
+
+
 def _get_keys_to_try(provider: str, model: str) -> list[str]:
-    """Fetch active keys for (provider, model), falling back to provider-wide active keys."""
-    keys_to_try = [ks for ks in (get_active_keys(provider, model) or []) if _is_usable_key(ks)]
-    if not keys_to_try:
+    """Fetch active keys for (provider, model), ordered by sticky affinity & 429 cooldown."""
+    raw_keys = [ks for ks in (get_active_keys(provider, model) or []) if _is_usable_key(ks)]
+    if not raw_keys:
         from core.key_manager import load_api_keys
         try:
             key_data = load_api_keys()
-            keys_to_try = [
+            raw_keys = [
                 item["key_string"] for item in key_data.get("keys", [])
                 if item.get("provider") == provider
                 and item.get("is_active") is True
@@ -105,14 +152,42 @@ def _get_keys_to_try(provider: str, model: str) -> list[str]:
         except Exception as e:
             logger.debug("Fallback load_api_keys failed for %s: %s", provider, e)
 
-    if not keys_to_try:
+    if not raw_keys:
         raise Exception(
             f"Không có API Key nào được kích hoạt cho mô hình '{model}' thuộc nhà cung cấp '{provider}'! Vui lòng vào Cấu hình để cấp phát."
         )
 
-    shuffled_keys = list(keys_to_try)
-    random.shuffle(shuffled_keys)
-    return shuffled_keys
+    deduped: list[str] = []
+    seen_keys: set[str] = set()
+    for ks in raw_keys:
+        norm = ks.strip()
+        if norm not in seen_keys:
+            seen_keys.add(norm)
+            deduped.append(ks)
+
+    with _KEY_STATE_LOCK:
+        now = time.time()
+        expired = [ck for ck, until in _KEY_COOLDOWN_UNTIL.items() if until <= now]
+        for ck in expired:
+            _KEY_COOLDOWN_UNTIL.pop(ck, None)
+
+        healthy: list[str] = []
+        cooling_pairs: list[tuple[float, str]] = []
+        for k in deduped:
+            until = _KEY_COOLDOWN_UNTIL.get((provider, _hash_api_key(k)))
+            if until is not None and until > now:
+                cooling_pairs.append((until, k))
+            else:
+                healthy.append(k)
+
+        cooling_pairs.sort(key=lambda pair: pair[0])
+        cooling = [k for _, k in cooling_pairs]
+
+        preferred = _LAST_SUCCESS_KEY.get((provider, model))
+        if preferred and preferred in healthy:
+            healthy = [preferred] + [k for k in healthy if k != preferred]
+
+    return healthy + cooling
 
 
 def _classify_google_error(err: Exception) -> str:
@@ -204,6 +279,10 @@ def _build_thinking_config(target_model: str, thinking_level) -> types.ThinkingC
             level_str = raw_val.strip().lower()
             if not level_str:
                 return None
+            if level_str == "minimal" and bare_model not in _MODELS_SUPPORTING_MINIMAL_THINKING:
+                level_str = "low"
+            elif level_str == "xhigh" and bare_model not in _MODELS_SUPPORTING_XHIGH_THINKING:
+                level_str = "high"
             return types.ThinkingConfig(thinking_level=level_str)
         return None
 
@@ -315,11 +394,14 @@ def _build_openai_user_content(user_content: str, files=None) -> list[dict]:
 
 
 def clear_ai_caches() -> None:
-    """Clear in-memory Gemini Files API and Explicit Context Caches."""
+    """Clear in-memory Gemini Files API, Explicit Context, and Key State Caches."""
     with _FILES_CACHE_LOCK:
         _FILES_CACHE.clear()
     with _CONTEXT_CACHE_LOCK:
         _CONTEXT_CACHE.clear()
+    with _KEY_STATE_LOCK:
+        _KEY_COOLDOWN_UNTIL.clear()
+        _LAST_SUCCESS_KEY.clear()
 
 
 def _hash_api_key(api_key: str | None) -> str:
@@ -532,7 +614,7 @@ def _build_google_contents_and_config(
     client=None,
     api_key: str | None = None,
     allow_file_cache: bool = True,
-    allow_context_cache: bool = True,
+    allow_context_cache: bool = False,
     force_file_reupload: bool = False,
     cache_meta: dict | None = None,
 ):
@@ -602,6 +684,7 @@ def _build_google_contents_and_config(
         c_key = None
         if (
             is_gemini
+            and not bare_model.startswith("gemini-4")
             and client is not None
             and allow_context_cache
             and len(static_prefix) >= MIN_CACHE_CHARS
@@ -623,8 +706,14 @@ def _build_google_contents_and_config(
             effective_prompt = f"{dyn_clean}\n\n{user_content}" if dyn_clean else user_content
             contents = _attach_files(effective_prompt)
         else:
-            config_args["system_instruction"] = system_instruction
-            contents = _attach_files(user_content)
+            dyn_clean = dynamic_tail.strip()
+            if dyn_clean and static_prefix.strip():
+                config_args["system_instruction"] = static_prefix.strip()
+                effective_prompt = f"{dyn_clean}\n\n{user_content}"
+            else:
+                config_args["system_instruction"] = system_instruction
+                effective_prompt = user_content
+            contents = _attach_files(effective_prompt)
 
     if cache_meta is not None:
         cache_meta.update(
@@ -796,6 +885,7 @@ def call_ai_engine(
     task_tier=None,
     fallback_models=None,
     task_label: str | None = None,
+    use_explicit_cache: bool = False,
 ):
     """
     Hàm gọi LLM đa nền tảng (Google API, DeepSeek, OpenAI).
@@ -836,8 +926,15 @@ def call_ai_engine(
         )
 
         has_openai_family = any(p in ("OpenAI", "DeepSeek") for p, _ in candidates)
+        static_prefix, dynamic_tail = _split_system_instruction(system_instruction)
+        if dynamic_tail.strip() and static_prefix.strip():
+            openai_system_msg = static_prefix.strip()
+            effective_openai_user_text = f"{dynamic_tail.strip()}\n\n{user_content}"
+        else:
+            openai_system_msg = system_instruction
+            effective_openai_user_text = user_content
         openai_messages_content = (
-            _build_openai_user_content(user_content, files) if has_openai_family else None
+            _build_openai_user_content(effective_openai_user_text, files) if has_openai_family else None
         )
         has_image_payload = bool(
             openai_messages_content
@@ -867,7 +964,7 @@ def call_ai_engine(
                 reason_str = errors[-1] if errors else ("vision_guard" if actual_model != cand_model else "fallback")
                 mark_ai_call_fallback(call_id, cand_provider, actual_model, reason=reason_str)
 
-            if upfront_keys is not None:
+            if cand_idx == 0 and upfront_keys is not None:
                 keys_to_try = upfront_keys
             else:
                 try:
@@ -897,6 +994,7 @@ def call_ai_engine(
                                 max_output_tokens=effective_max_output_tokens,
                                 client=client,
                                 api_key=key,
+                                allow_context_cache=use_explicit_cache,
                                 cache_meta=cache_meta,
                             )
                             t0 = time.perf_counter()
@@ -993,8 +1091,11 @@ def call_ai_engine(
                                 error=None,
                             )
                             call_finished = True
+                            _mark_key_success(cand_provider, actual_model, key)
                             return raw_text
                         except Exception as e:
+                            if _is_quota_429_error(e):
+                                _mark_key_cooldown(cand_provider, key, e)
                             err_kind = _classify_google_error(e)
                             errors.append(f"{actual_model}: {e}")
                             if err_kind == "transient" and attempt < max_attempts - 1:
@@ -1009,7 +1110,7 @@ def call_ai_engine(
 
             elif cand_provider in ("OpenAI", "DeepSeek"):
                 if openai_messages_content is None:
-                    openai_messages_content = _build_openai_user_content(user_content, files)
+                    openai_messages_content = _build_openai_user_content(effective_openai_user_text, files)
                 for key in keys_to_try:
                     for attempt in range(2):
                         try:
@@ -1017,7 +1118,7 @@ def call_ai_engine(
                             openai_kwargs = {
                                 "model": actual_model,
                                 "messages": [
-                                    {"role": "system", "content": system_instruction},
+                                    {"role": "system", "content": openai_system_msg},
                                     {"role": "user", "content": openai_messages_content},
                                 ],
                                 "temperature": effective_temperature,
@@ -1058,8 +1159,11 @@ def call_ai_engine(
                                 error=None,
                             )
                             call_finished = True
+                            _mark_key_success(cand_provider, actual_model, key)
                             return response.choices[0].message.content or "{}"
                         except Exception as e:
+                            if _is_quota_429_error(e):
+                                _mark_key_cooldown(cand_provider, key, e)
                             err_msg = str(e).lower()
                             errors.append(f"{cand_provider}/{actual_model}: {e}")
                             if ("rate_limit" in err_msg or "429" in err_msg or "quota" in err_msg) and attempt == 0:
@@ -1109,6 +1213,7 @@ def call_ai_engine_stream(
     task_tier=None,
     fallback_models=None,
     task_label: str | None = None,
+    use_explicit_cache: bool = False,
 ):
     """
     Hàm gọi LLM đa nền tảng có hỗ trợ STREAMING (trả về generator).
@@ -1154,8 +1259,15 @@ def call_ai_engine_stream(
         )
 
         has_openai_family = any(p in ("OpenAI", "DeepSeek") for p, _ in candidates)
+        static_prefix, dynamic_tail = _split_system_instruction(system_instruction)
+        if dynamic_tail.strip() and static_prefix.strip():
+            openai_system_msg = static_prefix.strip()
+            effective_openai_user_text = f"{dynamic_tail.strip()}\n\n{user_content}"
+        else:
+            openai_system_msg = system_instruction
+            effective_openai_user_text = user_content
         openai_messages_content = (
-            _build_openai_user_content(user_content, files)
+            _build_openai_user_content(effective_openai_user_text, files)
             if (has_openai_family and files)
             else None
         )
@@ -1187,7 +1299,7 @@ def call_ai_engine_stream(
                 reason_str = errors[-1] if errors else ("vision_guard" if actual_model != cand_model else "fallback")
                 mark_ai_call_fallback(call_id, cand_provider, actual_model, reason=reason_str)
 
-            if upfront_keys is not None:
+            if cand_idx == 0 and upfront_keys is not None:
                 keys_to_try = upfront_keys
             else:
                 try:
@@ -1226,6 +1338,7 @@ def call_ai_engine_stream(
                                 max_output_tokens=effective_max_output_tokens,
                                 client=client,
                                 api_key=key,
+                                allow_context_cache=use_explicit_cache,
                                 cache_meta=cache_meta,
                             )
                             t0 = time.perf_counter()
@@ -1347,10 +1460,13 @@ def call_ai_engine_stream(
                                     error=None,
                                 )
                                 stream_finished = True
+                                _mark_key_success(cand_provider, actual_model, key)
                             return
                         except GeneratorExit:
                             raise
                         except Exception as e:
+                            if _is_quota_429_error(e):
+                                _mark_key_cooldown(cand_provider, key, e)
                             if yielded_any:
                                 raise
                             err_kind = _classify_google_error(e)
@@ -1367,8 +1483,8 @@ def call_ai_engine_stream(
 
             elif cand_provider in ("OpenAI", "DeepSeek"):
                 if files and openai_messages_content is None:
-                    openai_messages_content = _build_openai_user_content(user_content, files)
-                user_msg = openai_messages_content if files else user_content
+                    openai_messages_content = _build_openai_user_content(effective_openai_user_text, files)
+                user_msg = openai_messages_content if files else effective_openai_user_text
                 for key in keys_to_try:
                     for attempt in range(2):
                         yielded_any = False
@@ -1385,7 +1501,7 @@ def call_ai_engine_stream(
                             openai_kwargs = {
                                 "model": actual_model,
                                 "messages": [
-                                    {"role": "system", "content": system_instruction},
+                                    {"role": "system", "content": openai_system_msg},
                                     {"role": "user", "content": user_msg},
                                 ],
                                 "temperature": effective_temperature,
@@ -1448,10 +1564,13 @@ def call_ai_engine_stream(
                                     error=None,
                                 )
                                 stream_finished = True
+                                _mark_key_success(cand_provider, actual_model, key)
                             return
                         except GeneratorExit:
                             raise
                         except Exception as e:
+                            if _is_quota_429_error(e):
+                                _mark_key_cooldown(cand_provider, key, e)
                             if yielded_any:
                                 raise
                             err_msg = str(e).lower()
@@ -1724,6 +1843,7 @@ def call_ai_engine_parallel(tasks, max_workers=4):
                 task_tier=task.get("task_tier"),
                 fallback_models=task.get("fallback_models"),
                 task_label=task.get("task_label"),
+                use_explicit_cache=bool(task.get("use_explicit_cache", False)),
             )
             return (idx, result, None)
         except Exception as e:

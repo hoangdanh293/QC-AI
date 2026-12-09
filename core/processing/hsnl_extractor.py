@@ -23,6 +23,7 @@ from core.processing.prompt_builders import (
 from core.processing.style_cache import (
     get_dynamic_method_instructions,
     get_personal_style_instructions,
+    get_relevant_method_instructions,
     get_relevant_style_examples,
 )
 
@@ -147,17 +148,19 @@ def _build_criteria_desc_lines(
                             desc += f"      * Đối với {src_type}{is_current}: {rule_text.strip()}\n"
                         else:
                             desc += f"      * Khi bóc tách từ nguồn {src_type}: {rule_text.strip()}\n"
-            if methods:
-                desc += "    + Phương pháp áp dụng liên quan:\n"
+            if isinstance(methods, (list, tuple, set)) and methods:
+                method_lines = []
                 for m_id in methods:
                     if m_id in method_library:
                         m_info = method_library[m_id]
-                        desc += f'      * Phương pháp: {m_info.get("ten_phuong_phap", m_id)} (Mã: {m_id})\n'
+                        line = f'      * Phương pháp: {m_info.get("ten_phuong_phap", m_id)} (Mã: {m_id})'
                         cau_truc = m_info.get("cau_truc_dau_ra", {})
-                        if cau_truc:
-                            desc += "      * Các thuộc tính (Tag) bắt buộc phải có trong nội dung SOP/Cách làm:\n"
-                            for tag_k, tag_desc in cau_truc.items():
-                                desc += f"        - `{tag_k}`: {tag_desc}\n"
+                        if isinstance(cau_truc, dict) and cau_truc:
+                            tags_csv = ", ".join(str(tk) for tk in cau_truc.keys())
+                            line += f" — Các tag bắt buộc: {tags_csv}"
+                        method_lines.append(line + "\n")
+                if method_lines:
+                    desc += "    + Phương pháp áp dụng liên quan:\n" + "".join(method_lines)
             criteria_desc_lines.append(desc)
         else:
             criteria_desc_lines.append(f'  - Mã chỉ tiêu: "{k}"\n    + Lệnh trích xuất/Tên chỉ tiêu: {v}')
@@ -184,7 +187,9 @@ def worker_task_deep_extract(
     """Task chạy ngầm cho Giai đoạn 2: Bóc tách SOP chi tiết."""
     all_files = files_data_main + files_data_extra
 
-    training_instructions, criteria_master, method_library = get_dynamic_method_instructions()
+    training_instructions, criteria_master, method_library = get_relevant_method_instructions(
+        target_criteria_ids=list(criteria_subset.keys())
+    )
     personal_style_str = get_personal_style_instructions()
     style_examples_str = get_relevant_style_examples(
         target_criteria_ids=list(criteria_subset.keys()),
@@ -320,27 +325,66 @@ def node_phase_2_deep_extract(
         safe_workers = min(max_workers, len(batches))
         safe_workers = max(1, safe_workers)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=safe_workers) as executor:
-        futures = [
-            executor.submit(
-                worker_task_deep_extract,
-                files_data_main, files_data_extra, batch,
-                dictionary_rules, provider, model, google_keys, openai_keys,
-                bilingual,
-                thinking_level=thinking_level,
-                max_output_tokens=max_output_tokens,
-                temperature=temperature,
-                task_tier=task_tier,
-                task_label=task_label,
-                fallback_models=fallback_models,
+    if len(batches) == 1:
+        try:
+            merged_json.update(
+                worker_task_deep_extract(
+                    files_data_main, files_data_extra, batches[0],
+                    dictionary_rules, provider, model, google_keys, openai_keys,
+                    bilingual,
+                    thinking_level=thinking_level,
+                    max_output_tokens=max_output_tokens,
+                    temperature=temperature,
+                    task_tier=task_tier,
+                    task_label=task_label,
+                    fallback_models=fallback_models,
+                )
             )
-            for batch in batches
-        ]
-        for future in concurrent.futures.as_completed(futures):
-            try:
-                merged_json.update(future.result())
-            except Exception as e:
-                logger.warning("Lỗi batch extraction: %s", e)
+        except Exception as e:
+            logger.warning("Lỗi batch extraction: %s", e)
+    else:
+        # Cache Warm-up Gate: run Batch 1 synchronously before Batch 2..N
+        try:
+            merged_json.update(
+                worker_task_deep_extract(
+                    files_data_main, files_data_extra, batches[0],
+                    dictionary_rules, provider, model, google_keys, openai_keys,
+                    bilingual,
+                    thinking_level=thinking_level,
+                    max_output_tokens=max_output_tokens,
+                    temperature=temperature,
+                    task_tier=task_tier,
+                    task_label=task_label,
+                    fallback_models=fallback_models,
+                )
+            )
+        except Exception as e:
+            logger.warning("Lỗi batch 1 warm-up extraction: %s", e)
+
+        remaining_batches = batches[1:]
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(safe_workers, len(remaining_batches))
+        ) as executor:
+            futures = [
+                executor.submit(
+                    worker_task_deep_extract,
+                    files_data_main, files_data_extra, batch,
+                    dictionary_rules, provider, model, google_keys, openai_keys,
+                    bilingual,
+                    thinking_level=thinking_level,
+                    max_output_tokens=max_output_tokens,
+                    temperature=temperature,
+                    task_tier=task_tier,
+                    task_label=task_label,
+                    fallback_models=fallback_models,
+                )
+                for batch in remaining_batches
+            ]
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    merged_json.update(future.result())
+                except Exception as e:
+                    logger.warning("Lỗi batch extraction: %s", e)
 
     return merged_json
 
@@ -366,12 +410,15 @@ def worker_task_extract_from_source(
     if not files_data or not criteria_subset:
         return {k: {"ten": "", "yeu_cau": "", "gioi_han": "", "sop_text": ""} for k in criteria_subset.keys()}
 
-    training_instructions, criteria_master, method_library = get_dynamic_method_instructions()
+    training_instructions, criteria_master, method_library = get_relevant_method_instructions(
+        target_criteria_ids=list(criteria_subset.keys())
+    )
     personal_style_str = get_personal_style_instructions()
     _is_gemma_worker = "gemma" in model.lower()
+    _is_coa_source = str(source_label or "").strip().upper() == "COA"
     style_examples_str = get_relevant_style_examples(
         target_criteria_ids=list(criteria_subset.keys()),
-        max_examples=1 if _is_gemma_worker else 2,
+        max_examples=0 if _is_coa_source else (1 if _is_gemma_worker else 2),
     )
 
     criteria_desc = _build_criteria_desc_lines(
@@ -564,7 +611,7 @@ def node_phase_2_deep_extract_v2(
     google_keys,
     openai_keys,
     bilingual=True,
-    chunk_size=5,
+    chunk_size=6,
     max_workers=None,
     thinking_level=None,
     max_output_tokens=None,
@@ -589,23 +636,27 @@ def node_phase_2_deep_extract_v2(
     keys = list(criteria_config.keys())
     is_gemma = "gemma" in model.lower()
     if not chunk_size or chunk_size <= 0:
-        chunk_size = 3 if is_gemma else 5
+        chunk_size = 3 if is_gemma else 6
 
     criteria_batches = []
     for i in range(0, len(keys), chunk_size):
         batch_keys = keys[i:i + chunk_size]
         criteria_batches.append({k: criteria_config[k] for k in batch_keys})
 
-    tasks = []
+    warmup_tasks = []
+    parallel_tasks = []
     for label, files_data in source_files_dict.items():
-        if files_data:
-            for batch_dict in criteria_batches:
-                tasks.append((label, files_data, batch_dict))
-    if extra_files_data:
-        for batch_dict in criteria_batches:
-            tasks.append(("Phụ lục", extra_files_data, batch_dict))
+        if files_data and criteria_batches:
+            warmup_tasks.append((label, files_data, criteria_batches[0]))
+            for batch_dict in criteria_batches[1:]:
+                parallel_tasks.append((label, files_data, batch_dict))
+    if extra_files_data and criteria_batches:
+        warmup_tasks.append(("Phụ lục", extra_files_data, criteria_batches[0]))
+        for batch_dict in criteria_batches[1:]:
+            parallel_tasks.append(("Phụ lục", extra_files_data, batch_dict))
 
-    if not tasks:
+    total_tasks = len(warmup_tasks) + len(parallel_tasks)
+    if total_tasks == 0:
         empty_entry = {
             "ten": "", "yeu_cau": "", "gioi_han": "",
             "duoc_dien": "", "tieu_chuan": "", "coa": "", "moa": "", "phu_luc": "",
@@ -616,39 +667,47 @@ def node_phase_2_deep_extract_v2(
     source_results = {}
     if max_workers is None or max_workers <= 0:
         n_keys = len(google_keys) if google_keys else 1
-        safe_workers = min(n_keys * 2, len(tasks), 8)
+        safe_workers = min(n_keys * 2, total_tasks, 8)
     else:
-        safe_workers = min(max_workers, len(tasks))
+        safe_workers = min(max_workers, total_tasks)
     safe_workers = max(1, safe_workers)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=safe_workers) as executor:
-        future_to_task = {
-            executor.submit(
-                worker_task_extract_from_source,
-                label, files_data, batch_dict,
-                dictionary_rules, provider, model, google_keys, openai_keys,
-                bilingual,
-                thinking_level=thinking_level,
-                max_output_tokens=max_output_tokens,
-                temperature=temperature,
-                task_tier=task_tier,
-                task_label=task_label,
-                fallback_models=fallback_models,
-            ): (label, batch_dict)
-            for label, files_data, batch_dict in tasks
-        }
-        for future in concurrent.futures.as_completed(future_to_task):
-            label, batch_dict = future_to_task[future]
-            src_key = SOURCE_KEY_MAP.get(label, label.lower().replace(" ", "_"))
-            if src_key not in source_results:
-                source_results[src_key] = {}
-            try:
-                res_dict = future.result()
-                source_results[src_key].update(res_dict)
-            except Exception as e:
-                logger.warning("Lỗi bóc tách nguồn '%s' cho batch %s: %s", label, list(batch_dict.keys()), e)
-                for k in batch_dict.keys():
-                    source_results[src_key][k] = {"ten": "", "yeu_cau": "", "gioi_han": "", "sop_text": ""}
+    def _run_task_group(task_group):
+        if not task_group:
+            return
+        group_workers = max(1, min(safe_workers, len(task_group)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=group_workers) as executor:
+            future_to_task = {
+                executor.submit(
+                    worker_task_extract_from_source,
+                    label, files_data, batch_dict,
+                    dictionary_rules, provider, model, google_keys, openai_keys,
+                    bilingual,
+                    thinking_level=thinking_level,
+                    max_output_tokens=max_output_tokens,
+                    temperature=temperature,
+                    task_tier=task_tier,
+                    task_label=task_label,
+                    fallback_models=fallback_models,
+                ): (label, batch_dict)
+                for label, files_data, batch_dict in task_group
+            }
+            for future in concurrent.futures.as_completed(future_to_task):
+                label, batch_dict = future_to_task[future]
+                src_key = SOURCE_KEY_MAP.get(label, label.lower().replace(" ", "_"))
+                if src_key not in source_results:
+                    source_results[src_key] = {}
+                try:
+                    res_dict = future.result()
+                    source_results[src_key].update(res_dict)
+                except Exception as e:
+                    logger.warning("Lỗi bóc tách nguồn '%s' cho batch %s: %s", label, list(batch_dict.keys()), e)
+                    for k in batch_dict.keys():
+                        source_results[src_key][k] = {"ten": "", "yeu_cau": "", "gioi_han": "", "sop_text": ""}
+
+    _run_task_group(warmup_tasks)
+    if parallel_tasks:
+        _run_task_group(parallel_tasks)
 
     merged = {}
     _CHOT_SENTINELS = {"XOA_HANG", "XOA_DONG", "NONE", "NULL", "N/A", "KHÔNG CÓ"}

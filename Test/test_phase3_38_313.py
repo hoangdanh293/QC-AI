@@ -559,7 +559,7 @@ class TestPhase310ProviderKeysAndRouting(unittest.TestCase):
             key_manager.get_default_model_for_task("reasoning", provider_preference="Google API"),
             ("Google API", "gemini-4-neon"),
         )
-        self.assertEqual(key_manager.get_default_model_for_task("extraction"), ("Google API", "gemini-3.8-flash"))
+        self.assertEqual(key_manager.get_default_model_for_task("extraction"), ("Google API", "gemini-4-hydrogen"))
         self.assertEqual(key_manager.get_default_model_for_task("fast"), ("Google API", "gemini-3.5-flash-lite"))
 
     def test_tab1_and_tab3_ui_provider_level_keys(self):

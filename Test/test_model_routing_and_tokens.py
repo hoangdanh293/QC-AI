@@ -59,7 +59,7 @@ class TestModelRoutingConfig(unittest.TestCase):
         self.assertFalse(cfg["allow_cross_provider_fallback"])
         self.assertEqual(cfg["global_fallback_order"], ["Google API", "DeepSeek", "OpenAI"])
         self.assertEqual(cfg["tiers"]["reasoning"]["primary"], {"provider": "Google API", "model": "gemini-4-neon"})
-        self.assertEqual(cfg["tiers"]["extraction"]["primary"], {"provider": "Google API", "model": "gemini-3.8-flash"})
+        self.assertEqual(cfg["tiers"]["extraction"]["primary"], {"provider": "Google API", "model": "gemini-4-hydrogen"})
         self.assertEqual(cfg["tiers"]["fast"]["primary"], {"provider": "Google API", "model": "gemini-3.5-flash-lite"})
         self.assertEqual(cfg["tiers"]["fallback_open_weight"]["primary"], {"provider": "Google API", "model": "gemma-4-31b-it"})
 
@@ -122,7 +122,7 @@ class TestModelRoutingConfig(unittest.TestCase):
             unknown = model_routing.get_tier_config("unknown_tier")
             unknown["primary"]["model"] = "mutated"
             again = model_routing.get_tier_config("extraction")
-            self.assertEqual(again["primary"]["model"], "gemini-3.8-flash")
+            self.assertEqual(again["primary"]["model"], "gemini-4-hydrogen")
 
             # enable_auto_fallback=False -> []
             cfg = model_routing.default_routing_config()
@@ -265,10 +265,10 @@ class TestAIHandlerRoutingAndDeepSeek(unittest.TestCase):
         self.assertEqual(out, '{"ok": true}')
         self.assertEqual(streamed, "hello ")
         self.assertEqual(seen_calls, ["gemini-4-neon", "gemini-3.1-pro-preview", "stream:gemini-4-neon", "stream:gemini-3.1-pro-preview"])
-        # Tier 1 defaults applied: temperature=0.0, thinking_level="medium", max_output_tokens=16384
+        # Tier 1 defaults applied: temperature=0.0, thinking_level="low", max_output_tokens=16384
         self.assertEqual(seen_configs[0].temperature, 0.0)
         self.assertEqual(seen_configs[0].max_output_tokens, 16384)
-        self.assertIn("medium", str(seen_configs[0].thinking_config.thinking_level).lower())
+        self.assertIn("low", str(seen_configs[0].thinking_config.thinking_level).lower())
 
         # Parallel forwards task_tier & fallback_models
         tasks = [

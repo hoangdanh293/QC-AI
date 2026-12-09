@@ -53,7 +53,7 @@ TIER_LABELS: dict[str, dict[str, Any]] = {
         "label": "Tier 1 · Đối chiếu & Suy luận",
         "short_label": "Suy luận (Reasoning)",
         "description": "Đối chiếu ngữ nghĩa đa nguồn, phát hiện sai khác giới hạn và thẩm định QA/QC.",
-        "default_thinking_level": "medium",
+        "default_thinking_level": "low",
         "default_temperature": 0.0,
         "default_max_output_tokens": 16384,
     },
@@ -86,7 +86,7 @@ TIER_LABELS: dict[str, dict[str, Any]] = {
 CROSS_PROVIDER_FALLBACK_DEFAULTS: dict[str, dict[str, list[str]]] = {
     "Google API": {
         "reasoning": ["gemini-4-neon", "gemini-3.1-pro-preview", "gemini-4-hydrogen", "gemini-3.8-flash"],
-        "extraction": ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.6-flash", "gemma-4-31b-it"],
+        "extraction": ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemma-4-31b-it"],
         "fast": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemma-4-26b-a4b-it"],
         "fallback_open_weight": ["gemma-4-31b-it", "gemma-4-26b-a4b-it"],
     },
@@ -117,14 +117,14 @@ _BALANCED_TIERS: dict[str, dict[str, Any]] = {
             _g_entry("gemini-4-hydrogen"),
             _g_entry("gemini-3.8-flash"),
         ],
-        "thinking_level": "medium",
+        "thinking_level": "low",
         "temperature": 0.0,
         "max_output_tokens": 16384,
     },
     "extraction": {
-        "primary": _g_entry("gemini-3.8-flash"),
+        "primary": _g_entry("gemini-4-hydrogen"),
         "fallbacks": [
-            _g_entry("gemini-4-hydrogen"),
+            _g_entry("gemini-3.8-flash"),
             _g_entry("gemini-3.6-flash"),
             _g_entry("gemma-4-31b-it"),
         ],
@@ -167,13 +167,13 @@ _ECONOMY_TIERS: dict[str, dict[str, Any]] = {
         "max_output_tokens": 16384,
     },
     "extraction": {
-        "primary": _g_entry("gemini-3.8-flash"),
+        "primary": _g_entry("gemini-3.5-flash-lite"),
         "fallbacks": [
-            _g_entry("gemini-3.5-flash-lite"),
+            _g_entry("gemini-3.8-flash"),
             _g_entry("gemma-4-31b-it"),
             _g_entry("gemma-4-26b-a4b-it"),
         ],
-        "thinking_level": "minimal",
+        "thinking_level": "low",
         "temperature": 0.0,
         "max_output_tokens": 16384,
     },
@@ -245,12 +245,12 @@ _MAX_ACCURACY_TIERS: dict[str, dict[str, Any]] = {
 PRESETS: dict[str, dict[str, Any]] = {
     "balanced": {
         "label": "Cân bằng",
-        "description": "Cân bằng tối ưu giữa độ chính xác, tốc độ và chi phí (Mặc định).",
+        "description": "Chuẩn GMP · Bền vững 2027 (~5.040 đ/bài · độ chính xác không đổi, Mặc định).",
         "tiers": copy.deepcopy(_BALANCED_TIERS),
     },
     "economy": {
         "label": "Tiết kiệm",
-        "description": "Ưu tiên mô hình nhẹ, tiết kiệm quota và chi phí cho tác vụ thường quy.",
+        "description": "Tiết kiệm · Bền vững 2027 (~2.300 đ/bài · ưu tiên mô hình nhẹ cho tác vụ thường quy).",
         "tiers": copy.deepcopy(_ECONOMY_TIERS),
     },
     "max_accuracy": {
@@ -264,6 +264,20 @@ PRESETS: dict[str, dict[str, Any]] = {
         "tiers": copy.deepcopy(_BALANCED_TIERS),
     },
 }
+
+
+def get_routing_pricing_tip_markdown() -> str:
+    """Return live 2026-12-09 routing & pricing guidance Markdown for UI display."""
+    return (
+        "**💡 Tham khảo chi phí (`2026-12-09` · bài TCNL 16 chỉ tiêu):** "
+        "**Cân bằng** `~5.040 đ/bài` *(chuẩn GMP, bền vững 2027)* · "
+        "**Tiết kiệm** `~2.300 đ/bài` *(bền vững 2027)*.\n\n"
+        "- **⚠️ Lộ trình giá `01/01/2027`:** `gemini-3.8-flash` sẽ tăng giá ngang bằng "
+        "`gemini-4-hydrogen` (`$1.50/$7.50` mỗi 1M token), trong khi `gemini-4-hydrogen` "
+        "mạnh hơn và giữ chiết khấu **95% cache (`$0.075`)**.\n"
+        "- **⚡ Hybrid DeepSeek (khi nạp thêm DeepSeek API Key):** Chọn `deepseek-v4-pro` cho "
+        "**Tier 1** + `deepseek-flash` cho **Tier 2/3** (`~680 – 1.360 đ/bài` ngoài giờ cao điểm)."
+    )
 
 
 def _normalize_model_id(provider: str, model: str | None) -> str:

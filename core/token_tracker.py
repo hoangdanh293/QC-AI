@@ -31,20 +31,21 @@ RETENTION_DAYS: int = 90
 RECENT_EVENTS_MAX: int = 100
 
 MODEL_PRICING_PER_1M_USD: dict[str, dict[str, float]] = {
-    # Google Gemini 4.x / 3.x / Gemma 4
-    "gemini-4-neon": {"input": 3.00, "cached_input": 0.75, "output": 15.00},
-    "gemini-4-carbon": {"input": 4.00, "cached_input": 1.00, "output": 20.00},
-    "gemini-4-hydrogen": {"input": 1.50, "cached_input": 0.375, "output": 7.50},
-    "gemini-3.8-flash": {"input": 0.30, "cached_input": 0.075, "output": 2.50},
-    "gemini-3.6-flash": {"input": 0.25, "cached_input": 0.0625, "output": 2.00},
-    "gemini-3.5-flash-lite": {"input": 0.10, "cached_input": 0.025, "output": 0.40},
+    # Google Gemini 4.x (95% Implicit Cache discount) / 3.x / Gemma 4
+    "gemini-4-neon": {"input": 3.00, "cached_input": 0.15, "output": 15.00},
+    "gemini-4-carbon": {"input": 4.00, "cached_input": 0.20, "output": 20.00},
+    "gemini-4-hydrogen": {"input": 1.50, "cached_input": 0.075, "output": 7.50},
+    # gemini-3.8-flash promo rate until 2026-12-31; rises to 1.50/0.15/7.50 on 2027-01-01
+    "gemini-3.8-flash": {"input": 0.75, "cached_input": 0.075, "output": 3.75},
+    "gemini-3.6-flash": {"input": 0.75, "cached_input": 0.075, "output": 3.75},
+    "gemini-3.5-flash-lite": {"input": 0.30, "cached_input": 0.0375, "output": 2.50},
     "gemini-3.1-pro-preview": {"input": 2.00, "cached_input": 0.50, "output": 12.00},
     "gemini-3.1-flash-lite": {"input": 0.10, "cached_input": 0.025, "output": 0.40},
     "gemma-4-31b-it": {"input": 0.00, "cached_input": 0.00, "output": 0.00},
     "gemma-4-26b-a4b-it": {"input": 0.00, "cached_input": 0.00, "output": 0.00},
-    # DeepSeek
-    "deepseek-flash": {"input": 0.20, "cached_input": 0.005, "output": 0.80},
-    "deepseek-v4-pro": {"input": 0.55, "cached_input": 0.07, "output": 2.19},
+    # DeepSeek (off-peak ~79% of week; peak hours x2)
+    "deepseek-flash": {"input": 0.15, "cached_input": 0.003, "output": 0.60},
+    "deepseek-v4-pro": {"input": 0.66, "cached_input": 0.022, "output": 1.98},
     # OpenAI
     "gpt-4o": {"input": 2.50, "cached_input": 1.25, "output": 10.00},
     "gpt-4o-mini": {"input": 0.15, "cached_input": 0.075, "output": 0.60},

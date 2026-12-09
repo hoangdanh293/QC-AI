@@ -75,8 +75,8 @@ _TASK_TIER_PREFERENCES = {
     },
     "extraction": {
         "Google API": [
-            "gemini-3.8-flash",
             "gemini-4-hydrogen",
+            "gemini-3.8-flash",
             "gemini-3.6-flash",
             "gemma-4-31b-it",
         ],

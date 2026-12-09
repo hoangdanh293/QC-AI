@@ -840,9 +840,9 @@ class Test10TaskTierModelResolver(unittest.TestCase):
             ]
         )
         self.assertEqual(res["reasoning"], ("Google API", "gemini-4-neon"))
-        self.assertEqual(res["extraction"], ("Google API", "gemini-3.8-flash"))
+        self.assertEqual(res["extraction"], ("Google API", "gemini-4-hydrogen"))
         self.assertEqual(res["fast"], ("Google API", "gemini-3.5-flash-lite"))
-        self.assertEqual(res["unknown"], ("Google API", "gemini-3.8-flash"))
+        self.assertEqual(res["unknown"], ("Google API", "gemini-4-hydrogen"))
 
         # With only a legacy pro key active, provider-level availability still resolves canonical Tier primaries
         res_pro_only = self._run_resolver_with_keys(
@@ -867,7 +867,7 @@ class Test10TaskTierModelResolver(unittest.TestCase):
     def test_resolver_with_empty_keys(self):
         res = self._run_resolver_with_keys([])
         self.assertEqual(res["reasoning"], ("Google API", "gemini-4-neon"))
-        self.assertEqual(res["extraction"], ("Google API", "gemini-3.8-flash"))
+        self.assertEqual(res["extraction"], ("Google API", "gemini-4-hydrogen"))
         self.assertEqual(res["fast"], ("Google API", "gemini-3.5-flash-lite"))
 
     def test_zero_hardcoded_gemini_or_gemma_in_ui_modules(self):

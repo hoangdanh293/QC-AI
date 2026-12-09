@@ -42,7 +42,7 @@ class TestAIHandlerContracts(unittest.TestCase):
         self._iso_tmp.cleanup()
 
     def test_signatures_and_parallel_forwarding(self):
-        expected_params = {"files", "is_json", "response_schema", "thinking_level", "max_output_tokens"}
+        expected_params = {"files", "is_json", "response_schema", "thinking_level", "max_output_tokens", "use_explicit_cache"}
         sig_sync = inspect.signature(ai_handler.call_ai_engine)
         sig_stream = inspect.signature(ai_handler.call_ai_engine_stream)
         self.assertTrue(expected_params.issubset(sig_sync.parameters.keys()))
@@ -67,19 +67,30 @@ class TestAIHandlerContracts(unittest.TestCase):
                 "response_schema": {"type": "object"},
                 "thinking_level": "low",
                 "max_output_tokens": 2048,
-            }
+            },
+            {
+                "index": 1,
+                "system_instruction": "sys2",
+                "user_content": "usr2",
+                "provider": "Google API",
+                "model": "gemini-3.8-flash",
+                "use_explicit_cache": True,
+            },
         ]
         with patch("core.ai_handler.call_ai_engine", side_effect=fake_call):
             results, errs = ai_handler.call_ai_engine_parallel(tasks, max_workers=1)
 
         self.assertEqual(errs, {})
-        self.assertEqual(results, ['{"ok": true}'])
-        self.assertEqual(len(captured), 1)
-        self.assertEqual(captured[0]["files"], tasks[0]["files"])
-        self.assertTrue(captured[0]["is_json"])
-        self.assertEqual(captured[0]["response_schema"], {"type": "object"})
-        self.assertEqual(captured[0]["thinking_level"], "low")
-        self.assertEqual(captured[0]["max_output_tokens"], 2048)
+        self.assertEqual(results, ['{"ok": true}', '{"ok": true}'])
+        self.assertEqual(len(captured), 2)
+        by_sys = {item["system_instruction"]: item for item in captured}
+        self.assertEqual(by_sys["sys"]["files"], tasks[0]["files"])
+        self.assertTrue(by_sys["sys"]["is_json"])
+        self.assertEqual(by_sys["sys"]["response_schema"], {"type": "object"})
+        self.assertEqual(by_sys["sys"]["thinking_level"], "low")
+        self.assertEqual(by_sys["sys"]["max_output_tokens"], 2048)
+        self.assertFalse(by_sys["sys"]["use_explicit_cache"])
+        self.assertTrue(by_sys["sys2"]["use_explicit_cache"])
 
     def test_thinking_config_generation_gating(self):
         # Gemini 3 / 4 -> thinking_level (never thinking_budget)
@@ -367,7 +378,8 @@ class TestPhase2FilesApiAndContextCaching(unittest.TestCase):
         mock_client.caches.create.assert_not_called()
         call_kwargs = mock_client.models.generate_content.call_args.kwargs
         self.assertIsNotNone(call_kwargs["contents"][0].inline_data)
-        self.assertEqual(call_kwargs["config"].system_instruction, sys_prompt)
+        self.assertEqual(call_kwargs["config"].system_instruction, long_static)
+        self.assertEqual(call_kwargs["contents"][-1], "DYNAMIC_TAIL\n\nUSER_MSG")
         self.assertIsNone(call_kwargs["config"].cached_content)
 
     def test_explicit_context_caching_omits_system_instruction_and_prepends_dynamic_tail(self):
@@ -387,14 +399,40 @@ class TestPhase2FilesApiAndContextCaching(unittest.TestCase):
                 return SimpleNamespace(text='{"cached": true}', candidates=[])
 
         fake_client = SimpleNamespace(caches=FakeCaches(), models=FakeModels(), files=MagicMock())
-        static_prefix = "STATIC_RULE_BLOCK " * 300  # > MIN_CACHE_CHARS (4096)
+        static_prefix = ("STATIC_RULE_BLOCK " * 300).strip()  # > MIN_CACHE_CHARS (4096)
         self.assertGreaterEqual(len(static_prefix), ai_handler.MIN_CACHE_CHARS)
         sys_prompt = f"{static_prefix}{prompt_builders.STATIC_PROMPT_BOUNDARY}DYNAMIC_RULES_HERE"
 
+        # 0. Default use_explicit_cache=False skips caches.create on gemini-3.8-flash and uses Golden Prefix Ordering;
+        #    gemini-4-* NEVER calls caches.create even when use_explicit_cache=True.
+        with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_DEF"]), \
+             patch("core.ai_handler._build_google_client", return_value=fake_client):
+            out_def = ai_handler.call_ai_engine(sys_prompt, "USER_DEFAULT", "Google API", "gemini-3.8-flash", is_json=True)
+            out_g4 = ai_handler.call_ai_engine(
+                sys_prompt, "USER_G4", "Google API", "gemini-4-hydrogen", is_json=True, use_explicit_cache=True
+            )
+
+        self.assertEqual(out_def, '{"cached": true}')
+        self.assertEqual(out_g4, '{"cached": true}')
+        self.assertEqual(len(create_calls), 0, "Default implicit cache & gemini-4-* must NOT call caches.create")
+        self.assertIsNone(gen_configs[0].cached_content)
+        self.assertEqual(gen_configs[0].system_instruction, static_prefix)
+        self.assertEqual(gen_contents[0], "DYNAMIC_RULES_HERE\n\nUSER_DEFAULT")
+        self.assertIsNone(gen_configs[1].cached_content)
+        self.assertEqual(gen_configs[1].system_instruction, static_prefix)
+        self.assertEqual(gen_contents[1], "DYNAMIC_RULES_HERE\n\nUSER_G4")
+
+        gen_configs.clear()
+        gen_contents.clear()
+
         with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_C"]), \
              patch("core.ai_handler._build_google_client", return_value=fake_client):
-            out1 = ai_handler.call_ai_engine(sys_prompt, "USER_PROMPT_1", "Google API", "gemini-3.8-flash", is_json=True)
-            out2 = ai_handler.call_ai_engine(sys_prompt, "USER_PROMPT_2", "Google API", "gemini-3.8-flash", is_json=True)
+            out1 = ai_handler.call_ai_engine(
+                sys_prompt, "USER_PROMPT_1", "Google API", "gemini-3.8-flash", is_json=True, use_explicit_cache=True
+            )
+            out2 = ai_handler.call_ai_engine(
+                sys_prompt, "USER_PROMPT_2", "Google API", "gemini-3.8-flash", is_json=True, use_explicit_cache=True
+            )
 
         self.assertEqual(out1, '{"cached": true}')
         self.assertEqual(out2, '{"cached": true}')
@@ -410,8 +448,9 @@ class TestPhase2FilesApiAndContextCaching(unittest.TestCase):
         self.assertLess(gen_contents[0].index("DYNAMIC_RULES_HERE"), gen_contents[0].index("USER_PROMPT_1"))
 
     def test_explicit_context_cache_invalid_argument_and_short_prompt_and_mock_guards(self):
-        # 1. INVALID_ARGUMENT / min-token error falls back safely to standard system_instruction
+        # 1. INVALID_ARGUMENT / min-token error falls back safely to Golden Prefix Ordering system_instruction
         gen_configs = []
+        gen_contents = []
 
         class FailingCaches:
             def __init__(self):
@@ -423,6 +462,7 @@ class TestPhase2FilesApiAndContextCaching(unittest.TestCase):
 
         class FakeModels:
             def generate_content(self, model, contents, config):
+                gen_contents.append(contents)
                 gen_configs.append(config)
                 return SimpleNamespace(text='{"fallback": true}', candidates=[])
 
@@ -433,22 +473,29 @@ class TestPhase2FilesApiAndContextCaching(unittest.TestCase):
 
         with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_D"]), \
              patch("core.ai_handler._build_google_client", return_value=fake_client):
-            out1 = ai_handler.call_ai_engine(sys_prompt, "U1", "Google API", "gemini-3.8-flash", is_json=True)
-            out2 = ai_handler.call_ai_engine(sys_prompt, "U2", "Google API", "gemini-3.8-flash", is_json=True)
+            out1 = ai_handler.call_ai_engine(
+                sys_prompt, "U1", "Google API", "gemini-3.8-flash", is_json=True, use_explicit_cache=True
+            )
+            out2 = ai_handler.call_ai_engine(
+                sys_prompt, "U2", "Google API", "gemini-3.8-flash", is_json=True, use_explicit_cache=True
+            )
 
         self.assertEqual(out1, '{"fallback": true}')
         self.assertEqual(out2, '{"fallback": true}')
         # Deterministic ineligibility cached after first INVALID_ARGUMENT
         self.assertEqual(caches_obj.calls, 1)
         self.assertIsNone(gen_configs[0].cached_content)
-        self.assertEqual(gen_configs[0].system_instruction, sys_prompt)
+        self.assertEqual(gen_configs[0].system_instruction, static_prefix)
+        self.assertEqual(gen_contents[0], "DYN\n\nU1")
 
         # 2. Short prompt (< MIN_CACHE_CHARS) + MagicMock client never triggers caches.create or non-str cached_content
         mock_client = MagicMock()
         mock_client.models.generate_content.return_value = SimpleNamespace(text='{"short": 1}', candidates=[])
         with patch("core.ai_handler._get_keys_to_try", return_value=["KEY_E"]), \
              patch("core.ai_handler._build_google_client", return_value=mock_client):
-            ai_handler.call_ai_engine("short sys", "usr", "Google API", "gemini-3.8-flash", is_json=True)
+            ai_handler.call_ai_engine(
+                "short sys", "usr", "Google API", "gemini-3.8-flash", is_json=True, use_explicit_cache=True
+            )
         mock_client.caches.create.assert_not_called()
 
         # Even if _get_or_create_context_cache receives a MagicMock caches.create returning MagicMock.name, non-str is ignored
@@ -508,7 +555,7 @@ class TestPhase2FilesApiAndContextCaching(unittest.TestCase):
              patch("core.ai_handler._build_google_client", return_value=fake_client):
             out = "".join(
                 ai_handler.call_ai_engine_stream(
-                    sys_prompt, "USER_STREAM", "Google API", "gemini-3.8-flash", is_json=True
+                    sys_prompt, "USER_STREAM", "Google API", "gemini-3.8-flash", is_json=True, use_explicit_cache=True
                 )
             )
         self.assertEqual(out, "part1 part2")
@@ -539,7 +586,7 @@ class TestPhase2FilesApiAndContextCaching(unittest.TestCase):
                  patch("core.ai_handler._build_google_client", return_value=stale_client):
                 rec = "".join(
                     ai_handler.call_ai_engine_stream(
-                        sys_prompt, "U_REC", "Google API", "gemini-3.8-flash", is_json=True
+                        sys_prompt, "U_REC", "Google API", "gemini-3.8-flash", is_json=True, use_explicit_cache=True
                     )
                 )
             self.assertEqual(rec, "recovered")

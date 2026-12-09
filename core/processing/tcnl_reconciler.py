@@ -3,7 +3,6 @@
 TCNL semantic cross-document reconciliation, method generation, and monograph extraction.
 """
 
-import base64
 import concurrent.futures
 import json
 import logging
@@ -13,7 +12,7 @@ from difflib import SequenceMatcher
 
 from core.processing._ai_bridge import call_ai_engine_compat, clean_translation_prefix_compat
 from core.processing.criteria_matcher import _match_name_to_master, match_criteria_id_by_name
-from core.processing.file_ingestion import prepare_file_for_ai
+from core.processing.file_ingestion import extract_first_page_payload, prepare_file_for_ai
 from core.processing.hsnl_extractor import (
     clean_bilingual_slashes_to_vietnamese,
     extract_sop_text_from_value,
@@ -26,7 +25,10 @@ from core.processing.prompt_builders import (
     build_tcnl_generate_methods_prompt,
     build_tcnl_generate_methods_retry_prompt,
 )
-from core.processing.style_cache import get_dynamic_method_instructions
+from core.processing.style_cache import (
+    get_dynamic_method_instructions,
+    get_relevant_method_instructions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -391,6 +393,77 @@ def _normalize_methods_response(raw_res, batch_criteria, bilingual: bool) -> dic
     return cleaned_res
 
 
+_VALID_SHORT_SOP_BOILERPLATE = (
+    "theo tiêu chuẩn của nhà sản xuất",
+    "theo chuyên luận của nhà sản xuất",
+    "theo tiêu chuẩn nhà sản xuất",
+    "according to the manufacturer's specification",
+    "according to manufacturer's specification",
+    "manufacturer's specifications",
+    "theo chuyên luận của dược điển hiện hành",
+    "theo chuyên luận dược điển hiện hành",
+    "theo dược điển hiện hành",
+)
+_SHORT_SOP_METHOD_CUES = (
+    "phương pháp:",
+    "phuong phap:",
+    "method:",
+    "cách tiến hành:",
+    "cach tien hanh:",
+    "procedure:",
+    "theo ",
+)
+_SHORT_SOP_REQ_CUES = (
+    "yêu cầu:",
+    "yeu cau:",
+    "requirement:",
+    "giới hạn:",
+    "gioi han:",
+    "đạt",
+    "không quá",
+    "không ít hơn",
+    "bột",
+    "tinh thể",
+    "tan",
+    "complies",
+    "passes",
+    "powder",
+    "soluble",
+    "ph ",
+)
+_SOP_SENTINEL_EXACT = {"XOA_HANG", "XOA_DONG", "N/A", "NULL", "NONE", "UNDEFINED", "{}"}
+
+
+def _is_valid_short_sop(sop_text: str) -> bool:
+    """Smart Retry Guard: phân biệt SOP ngắn hợp lệ với SOP rỗng/lỗi/bị cắt cụt."""
+    txt = str(sop_text or "").strip() if isinstance(sop_text, str) else ""
+    if not txt:
+        return False
+    txt_upper = txt.upper()
+    if txt.startswith(("[CẢNH BÁO", "LOI:", "LỖI")) or txt_upper in _SOP_SENTINEL_EXACT:
+        return False
+    if len(txt) >= 100:
+        return True
+    if (
+        txt.endswith((":", ",", "..."))
+        or txt.count("(") > txt.count(")")
+        or txt.count("[") > txt.count("]")
+        or txt.count("{") > txt.count("}")
+    ):
+        return False
+
+    low = txt.lower()
+    if len(txt) >= 20 and any(phrase in low for phrase in _VALID_SHORT_SOP_BOILERPLATE):
+        return True
+    if (
+        len(txt) >= 45
+        and any(mc in low for mc in _SHORT_SOP_METHOD_CUES)
+        and any(rc in low for rc in _SHORT_SOP_REQ_CUES)
+    ):
+        return True
+    return False
+
+
 def tcnl_generate_methods(
     uploaded_files_all,
     criteria_list,
@@ -448,7 +521,9 @@ def tcnl_generate_methods(
         safe_workers = max(1, safe_workers)
 
     def worker_generate(batch_criteria):
-        training_instructions, criteria_master, method_library = get_dynamic_method_instructions()
+        training_instructions, criteria_master, method_library = get_relevant_method_instructions(
+            target_criteria_names=[c["ten"] for c in batch_criteria]
+        )
 
         criteria_desc_lines = []
         for c in batch_criteria:
@@ -475,17 +550,19 @@ def tcnl_generate_methods(
                         if rule_text.strip():
                             desc += f"      * Khi bóc tách từ nguồn {src_type}: {rule_text.strip()}\n"
 
-                if methods:
-                    desc += "    + Các phương pháp áp dụng tương ứng:\n"
+                if isinstance(methods, (list, tuple, set)) and methods:
+                    method_lines = []
                     for m_id in methods:
                         if m_id in method_library:
                             m_info = method_library[m_id]
-                            desc += f'      * Phương pháp: {m_info.get("ten_phuong_phap", m_id)} (Mã: {m_id})\n'
+                            line = f'      * Phương pháp áp dụng: {m_info.get("ten_phuong_phap", m_id)} (Mã: {m_id})'
                             cau_truc = m_info.get("cau_truc_dau_ra", {})
-                            if cau_truc:
-                                desc += "      * Các thuộc tính (Tag) bắt buộc phải có:\n"
-                                for tag_k, tag_desc in cau_truc.items():
-                                    desc += f"        - `{tag_k}`: {tag_desc}\n"
+                            if isinstance(cau_truc, dict) and cau_truc:
+                                tags_csv = ", ".join(str(tk) for tk in cau_truc.keys())
+                                line += f" — Các tag bắt buộc: {tags_csv}"
+                            method_lines.append(line + "\n")
+                    if method_lines:
+                        desc += "    + Các phương pháp áp dụng tương ứng:\n" + "".join(method_lines)
                 criteria_desc_lines.append(desc)
             else:
                 criteria_desc_lines.append(f'  - Chỉ tiêu: "{c_name}"\n    + Giới hạn chốt: {c_limit}')
@@ -526,8 +603,7 @@ def tcnl_generate_methods(
             missing = [
                 c["ten"]
                 for c in batch_criteria
-                if not cleaned_res.get(c["ten"], "").strip()
-                or len(cleaned_res.get(c["ten"], "")) < 100
+                if not _is_valid_short_sop(cleaned_res.get(c["ten"], ""))
             ]
             if missing:
                 logger.info("[TCNL Retry] %d/%d methods thiếu/ngắn -> retry...", len(missing), len(batch_criteria))
@@ -572,13 +648,27 @@ def tcnl_generate_methods(
             return {c["ten"]: f"LOI: {str(e)}" for c in batch_criteria}
 
     merged = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=safe_workers) as executor:
-        futures = [executor.submit(worker_generate, batch) for batch in batches]
-        for future in concurrent.futures.as_completed(futures):
-            try:
-                merged.update(future.result())
-            except Exception as e:
-                logger.warning("Lỗi batch method generation: %s", e)
+    if len(batches) == 1:
+        try:
+            merged.update(worker_generate(batches[0]))
+        except Exception as e:
+            logger.warning("Lỗi batch method generation: %s", e)
+    else:
+        try:
+            merged.update(worker_generate(batches[0]))
+        except Exception as e:
+            logger.warning("Lỗi batch 1 warm-up method generation: %s", e)
+
+        remaining_batches = batches[1:]
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(safe_workers, len(remaining_batches))
+        ) as executor:
+            futures = [executor.submit(worker_generate, batch) for batch in remaining_batches]
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    merged.update(future.result())
+                except Exception as e:
+                    logger.warning("Lỗi batch method generation: %s", e)
 
     return merged
 
@@ -605,23 +695,7 @@ def tcnl_extract_monograph_name(
     if not files_data:
         return ""
 
-    truncated_files_data = []
-    for f in files_data:
-        mime = f.get("mime_type", "")
-        if mime == "text/plain":
-            try:
-                raw_text = base64.b64decode(f["data"]).decode("utf-8", errors="ignore")
-                truncated_text = raw_text[:4000]
-                truncated_files_data.append({
-                    "file_name": f["file_name"],
-                    "mime_type": mime,
-                    "data": base64.b64encode(truncated_text.encode("utf-8")).decode("utf-8"),
-                })
-            except Exception as tr_err:
-                logger.debug("Lỗi rút gọn text: %s", tr_err)
-                truncated_files_data.append(f)
-        else:
-            truncated_files_data.append(f)
+    truncated_files_data = [extract_first_page_payload(f) for f in files_data]
 
     system_prompt = build_extract_monograph_name_prompt()
     try:

@@ -11,7 +11,10 @@ from core.processing.criteria_matcher import (
     _normalize_name,
     match_criteria_id_by_name,
 )
-from core.processing.file_ingestion import prepare_file_for_ai
+from core.processing.file_ingestion import (
+    extract_first_page_payload,
+    prepare_file_for_ai,
+)
 from core.processing.hsnl_extractor import (
     clean_bilingual_slashes_to_vietnamese,
     extract_sop_text_from_value,
@@ -35,6 +38,7 @@ from core.processing.prompt_builders import (
     _ANTI_BILINGUAL_HEADER,
     _USP_REVISION_RULES,
     DOCUMENT_COMPONENT_TRAINING,
+    DOCUMENT_SCAN_TRAINING,
     SOP_FORMATTING_GUIDELINES,
 )
 from core.processing.style_cache import (
@@ -44,6 +48,7 @@ from core.processing.style_cache import (
     _parse_ngay_tao,
     get_dynamic_method_instructions,
     get_personal_style_instructions,
+    get_relevant_method_instructions,
     get_relevant_style_examples,
     invalidate_instruction_cache,
 )
@@ -59,7 +64,7 @@ from core.processing.tcnl_scanner import (
 )
 
 _DYNAMIC_STYLE_ATTRS = frozenset(
-    {"_CACHE_GEN", "_DYNAMIC_METHOD_CACHE", "_PERSONAL_STYLE_CACHE"}
+    {"_CACHE_GEN", "_DYNAMIC_METHOD_CACHE", "_PERSONAL_STYLE_CACHE", "_RELEVANT_METHOD_CACHE"}
 )
 
 

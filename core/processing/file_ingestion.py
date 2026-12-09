@@ -71,6 +71,74 @@ def render_pdf_pages_to_images(
     return rendered
 
 
+def extract_first_page_payload(
+    file_item: dict,
+    max_text_chars: int = 2500,
+    text_threshold: int = 40,
+) -> dict:
+    """
+    Rút gọn file payload chỉ còn trang 1 cho bước nhận diện tên chuyên luận:
+    - text/plain: cắt tối đa max_text_chars ký tự.
+    - application/pdf: nếu trang 1 có lớp chữ (>= text_threshold ký tự) -> trích text/plain;
+      nếu là PDF scan nhiều trang -> cắt thành PDF 1 trang duy nhất.
+    Luôn trả về file_item gốc nếu gặp lỗi giải mã hoặc PyMuPDF.
+    """
+    if not isinstance(file_item, dict):
+        return file_item
+
+    file_name = file_item.get("file_name") or file_item.get("name") or "document"
+    mime_type = file_item.get("mime_type", "")
+    data = file_item.get("data", "")
+    if not data:
+        return file_item
+
+    try:
+        if mime_type == "text/plain":
+            raw_text = base64.b64decode(data).decode("utf-8", errors="ignore")
+            sliced = raw_text[:max_text_chars]
+            return {
+                "file_name": file_name,
+                "mime_type": "text/plain",
+                "data": base64.b64encode(sliced.encode("utf-8")).decode("utf-8"),
+            }
+
+        if mime_type == "application/pdf" or str(file_name).lower().endswith(".pdf"):
+            pdf_bytes = base64.b64decode(data)
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+            try:
+                if len(doc) == 0:
+                    return file_item
+                p1_text = (doc[0].get_text("text") or "").strip()
+                if len(p1_text) >= text_threshold:
+                    return {
+                        "file_name": file_name,
+                        "mime_type": "text/plain",
+                        "data": base64.b64encode(
+                            p1_text[:max_text_chars].encode("utf-8")
+                        ).decode("utf-8"),
+                    }
+                if len(doc) == 1:
+                    return file_item
+                single_doc = fitz.open()
+                try:
+                    single_doc.insert_pdf(doc, from_page=0, to_page=0)
+                    single_bytes = single_doc.tobytes()
+                finally:
+                    single_doc.close()
+                return {
+                    "file_name": file_name,
+                    "mime_type": "application/pdf",
+                    "data": base64.b64encode(single_bytes).decode("utf-8"),
+                }
+            finally:
+                doc.close()
+    except Exception as err:
+        logger.debug("Lỗi extract_first_page_payload cho '%s': %s", file_name, err)
+        return file_item
+
+    return file_item
+
+
 def prepare_file_for_ai(uploaded_files, extract_pdf_text: bool = False):
     """
     Chuyển đổi file tải lên sang định dạng Base64 cho AI API.

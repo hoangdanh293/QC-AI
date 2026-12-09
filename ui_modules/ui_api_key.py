@@ -25,6 +25,7 @@ from core.model_routing import (
     TIER_LABELS,
     TIER_ORDER,
     apply_preset,
+    get_routing_pricing_tip_markdown,
     load_routing_config,
     reset_routing_config,
     save_routing_config,
@@ -286,6 +287,7 @@ def _render_routing_tab(model_config: dict, key_data: dict) -> None:
                 st.rerun()
 
     st.caption(f"Chế độ hiện tại: **{PRESETS.get(cur_preset, {}).get('label', cur_preset)}** — {PRESETS.get(cur_preset, {}).get('description', '')}")
+    st.info(get_routing_pricing_tip_markdown())
 
     # Working draft in session_state
     if "_routing_draft" not in st.session_state or not isinstance(st.session_state["_routing_draft"], dict):

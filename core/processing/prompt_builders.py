@@ -290,6 +290,171 @@ CẶP 5: "Tính chất / Cảm quan" vs "Độ trong và màu sắc dung dịch"
   ✓ "Độ trong và màu sắc" (Appearance of solution): Mô tả dung dịch SAU KHI hòa tan mẫu vào dung môi.
 """ + _USP_REVISION_RULES
 
+# =====================================================================
+# HUẤN LUYỆN RÚT GỌN CHO BƯỚC 1 QUÉT TÊN CHỈ TIÊU & GIỚI HẠN (TCNL SCAN)
+# =====================================================================
+DOCUMENT_SCAN_TRAINING = """
+══════════════════════════════════════════════════════════════════
+HUẤN LUYỆN: NHẬN DIỆN ĐÚNG TÊN CHỈ TIÊU VÀ GIỚI HẠN / YÊU CẦU (BƯỚC 1)
+══════════════════════════════════════════════════════════════════
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[LOẠI 1] TÊN CHỈ TIÊU KIỂM NGHIỆM (Test Name / Criterion Name)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Đặc điểm nhận biết:
+  - Là tiêu đề/đầu mục của từng phép thử, thường in đậm, gạch chân hoặc viết in hoa.
+  - Thường đứng đầu đoạn, không có dấu chấm câu ở cuối.
+  - Ví dụ ĐÚNG (là tên chỉ tiêu): "Appearance", "Identification", "Assay", "Loss on drying",
+    "Heavy metals", "Related substances", "Acidity or alkalinity", "Water", "Sulfated ash",
+    "Clarity and colour of solution", "Specific optical rotation", "pH", "Conductivity".
+  - Ví dụ SAI (KHÔNG phải tên chỉ tiêu, không được dùng làm tên chỉ tiêu):
+      ✗ "Standard solution" → đây là TÊN DUNG DỊCH
+      ✗ "Mobile phase" → đây là TÊN DUNG DỊCH PHA ĐỘNG
+      ✗ "Column" → đây là TÊN THIẾT BỊ
+      ✗ "Procedure" → đây là TIÊU ĐỀ PHỤ của cách tiến hành
+      ✗ "System suitability" → đây là TIÊU ĐỀ kiểm tra thích hợp hệ thống
+      ✗ "Buffer solution" → đây là TÊN DUNG DỊCH
+      ✗ "Limit" → đây là TỪ CHỈ GIỚI HẠN, không phải tên chỉ tiêu
+      ✗ "Definition" → đây là MỤC ĐỊNH NGHĨA, không phải tên chỉ tiêu
+      ✗ "Calculation" / "Tính toán" → đây là PHẦN TÍNH TOÁN, không phải tên chỉ tiêu
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[LOẠI 2] YÊU CẦU / GIỚI HẠN (Specification / Limit)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Đặc điểm nhận biết:
+  - Là con số % hoặc mô tả đánh giá kết quả phải đạt.
+  - Thường bắt đầu bằng: "Not more than", "Not less than", "Between X and Y", "Passes test",
+    "Complies with", "Không quá", "Không ít hơn", "Trong khoảng", "Đạt yêu cầu".
+  - Với Dược điển (USP/BP/EP): Giới hạn "Định lượng/Assay" thường nằm ở mục "Definition" đầu chuyên luận.
+  - Phải giữ nguyên điều kiện đi kèm: "on dried basis", "on anhydrous basis", "on dried and solvent-free basis",
+    "tính trên chế phẩm khan", "tính trên chế phẩm đã làm khô".
+  - Ví dụ: "Not more than 0.5%", "98.0% to 101.0% (on dried basis)", "Passes test",
+    "White or almost white crystalline powder", "pH 5.0 to 7.0".
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[QUY TẮC PHÂN TÁCH NHÓM CHỈ TIÊU LỚN] (Ví dụ: CHARACTERS / IDENTIFICATION)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Một số tiêu đề trong tài liệu Dược điển đại diện cho một nhóm lớn chứa nhiều chỉ tiêu con:
+  - Tiêu đề "CHARACTERS" (hoặc "Tính chất") thường chứa cả mô tả ngoại quan ("Appearance" - bột màu trắng, v.v.) và độ tan ("Solubility" - tan trong nước, v.v.).
+  - Tiêu đề "IDENTIFICATION" (hoặc "Định tính") thường chứa nhiều phép thử độc lập (như phép thử A, B, C, D hoặc IR, TLC, v.v.).
+
+Cách xử lý bóc tách (BẮT BUỘC):
+  1. PHÂN TÁCH CHÍNH XÁC: Cho dù các chỉ tiêu con này được viết dưới dạng tiêu đề nhỏ riêng biệt hay viết gộp chung thành một đoạn văn duy nhất không có tiêu đề, bạn PHẢI tự động nhận diện và phân tách chúng:
+     + Phần mô tả màu sắc, trạng thái vật lý (bột, tinh thể, v.v.), hình dáng, tính hút ẩm (hygroscopic) phải được bóc tách và đưa vào chỉ tiêu "Tính chất / Cảm quan" (Appearance / Characters).
+     + Phần mô tả khả năng hòa tan trong các dung môi (ví dụ: "freely soluble in water, sparingly soluble in ethanol...") phải được bóc tách và đưa vào chỉ tiêu "Độ tan" (Solubility).
+  2. KHÔNG CHÉP GỘP: Tuyệt đối không được sao chép nguyên cả đoạn gộp chung vào cả hai chỉ tiêu. Mỗi chỉ tiêu chỉ được chứa đúng phần nội dung chuyên môn tương ứng của nó.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[NGUYÊN TẮC CỐT LÕI: NEO HÀNG (ROW-ANCHORING) — ÁP DỤNG CHO MỌI LOẠI TÀI LIỆU]
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Đây là nguyên tắc căn bản nhất, quan trọng hơn mọi quy tắc khác:
+
+  ══ QUY TẮC NEO HÀNG: Tên chỉ tiêu và giới hạn PHẢI cùng thuộc về một chỉ tiêu duy nhất. ══
+  KHÔNG ĐƯỢC lấy tên từ chỉ tiêu này rồi ghép với giới hạn từ chỉ tiêu khác.
+
+Cách thực hiện BẮT BUỘC:
+  Với MỌI loại tài liệu (bảng, danh sách, đoạn văn):
+  - Xác định chỉ tiêu thứ N → đọc TÊN của chỉ tiêu N → đọc GIỚI HẠN của CHÍNH chỉ tiêu N đó.
+  - Sau khi ghi xong chỉ tiêu N, mới chuyển sang chỉ tiêu N+1.
+  - TUYỆT ĐỐI KHÔNG cắt ngang: lấy tên từ hàng 3 rồi ghép giới hạn từ hàng 5.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[NGUYÊN TẮC 2: PHÂN BIỆT TIÊU CHUẨN CHẤP NHẬN vs KẾT QUẢ KIỂM NGHIỆM]
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Tài liệu kiểm nghiệm (COA, phiếu kiểm) thường có 2 loại thông tin cần phân biệt:
+
+  TIÊU CHUẨN/GIỚI HẠN CHẤP NHẬN (Specification/Acceptance Criterion):
+  → Là điều kiện SẢN PHẨM PHẢI ĐÁP ỨNG. Đây là thông tin cần lấy vào trường "gioi_han".
+  → Nhận biết: con số %, mg/kg, mô tả trạng thái vật lý, khoảng giá trị, cụm "not more than", "not less than", "passes", "between X and Y"...
+  → Ví dụ: "Not less than 98.0% and not more than 100.5%", "Not more than 1.0%", "White crystalline powder", "Negative"
+
+  KẾT QUẢ PHÂN TÍCH (Result of Analysis):
+  → Là kết quả thực tế đo được. KHÔNG đưa vào trường "gioi_han".
+  → Nhận biết: từ "Pass", "Fail", "Passes", "Complies", một con số đơn lẻ không có điều kiện (VD: "99.3%"), "Negative"
+  → Nếu chỉ có kết quả mà không có tiêu chuẩn → gioi_han = "Đạt / Pass" (hoặc "Không đạt / Fail")
+
+QUY TẮC:
+  Luôn ưu tiên lấy TIÊU CHUẨN/GIỚI HẠN CHẤP NHẬN vào "gioi_han",
+  không phải kết quả "Pass/Fail".
+  Nếu cả hai đều có mặt (ví dụ COA 3 cột): lấy cột SPECIFICATIONS, bỏ qua cột RESULT.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[LỖI NGHIÊM TRỌNG 1 – PHÂN BIỆT "ĐỊNH LƯỢNG" và "HÀM LƯỢNG NƯỚC"]
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Ví dụ COA có cấu trúc 3 cột (TEST ITEMS | SPECIFICATIONS | RESULT):
+  Assay    | Not less than 98.0% and not more than 100.5% | Pass
+  Water    | Not more than 1.0%                           | Pass
+
+✗ SAI – AI nhầm lấy giới hạn của Water (1.0%) gán vào Assay:
+  → ten_chi_tieu: "Định lượng / Assay"   gioi_han: "Không quá 1,0%"    ← SAI HOÀN TOÀN
+
+✓ ĐÚNG – Áp dụng nguyên tắc NEO HÀNG: lấy đúng giới hạn của từng chỉ tiêu:
+  → ten_chi_tieu: "Định lượng / Assay"       gioi_han: "Không ít hơn 98,0% và không quá 100,5% / Not less than 98.0% and not more than 100.5%"
+  → ten_chi_tieu: "Hàm lượng nước / Water"   gioi_han: "Không quá 1,0% / Not more than 1.0%"
+
+DẤU HIỆU NHẬN BIẾT SAI:
+  Nếu bạn gán giới hạn "Không quá X%" (với X < 50%) cho chỉ tiêu "Định lượng / Assay",
+  đó là DẤU HIỆU chắc chắn bạn đang lấy nhầm giới hạn của chỉ tiêu khác (nước, tạp chất, v.v.).
+  Giới hạn của Định lượng LUÔN là khoảng cao: 98%-102%, 99%-101%, 90%-110%, v.v.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[LỖI NGHIÊM TRỌNG 2 – TÊN SAI CHO KIM LOẠI NẶNG (Lead, Nickel, Arsenic, v.v.)]
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Các chỉ tiêu kim loại nặng (heavy metals / elemental impurities) PHẢI được gọi đúng tên:
+
+  Lead (Plumbum, Pb)     → Tên ĐÚNG: "Chì / Lead"         (KHÔNG phải "Chỉ số acid" hay "Acid value")
+  Nickel (Ni)            → Tên ĐÚNG: "Nickel / Nickel"     (KHÔNG phải "Chỉ số acid" hay "Acid value")
+  Arsenic (As)           → Tên ĐÚNG: "Asen / Arsenic"
+  Mercury (Hg)           → Tên ĐÚNG: "Thủy ngân / Mercury"
+  Cadmium (Cd)           → Tên ĐÚNG: "Cadmi / Cadmium"
+  Heavy metals (chung)   → Tên ĐÚNG: "Kim loại nặng / Heavy metals"
+
+QUY TẮC:
+  Khi giới hạn có đơn vị mg/kg, ppm, ppb → đây là chỉ tiêu KIM LOẠI NẶNG, tên phải là tên nguyên tố đó.
+  "Chỉ số acid / Acid value" chỉ tồn tại trong phân tích dầu/mỡ/sáp (đơn vị mg KOH/g), KHÔNG BAO GIỜ mg/kg.
+
+  Ví dụ:
+  COA ghi: "Lead: Not more than 1 mg/kg" → ten_chi_tieu: "Chì / Lead", gioi_han: "Không quá 1 mg/kg / Not more than 1 mg/kg"
+  COA ghi: "Nickel: Not more than 1 mg/kg" → ten_chi_tieu: "Nickel / Nickel", gioi_han: "Không quá 1 mg/kg / Not more than 1 mg/kg"
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[C4] PHÂN BIỆT CÁC CẶP CHỈ TIÊU CÓ TÊN TƯƠNG TỰ — KHÔNG ĐƯỢC NHẦM LẪN
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+⚠️ Cảnh báo: Các cặp chỉ tiêu dưới đây có tên gần giống nhau nhưng phương pháp và giới hạn HOÀN TOÀN KHÁC NHAU.
+TUYỆT ĐỐI KHÔNG lấy nội dung / giới hạn của chỉ tiêu này vào trường của chỉ tiêu kia.
+
+CẶP 1: "Mất khối lượng do sấy" vs "Hàm lượng nước"
+  ✓ "Mất khối lượng do sấy" (Loss on drying / LOD):
+     - Phương pháp: Sấy mẫu ở 100–105°C đến khối lượng không đổi. Đo giảm khối lượng (%).
+     - Giới hạn: Thường "Không quá X%" (VD: NMT 0.5%, NMT 1.0%).
+     - Đơn vị giới hạn: % (phần trăm).
+  ✓ "Hàm lượng nước" (Water content / Karl Fischer):
+     - Phương pháp: Chuẩn độ Karl Fischer, đo lượng nước H₂O thực sự. Theo USP <921> hoặc EP 2.5.12.
+     - Giới hạn: Thường "Không quá X%" (VD: NMT 0.1%, NMT 5.0%).
+     - Đơn vị giới hạn: % (phần trăm) — NHƯNG phương pháp hoàn toàn khác LOD.
+
+CẶP 2: "Tro sulfat" vs "Cắn sau nung"
+  ✓ "Tro sulfat" (Sulfated ash / Sulphated ash):
+     - Phương pháp: Nung mẫu + thêm H₂SO4 loãng → nung tiếp đến khối lượng không đổi. Đo cắn vô cơ.
+     - Nhận biết trong tài liệu: "Sulfated ash", "Sulphated ash", "add sulphuric acid"
+  ✓ "Cắn sau nung" (Residue on ignition / Ash):
+     - Phương pháp: Nung trực tiếp ở 600°C KHÔNG thêm acid. Đo cắn còn lại.
+     - Nhận biết trong tài liệu: "Residue on ignition", "ignite to constant weight", "600°C"
+
+CẶP 3: "Định lượng" (Assay) vs "Tạp chất liên quan" (Related substances)
+  ✓ "Định lượng" (Assay): Giới hạn LUÔN cao, khoảng 90–102% (VD: 98.0%–102.0%).
+  ✓ "Tạp chất liên quan" (Related substances / Impurities): Giới hạn LUÔN nhỏ, dạng "không quá X%" (VD: NMT 0.1%, NMT 0.5%).
+  ⚠️ Nếu thấy giới hạn "không quá X%" với X < 10 → ĐÓ LÀ TẠP CHẤT, không phải Định lượng.
+
+CẶP 4: "pH" vs "Giới hạn acid - kiềm"
+  ✓ "pH": Giới hạn là một con số hoặc khoảng số (VD: pH 5.0–7.0, pH 6.0–8.0). Phương pháp dùng pH kế.
+  ✓ "Giới hạn acid - kiềm" (Acidity or alkalinity): Phương pháp so màu chỉ thị, không dùng pH kế trực tiếp.
+
+CẶP 5: "Tính chất / Cảm quan" vs "Độ trong và màu sắc dung dịch"
+  ✓ "Tính chất / Cảm quan" (Appearance/Characters): Mô tả dạng rắn — màu sắc, dạng bột/tinh thể.
+  ✓ "Độ trong và màu sắc" (Appearance of solution): Mô tả dung dịch SAU KHI hòa tan mẫu vào dung môi.
+""" + _USP_REVISION_RULES
+
 SOP_FORMATTING_GUIDELINES = """
 PHONG CÁCH TRÌNH BÀY & DIỄN ĐẠT PHƯƠNG PHÁP (SOP) BẮT BUỘC CHO MỌI CHỈ TIÊU:
 
@@ -506,7 +671,7 @@ _STATIC_TCNL_SCAN_PREFIX = (
     "══════════════════════════════════════════════════════\n"
     "BƯỚC 1: HIỂU CẤU TRÚC TÀI LIỆU VÀ PHÂN BIỆT ĐÚNG TÊN CHỈ TIÊU\n"
     "══════════════════════════════════════════════════════\n"
-    f"{DOCUMENT_COMPONENT_TRAINING}\n"
+    f"{DOCUMENT_SCAN_TRAINING}\n"
     f"{_TCNL_NEGATIVE_EXAMPLES}"
 )
 
