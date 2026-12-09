@@ -3,24 +3,32 @@ api_key.json
 drive_token.json
 drive_config.json
 github_token.json
-client_secret_*.json
+**/client_secret_*.json
+service_account*.json
 
 # Runtime & version state
 app_version.json
 ui_cache.dat
 render_state.dat
+*.dat
 streamlit_run.log
+*.log
 restart.txt
 shutdown.txt
+implementation_plan.md
 
-# Local user style & generated output cache
+# Local user style, lock files & generated output cache
 personal_style.json
 cache_print/
 scratch/
+*.lnk
+~$*.docx
 
 # Python artifacts
 __pycache__/
+**/__pycache__/
 *.py[cod]
+*.pyc
 *.pyo
 .pytest_cache/
 desktop.ini
