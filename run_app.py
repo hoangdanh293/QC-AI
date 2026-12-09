@@ -203,7 +203,12 @@ def main(no_dialog: bool = False) -> None:
     for nav_file in (restart_file, restart_alt_file, shutdown_file):
         _safe_remove_file(nav_file)
 
-    browser_opened = False
+    browser_opened = os.environ.get("QC_AI_NO_OPEN_BROWSER", "").strip() == "1"
+    self_path = os.path.abspath(__file__)
+    try:
+        self_mtime = os.path.getmtime(self_path)
+    except OSError:
+        self_mtime = 0.0
 
     while True:
         # Hoàn tất cài đặt thư viện còn tồn đọng trước khi Streamlit khóa .pyd/.dll
@@ -219,6 +224,7 @@ def main(no_dialog: bool = False) -> None:
         env["PYTHONUNBUFFERED"] = "1"
         env["QC_AI_SUPERVISED"] = "1"
 
+        reexec_needed = False
         log_file = open(log_path, "a", encoding="utf-8")
         try:
             proc = subprocess.Popen(
@@ -261,6 +267,12 @@ def main(no_dialog: bool = False) -> None:
                     _safe_remove_file(restart_alt_file)
                     _terminate_proc(proc)
                     wait_for_port_close(port, timeout=15.0)
+                    try:
+                        current_mtime = os.path.getmtime(self_path)
+                    except OSError:
+                        current_mtime = self_mtime
+                    if self_mtime and current_mtime != self_mtime:
+                        reexec_needed = True
                     break  # Thoát ra ngoài vòng lặp để đóng log_file và khởi chạy lại Streamlit
 
                 # Kiểm tra xem tiến trình có đột ngột chết
@@ -278,6 +290,20 @@ def main(no_dialog: bool = False) -> None:
                 time.sleep(0.5)
         finally:
             log_file.close()
+
+        if reexec_needed:
+            reexec_env = os.environ.copy()
+            reexec_env["QC_AI_NO_OPEN_BROWSER"] = "1"
+            try:
+                subprocess.Popen(
+                    [sys.executable, self_path],
+                    cwd=base_dir,
+                    env=reexec_env,
+                    creationflags=_no_window_flags(),
+                )
+                sys.exit(0)
+            except OSError as exc:
+                logger.warning("Could not re-exec updated run_app.py: %s", exc)
 
 
 if __name__ == "__main__":
