@@ -7,6 +7,8 @@ drive_config.json
 github_token.json
 updater_cache.json
 pending_pip_install.flag
+model_routing_config.json
+token_usage.json
 drive/*.json
 drive/*.bak
 **/client_secret*.json

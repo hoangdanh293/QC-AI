@@ -65,15 +65,23 @@ class TestUpdater(unittest.TestCase):
         with open(local_p, "w", encoding="utf-8") as f:
             json.dump({"Google API": ["gemini-2.5-flash", "custom-model"]}, f)
         with open(inc_p, "w", encoding="utf-8") as f:
-            json.dump({"Google API": ["gemini-2.5-flash", "gemini-3.7-flash"], "OpenAI": ["gpt-4o"]}, f)
+            json.dump(
+                {
+                    "Google API": ["gemini-2.5-flash", "gemini-3.7-flash"],
+                    "DeepSeek": ["deepseek-flash", "deepseek-v4-pro"],
+                    "OpenAI": ["gpt-4o"],
+                },
+                f,
+            )
 
         changed, added = updater.smart_merge_model_config(local_p, inc_p)
         self.assertTrue(changed)
-        self.assertEqual(added, 2)
+        self.assertEqual(added, 4)
 
         with open(local_p, "r", encoding="utf-8") as f:
             merged = json.load(f)
         self.assertEqual(merged["Google API"], ["gemini-2.5-flash", "custom-model", "gemini-3.7-flash"])
+        self.assertEqual(merged["DeepSeek"], ["deepseek-flash", "deepseek-v4-pro"])
         self.assertEqual(merged["OpenAI"], ["gpt-4o"])
 
     def test_apply_update_from_archive_protects_secrets_and_merges_libs(self):
@@ -782,6 +790,10 @@ class TestUpdaterRateLimitAndSecurity(unittest.TestCase):
         self.assertIn("api_key.dpapi", updater.SECRET_NEVER_COPY_EXACT)
         self.assertIn("pending_pip_install.flag", updater.PROTECTED_EXACT)
         self.assertIn("pending_pip_install.flag", updater.SECRET_NEVER_COPY_EXACT)
+        self.assertIn("model_routing_config.json", updater.PROTECTED_EXACT)
+        self.assertIn("token_usage.json", updater.PROTECTED_EXACT)
+        self.assertIn("model_routing_config.json", updater.SECRET_NEVER_COPY_EXACT)
+        self.assertIn("token_usage.json", updater.SECRET_NEVER_COPY_EXACT)
         self.assertTrue(updater._is_protected_file("anything.dpapi"))
         self.assertTrue(updater._is_never_copy_secret("anything.dpapi"))
 
@@ -791,6 +803,8 @@ class TestUpdaterRateLimitAndSecurity(unittest.TestCase):
         self.assertIn("api_key.dpapi", gi_lines)
         self.assertIn("*.dpapi", gi_lines)
         self.assertIn("pending_pip_install.flag", gi_lines)
+        self.assertIn("model_routing_config.json", gi_lines)
+        self.assertIn("token_usage.json", gi_lines)
 
         # core/version.py single source of truth
         ver = updater.get_local_version(base_dir=self.root)

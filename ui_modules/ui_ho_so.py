@@ -1,4 +1,5 @@
 import streamlit as st
+import base64
 import html
 import json
 import os
@@ -21,6 +22,7 @@ from core.doc_processor import (
     safe_json_loads,
     invalidate_instruction_cache,
 )
+from core.processing.file_ingestion import render_pdf_pages_to_images
 from core.processing.tcnl_ui_logic import (
     _extract_relevant_snippets,
     _find_matched_sop,
@@ -32,6 +34,9 @@ from core.processing.tcnl_ui_logic import (
     extract_raw_docs_pages,
     load_sop_lib,
 )
+from core.ui_theme import classify_exception_bucket, render_routing_session_badge, render_stepper_html
+from core.model_routing import load_routing_config
+from core.token_tracker import get_session_token_total
 from core.word_exporter import node_4_generate_word
 from core.key_manager import load_model_config, get_default_model_for_task
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
@@ -53,10 +58,63 @@ def _ensure_ho_so_state() -> None:
         "final_io": None,
         "file_name": "KQ.docx",
         "ho_so_phase": 0,
+        "ho_so_chot_done": False,
+        "ho_so_sop_done": False,
+        "ho_so_exception_filter": "Tất cả",
+        "ho_so_reviewed_row_ids": [],
+        "ho_so_exception_cursor": 0,
+        "ho_so_confirm_reset": False,
+        "_ho_so_manual_p3_override": False,
+        "ho_so_raw_docs_images": {},
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+def _extract_raw_docs_images(source_buckets: dict) -> dict[str, list[dict]]:
+    """Render PDF pages and encode uploaded image files for Dual PDF Image Inspector."""
+    images_by_source: dict[str, list[dict]] = {}
+    ext_mime = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }
+    for label, files in (source_buckets or {}).items():
+        src_imgs: list[dict] = []
+        for f in files or []:
+            fname = getattr(f, "name", "file")
+            low = fname.lower()
+            try:
+                if hasattr(f, "seek"):
+                    f.seek(0)
+                content_bytes = f.getvalue() if hasattr(f, "getvalue") else f.read()
+                if hasattr(f, "seek"):
+                    f.seek(0)
+                if not content_bytes:
+                    continue
+                if low.endswith(".pdf"):
+                    src_imgs.extend(
+                        render_pdf_pages_to_images(
+                            content_bytes, max_pages=6, dpi=150, file_name=fname
+                        )
+                    )
+                else:
+                    for ext, mime in ext_mime.items():
+                        if low.endswith(ext):
+                            src_imgs.append({
+                                "file_name": fname,
+                                "page": 1,
+                                "mime_type": mime,
+                                "data": base64.b64encode(content_bytes).decode("utf-8"),
+                            })
+                            break
+            except Exception:
+                pass
+        images_by_source[label] = src_imgs
+    return images_by_source
 
 # Callbacks for bilingual translations to avoid StreamlitAPIException
 def translate_ho_so_name_callback(key):
@@ -211,10 +269,16 @@ def sync_ho_so_comparison_editor_callback():
 
     df = _ensure_row_ids(st.session_state.ho_so_scan_df).copy()
     source_labels = st.session_state.get("ho_so_source_labels", ["Dược điển", "Tiêu chuẩn nguyên liệu", "COA", "MOA"])
+    visible_map = st.session_state.get("_ho_so_visible_indices")
+
+    def _map_idx(disp_idx: int) -> int:
+        if isinstance(visible_map, list) and 0 <= disp_idx < len(visible_map):
+            return int(visible_map[disp_idx])
+        return disp_idx
 
     # 1. Apply edits
     for idx_str, changes in edited_rows.items():
-        idx = int(idx_str)
+        idx = _map_idx(int(idx_str))
         if 0 <= idx < len(df):
             rid = str(df.at[idx, "_row_id"])
             for col, val in changes.items():
@@ -227,7 +291,7 @@ def sync_ho_so_comparison_editor_callback():
                     st.session_state[f"chk_ho_so_card_{rid}"] = bool(val)
 
     # 2. Apply deletes
-    deleted_rows = sorted(deleted_rows_raw, reverse=True)
+    deleted_rows = sorted([_map_idx(int(i)) for i in deleted_rows_raw], reverse=True)
     for idx in deleted_rows:
         if 0 <= idx < len(df):
             rid = str(df.at[idx, "_row_id"])
@@ -474,7 +538,8 @@ KẾT QUẢ: Trả về JSON Array:
                             aud_res_text = call_ai_engine(
                                 audit_prompt,
                                 f"Kiểm toán tài liệu {src_label} tìm chỉ tiêu sót",
-                                p2, m2, g_keys, o_keys, is_json=True, temperature=0.0, files=f_data
+                                p2, m2, g_keys, o_keys, is_json=True, temperature=0.0, files=f_data,
+                                task_tier="extraction",
                             )
                             if aud_res_text:
                                 aud_list = safe_json_loads(aud_res_text, expected_type="list") or []
@@ -524,8 +589,9 @@ KẾT QUẢ: Trả về JSON Array:
                             if added_names:
                                 st.session_state.ho_so_scan_df = df_curr
                                 st.session_state["_ho_so_editor_ver"] = st.session_state.get("_ho_so_editor_ver", 0) + 1
-                                st.success(f"🎉 AI đã rà soát và bổ sung thành công {len(added_names)} chỉ tiêu bị sót: {', '.join(added_names)}")
-                                time.sleep(1.5)
+                                msg = f"🎉 AI đã rà soát và bổ sung thành công {len(added_names)} chỉ tiêu bị sót: {', '.join(added_names)}"
+                                st.session_state["_ho_so_quick_notice"] = ("success", msg)
+                                st.toast(f"🎉 Đã bổ sung {len(added_names)} chỉ tiêu!")
                                 st.rerun()
                             else:
                                 st.info("✅ AI đã kiểm tra toàn bộ tài liệu: Tất cả chỉ tiêu đều đã được bóc tách đầy đủ!")
@@ -535,6 +601,76 @@ KẾT QUẢ: Trả về JSON Array:
                         st.error(f"⚠️ Lỗi kiểm toán: {str(e_aud_ui)}")
 
         st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
+
+        # ── 2b. REVIEW-BY-EXCEPTION: BỘ LỌC 3 MÀU & NHẢY TỚI NGOẠI LỆ ──
+        _exc_filter_options = [
+            "Tất cả",
+            "🔴 Ngoại lệ / Thiếu / COA nới lỏng",
+            "🟡 Cần rà soát / Khác biệt",
+            "🟢 Khớp chuẩn 100%",
+        ]
+        _exc_filter_map = {
+            "🔴 Ngoại lệ / Thiếu / COA nới lỏng": "red",
+            "🟡 Cần rà soát / Khác biệt": "yellow",
+            "🟢 Khớp chuẩn 100%": "green",
+        }
+        _reviewed_list = list(st.session_state.get("ho_so_reviewed_row_ids") or [])
+        _reviewed_set = set(str(x) for x in _reviewed_list)
+
+        _row_buckets = {}
+        _exception_rows = []
+        for _idx in range(len(scan_df)):
+            _r = scan_df.iloc[_idx]
+            _rid = str(_r.get("_row_id", ""))
+            _sc = str(_r.get("_status_code", "") or "")
+            _eb = str(_r.get("Đánh giá & Khuyến nghị", "") or "")
+            _bkt = classify_exception_bucket(_sc, _eb)
+            _row_buckets[_idx] = _bkt
+            if _bkt in ("red", "yellow"):
+                _exception_rows.append((_idx, _rid, str(_r.get("Tên Chỉ Tiêu", "") or "")))
+
+        _unresolved_rows = [it for it in _exception_rows if it[1] not in _reviewed_set]
+        _c_filt, _c_jump = st.columns([3.0, 1.4])
+        with _c_filt:
+            _cur_filt = st.session_state.get("ho_so_exception_filter", "Tất cả")
+            if _cur_filt not in _exc_filter_options:
+                _cur_filt = "Tất cả"
+                st.session_state["ho_so_exception_filter"] = _cur_filt
+            selected_exc_filter = st.radio(
+                "Bộ lọc Review-by-Exception (3 nhóm):",
+                options=_exc_filter_options,
+                horizontal=True,
+                key="ho_so_exception_filter",
+            )
+        with _c_jump:
+            st.caption(
+                f"Ngoại lệ chưa rà soát: **{len(_unresolved_rows)}/{len(_exception_rows)}**"
+            )
+            if st.button(
+                "⏭️ Nhảy tới ngoại lệ chưa xử lý tiếp theo",
+                key="btn_ho_so_jump_next_exc",
+                width="stretch",
+                disabled=(len(_exception_rows) == 0),
+            ):
+                _pool = _unresolved_rows if _unresolved_rows else _exception_rows
+                if _pool:
+                    _cur_ptr = int(st.session_state.get("ho_so_exception_cursor", 0) or 0)
+                    _picked_idx, _picked_rid, _picked_name = _pool[_cur_ptr % len(_pool)]
+                    if _picked_rid and _picked_rid not in _reviewed_set:
+                        _reviewed_list.append(_picked_rid)
+                        st.session_state["ho_so_reviewed_row_ids"] = _reviewed_list
+                    st.session_state["ho_so_exception_cursor"] = _cur_ptr + 1
+                    st.session_state["ho_so_dual_inspector_selector"] = _picked_name
+                    st.toast(f"⏭️ Đang soi ngoại lệ: {_picked_name}")
+                    st.rerun()
+
+        _target_bucket = _exc_filter_map.get(selected_exc_filter)
+        _visible_indices = [
+            _idx for _idx in range(len(scan_df))
+            if _target_bucket is None or _row_buckets.get(_idx) == _target_bucket
+        ]
+
+        st.markdown("<div style='margin-top: 8px;'></div>", unsafe_allow_html=True)
         
         # ── 3. BẢNG SO SÁNH (HỖ TRỢ XUỐNG DÒNG ĐẦY ĐỦ & BẢNG LƯỚI) ──
         c_mode_hdr, c_mode_ctrl = st.columns([1.8, 2.2])
@@ -624,8 +760,13 @@ KẾT QUẢ: Trả về JSON Array:
             active_sources = [s for s in source_labels if s in df_curr.columns]
             if not active_sources:
                 active_sources = ["Dược điển", "COA"]
-                
-            for idx in range(len(df_curr)):
+
+            if not _visible_indices:
+                st.info("ℹ️ Không có chỉ tiêu nào khớp với bộ lọc ngoại lệ đang chọn.")
+
+            for idx in _visible_indices:
+                if idx >= len(df_curr):
+                    continue
                 row = df_curr.iloc[idx]
                 row_id = str(row["_row_id"])
                 stt = row.get("STT", idx + 1)
@@ -743,9 +884,15 @@ KẾT QUẢ: Trả về JSON Array:
             # Ẩn các cột nội bộ
             display_cols = [c for c in scan_df.columns if not c.startswith("_")]
             editor_ver = st.session_state.get("_ho_so_editor_ver", 0)
+            if _target_bucket is None:
+                st.session_state.pop("_ho_so_visible_indices", None)
+                grid_df = scan_df[display_cols]
+            else:
+                st.session_state["_ho_so_visible_indices"] = _visible_indices
+                grid_df = scan_df.iloc[_visible_indices][display_cols].reset_index(drop=True)
 
             st.data_editor(
-                scan_df[display_cols],
+                grid_df,
                 column_config=col_config,
                 disabled=source_labels + (["Đánh giá & Khuyến nghị"] if "Đánh giá & Khuyến nghị" in display_cols else []),
                 num_rows="dynamic",
@@ -755,157 +902,177 @@ KẾT QUẢ: Trả về JSON Array:
                 on_change=sync_ho_so_comparison_editor_callback,
             )
         
-        # ── 4. BỘ XEM & SOI TÀI LIỆU SONG SONG (Side-by-Side Dual Document & Snippet Inspector) ──
+        # ── 4. BỘ XEM & SOI TÀI LIỆU SONG SONG (4 Nguồn + Ảnh PDF/Scan) ──
         st.markdown("<div style='margin-top: 20px;'></div>", unsafe_allow_html=True)
-        with st.expander("🔍 **Bộ Soi & Đối Chiếu Văn Bản Gốc Song Song (Dược Điển ⟷ COA / MOA)**", expanded=True):
-            st.caption("Xem đối chiếu trực quan văn bản gốc từ Dược điển và COA. Hệ thống tự động lọc bỏ các thông tin rác và làm nổi bật đúng đoạn quy định chỉ tiêu.")
+        with st.expander("🔍 **Bộ Soi & Đối Chiếu Văn Bản Gốc Song Song (Dược Điển / TCNL / COA / MOA)**", expanded=True):
+            st.caption("Xem đối chiếu trực quan văn bản gốc hoặc ảnh trang PDF/Scan từ cả 4 nguồn tài liệu. Hệ thống tự động lọc bỏ thông tin rác và làm nổi bật đoạn quy định chỉ tiêu.")
             
             raw_docs_text = st.session_state.get("ho_so_raw_docs_text", {})
+            raw_docs_images = st.session_state.get("ho_so_raw_docs_images", {})
             criteria_options = scan_df["Tên Chỉ Tiêu"].tolist()
+            inspector_sources = [
+                s for s in source_labels
+                if s in raw_docs_text or s in raw_docs_images or s in scan_df.columns
+            ]
+            if not inspector_sources:
+                inspector_sources = ["Dược điển", "COA"]
             
             if criteria_options:
-                c_sel1, c_sel2 = st.columns([2.5, 1.5])
+                c_sel1, c_sel2 = st.columns([2.2, 1.8])
                 with c_sel1:
+                    cur_sel_insp = st.session_state.get("ho_so_dual_inspector_selector")
+                    if cur_sel_insp not in criteria_options:
+                        st.session_state["ho_so_dual_inspector_selector"] = criteria_options[0]
                     selected_inspect_name = st.selectbox(
                         "📌 Chọn chỉ tiêu cần soi:",
                         options=criteria_options,
-                        index=0,
                         key="ho_so_dual_inspector_selector"
                     )
                 with c_sel2:
                     insp_view_mode = st.radio(
                         "Kiểu xem văn bản:",
-                        options=["📑 Đoạn trích rút gọn", "📜 Toàn văn trang"],
+                        options=["📑 Đoạn trích rút gọn", "📜 Toàn văn trang", "🖼️ Ảnh trang gốc (PDF/Scan)"],
                         horizontal=True,
                         key="ho_so_inspector_view_mode"
                     )
+
+                c_src_l, c_src_r = st.columns(2)
+                default_left = "Dược điển" if "Dược điển" in inspector_sources else inspector_sources[0]
+                default_right = (
+                    "COA" if "COA" in inspector_sources
+                    else (inspector_sources[1] if len(inspector_sources) > 1 else inspector_sources[0])
+                )
+                with c_src_l:
+                    if st.session_state.get("ho_so_insp_src_left") not in inspector_sources:
+                        st.session_state["ho_so_insp_src_left"] = default_left
+                    left_src = st.selectbox("Nguồn cột trái:", options=inspector_sources, key="ho_so_insp_src_left")
+                with c_src_r:
+                    if st.session_state.get("ho_so_insp_src_right") not in inspector_sources:
+                        st.session_state["ho_so_insp_src_right"] = default_right
+                    right_src = st.selectbox("Nguồn cột phải:", options=inspector_sources, key="ho_so_insp_src_right")
                 
                 # Tìm dòng chỉ tiêu tương ứng
                 matched_rows = scan_df[scan_df["Tên Chỉ Tiêu"] == selected_inspect_name]
                 if not matched_rows.empty:
                     target_row = matched_rows.iloc[0]
-                    dd_limit = str(target_row.get("Dược điển", "") or "").strip()
-                    coa_limit = str(target_row.get("COA", "") or "").strip()
                     
                     keywords_to_highlight = []
                     name_parts = selected_inspect_name.replace("/", " ").replace("-", " ").replace("(", " ").replace(")", " ").split()
                     keywords_to_highlight.extend([p.strip() for p in name_parts if len(p.strip()) >= 3])
                     keywords_to_highlight.extend(["Assay", "Appearance", "Identification", "Alkalinity", "Acidity", "Loss on drying", "Aldehyde", "Lead", "Heavy metals", "Arsenic", "Mercury", "Solubility", "Water", "Chì", "Định lượng", "Tính chất", "Định tính", "Độ kiềm", "Mất khối lượng", "Sấy", "Aldehyd", "Kim loại nặng", "Procedure 1", "Procedure 2", "Definition"])
-                    
+
+                    src_theme = {
+                        "Dược điển": ("📘", "#e3f2fd", "#1565c0", "#bbdefb", "#1976d2"),
+                        "Tiêu chuẩn nguyên liệu": ("📄", "#eef2ff", "#3730a3", "#c7d2fe", "#4f46e5"),
+                        "COA": ("📙", "#fff3e0", "#e65100", "#ffe0b2", "#e65100"),
+                        "MOA": ("📗", "#ecfdf5", "#047857", "#a7f3d0", "#059669"),
+                    }
+
+                    def _render_ho_so_inspector_col(col_obj, src_name: str, side_key: str):
+                        icon_s, hdr_bg, hdr_fg, card_bdr, accent = src_theme.get(
+                            src_name, ("📑", "#f1f5f9", "#334155", "#cbd5e1", "#475569")
+                        )
+                        esc_s = html.escape(str(src_name), quote=True)
+                        with col_obj:
+                            st.markdown(
+                                f"<div style='background: {hdr_bg}; padding: 8px 12px; border-radius: 6px; "
+                                f"font-weight: 700; color: {hdr_fg}; margin-bottom: 8px;'>{icon_s} {esc_s} (Văn bản gốc)</div>",
+                                unsafe_allow_html=True,
+                            )
+                            src_limit = str(target_row.get(src_name, "") or "").strip()
+                            if src_limit and src_limit != "—" and src_limit != "Nhập thủ công":
+                                esc_insp_name = html.escape(str(selected_inspect_name), quote=True)
+                                esc_src_limit = html.escape(str(src_limit), quote=True)
+                                st.markdown(f"""
+                                <div style='background: #ffffff; border: 1px solid {card_bdr}; border-left: 3px solid {accent}; border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; font-size: 13px; line-height: 1.6;'>
+                                    <div style='color: {accent}; font-weight: 600; font-size: 11px; margin-bottom: 4px;'>📑 Dữ Liệu Bóc Tách Từ {esc_s}</div>
+                                    <div style='color: #1d1d1f;'>
+                                        • <b>Chỉ tiêu:</b> {esc_insp_name}<br>
+                                        • <b>Tiêu chuẩn (Specification):</b> <span style='color: {accent}; font-weight: 600;'>{esc_src_limit}</span>
+                                    </div>
+                                </div>
+                                """, unsafe_allow_html=True)
+
+                            if insp_view_mode == "🖼️ Ảnh trang gốc (PDF/Scan)":
+                                src_imgs = raw_docs_images.get(src_name, [])
+                                if src_imgs:
+                                    if len(src_imgs) > 1:
+                                        page_labels = [
+                                            f"Trang {im.get('page', i + 1)} — {im.get('file_name', '')}"
+                                            for i, im in enumerate(src_imgs)
+                                        ]
+                                        sel_lbl = st.selectbox(
+                                            f"Chọn trang ({src_name}):",
+                                            options=page_labels,
+                                            key=f"ho_so_insp_img_{side_key}_{src_name}",
+                                        )
+                                        sel_idx = page_labels.index(sel_lbl)
+                                    else:
+                                        sel_idx = 0
+                                    img_item = src_imgs[sel_idx]
+                                    try:
+                                        img_bytes = base64.b64decode(img_item.get("data", ""))
+                                        st.image(
+                                            img_bytes,
+                                            caption=f"{src_name} — Trang {img_item.get('page', 1)} ({img_item.get('file_name', '')})",
+                                            width="stretch",
+                                        )
+                                    except Exception as img_err:
+                                        st.warning(f"Không thể hiển thị ảnh trang gốc: {img_err}")
+                                else:
+                                    st.info(f"ℹ️ Chưa có ảnh trang gốc cho {src_name} (chỉ tạo ảnh từ PDF hoặc file ảnh).")
+                                return
+
+                            src_pages = raw_docs_text.get(src_name, [])
+                            if src_pages:
+                                found_any = False
+                                for page_info in src_pages:
+                                    p_num = page_info.get("page", 1)
+                                    p_txt = page_info.get("text", "")
+                                    norm_p = _normalize_name(p_txt)
+                                    if any(kw in norm_p for kw in [_normalize_name(k) for k in keywords_to_highlight if len(k) >= 3]) or len(src_pages) <= 2:
+                                        found_any = True
+                                        if insp_view_mode == "📑 Đoạn trích rút gọn":
+                                            snippets = _extract_relevant_snippets(p_txt, keywords_to_highlight)
+                                            for snip in snippets:
+                                                highlighted_html = _highlight_keywords_in_text(snip, keywords_to_highlight)
+                                                st.markdown(f"""
+                                                <div style='background: #ffffff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 10px; margin-bottom: 8px; font-family: monospace; font-size: 12px; line-height: 1.6;'>
+                                                    <div style='color: {accent}; font-weight: 600; font-size: 11px; margin-bottom: 4px;'>📄 Trang {p_num} (Trích đoạn liên quan)</div>
+                                                    <div style='color: #1d1d1f; white-space: pre-wrap;'>{highlighted_html}</div>
+                                                </div>
+                                                """, unsafe_allow_html=True)
+                                        else:
+                                            highlighted_html = _highlight_keywords_in_text(p_txt, keywords_to_highlight)
+                                            st.markdown(f"""
+                                            <div style='background: #ffffff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 10px; margin-bottom: 8px; max-height: 320px; overflow-y: auto; font-family: monospace; font-size: 12px; line-height: 1.6; white-space: pre-wrap;'>
+                                                <div style='color: {accent}; font-weight: 600; font-size: 11px; margin-bottom: 4px; border-bottom: 1px dashed #e0e0e0; padding-bottom: 2px;'>📄 Toàn văn Trang {p_num}</div>
+{highlighted_html}
+                                            </div>
+                                            """, unsafe_allow_html=True)
+                                if not found_any:
+                                    st.info(f"ℹ️ Không tìm thấy đoạn văn bản trực tiếp trong {src_name}.")
+                            else:
+                                st.caption(f"Chưa có nội dung văn bản {src_name} để hiển thị.")
+
                     insp_col_left, insp_col_right = st.columns(2)
-                    
-                    # ── CỘT TRÁI: DƯỢC ĐIỂN ──
-                    with insp_col_left:
-                        st.markdown("<div style='background: #e3f2fd; padding: 8px 12px; border-radius: 6px; font-weight: 700; color: #1565c0; margin-bottom: 8px;'>📘 DƯỢC ĐIỂN (Văn bản gốc)</div>", unsafe_allow_html=True)
-                        
-                        # Hiển thị thẻ thông tin chuẩn bóc tách bởi AI Vision
-                        if dd_limit and dd_limit != "—" and dd_limit != "Nhập thủ công":
-                            esc_insp_name = html.escape(str(selected_inspect_name), quote=True)
-                            esc_dd_limit = html.escape(str(dd_limit), quote=True)
-                            st.markdown(f"""
-                            <div style='background: #ffffff; border: 1px solid #bbdefb; border-left: 3px solid #1976d2; border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; font-size: 13px; line-height: 1.6;'>
-                                <div style='color: #1976d2; font-weight: 600; font-size: 11px; margin-bottom: 4px;'>📑 Dữ Liệu Bóc Tách Từ Dược Điển</div>
-                                <div style='color: #1d1d1f;'>
-                                    • <b>Chỉ tiêu:</b> {esc_insp_name}<br>
-                                    • <b>Tiêu chuẩn (Specification):</b> <span style='color: #1976d2; font-weight: 600;'>{esc_dd_limit}</span>
-                                </div>
-                            </div>
-                            """, unsafe_allow_html=True)
-                        
-                        dd_pages = raw_docs_text.get("Dược điển", [])
-                        if dd_pages:
-                            found_any_dd = False
-                            for page_info in dd_pages:
-                                p_num = page_info["page"]
-                                p_txt = page_info["text"]
-                                norm_p = _normalize_name(p_txt)
-                                
-                                # Kiểm tra xem trang có chứa từ khóa của chỉ tiêu không
-                                if any(kw in norm_p for kw in [_normalize_name(k) for k in keywords_to_highlight if len(k) >= 3]):
-                                    found_any_dd = True
-                                    if insp_view_mode == "📑 Đoạn trích rút gọn":
-                                        snippets = _extract_relevant_snippets(p_txt, keywords_to_highlight)
-                                        for snip in snippets:
-                                            highlighted_html = _highlight_keywords_in_text(snip, keywords_to_highlight)
-                                            st.markdown(f"""
-                                            <div style='background: #ffffff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 10px; margin-bottom: 8px; font-family: monospace; font-size: 12px; line-height: 1.6;'>
-                                                <div style='color: #0071e3; font-weight: 600; font-size: 11px; margin-bottom: 4px;'>📄 Trang {p_num} (Trích đoạn liên quan)</div>
-                                                <div style='color: #1d1d1f; white-space: pre-wrap;'>{highlighted_html}</div>
-                                            </div>
-                                            """, unsafe_allow_html=True)
-                                    else:
-                                        # Chế độ xem toàn văn
-                                        highlighted_html = _highlight_keywords_in_text(p_txt, keywords_to_highlight)
-                                        st.markdown(f"""
-                                        <div style='background: #ffffff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 10px; margin-bottom: 8px; max-height: 320px; overflow-y: auto; font-family: monospace; font-size: 12px; line-height: 1.6; white-space: pre-wrap;'>
-                                            <div style='color: #0071e3; font-weight: 600; font-size: 11px; margin-bottom: 4px; border-bottom: 1px dashed #e0e0e0; padding-bottom: 2px;'>📄 Toàn văn Trang {p_num}</div>
-{highlighted_html}
-                                        </div>
-                                        """, unsafe_allow_html=True)
-                            if not found_any_dd:
-                                st.info("ℹ️ Không tìm thấy đoạn văn bản trực tiếp trong chuyên luận Dược điển.")
-                        else:
-                            st.caption("Chưa có nội dung văn bản Dược điển để hiển thị.")
-                            
-                    # ── CỘT PHẢI: COA NHÀ SẢN XUẤT ──
-                    with insp_col_right:
-                        st.markdown("<div style='background: #fff3e0; padding: 8px 12px; border-radius: 6px; font-weight: 700; color: #e65100; margin-bottom: 8px;'>📙 COA NHÀ SẢN XUẤT (Văn bản gốc)</div>", unsafe_allow_html=True)
-                        
-                        # Hiển thị thẻ thông tin chuẩn bóc tách bởi AI Vision
-                        if coa_limit and coa_limit != "—" and coa_limit != "Nhập thủ công":
-                            esc_coa_insp_name = html.escape(str(selected_inspect_name), quote=True)
-                            esc_coa_limit = html.escape(str(coa_limit), quote=True)
-                            st.markdown(f"""
-                            <div style='background: #ffffff; border: 1px solid #ffe0b2; border-left: 3px solid #e65100; border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; font-size: 13px; line-height: 1.6;'>
-                                <div style='color: #e65100; font-weight: 600; font-size: 11px; margin-bottom: 4px;'>📑 Dữ Liệu Bóc Tách Từ COA</div>
-                                <div style='color: #1d1d1f;'>
-                                    • <b>Chỉ tiêu:</b> {esc_coa_insp_name}<br>
-                                    • <b>Tiêu chuẩn (Specification):</b> <span style='color: #e65100; font-weight: 600;'>{esc_coa_limit}</span>
-                                </div>
-                            </div>
-                            """, unsafe_allow_html=True)
-                        
-                        coa_pages = raw_docs_text.get("COA", [])
-                        if coa_pages:
-                            found_any_coa = False
-                            for page_info in coa_pages:
-                                p_num = page_info["page"]
-                                p_txt = page_info["text"]
-                                norm_p = _normalize_name(p_txt)
-                                
-                                # Kiểm tra xem trang có chứa từ khóa của chỉ tiêu không
-                                if any(kw in norm_p for kw in [_normalize_name(k) for k in keywords_to_highlight if len(k) >= 3]):
-                                    found_any_coa = True
-                                    if insp_view_mode == "📑 Đoạn trích rút gọn":
-                                        snippets = _extract_relevant_snippets(p_txt, keywords_to_highlight)
-                                        for snip in snippets:
-                                            highlighted_html = _highlight_keywords_in_text(snip, keywords_to_highlight)
-                                            st.markdown(f"""
-                                            <div style='background: #ffffff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 10px; margin-bottom: 8px; font-family: monospace; font-size: 12px; line-height: 1.6;'>
-                                                <div style='color: #e65100; font-weight: 600; font-size: 11px; margin-bottom: 4px;'>📄 Trang {p_num} (Trích đoạn liên quan)</div>
-                                                <div style='color: #1d1d1f; white-space: pre-wrap;'>{highlighted_html}</div>
-                                            </div>
-                                            """, unsafe_allow_html=True)
-                                    else:
-                                        # Chế độ xem toàn văn
-                                        highlighted_html = _highlight_keywords_in_text(p_txt, keywords_to_highlight)
-                                        st.markdown(f"""
-                                        <div style='background: #ffffff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 10px; margin-bottom: 8px; max-height: 320px; overflow-y: auto; font-family: monospace; font-size: 12px; line-height: 1.6; white-space: pre-wrap;'>
-                                            <div style='color: #e65100; font-weight: 600; font-size: 11px; margin-bottom: 4px; border-bottom: 1px dashed #e0e0e0; padding-bottom: 2px;'>📄 Toàn văn Trang {p_num}</div>
-{highlighted_html}
-                                        </div>
-                                        """, unsafe_allow_html=True)
-                            if not found_any_coa:
-                                st.info("ℹ️ Không tìm thấy đoạn văn bản trực tiếp trong phiếu kiểm nghiệm COA.")
-                        else:
-                            st.caption("Chưa có nội dung văn bản COA để hiển thị.")
+                    _render_ho_so_inspector_col(insp_col_left, left_src, "left")
+                    _render_ho_so_inspector_col(insp_col_right, right_src, "right")
             else:
                 st.caption("Chưa có danh sách chỉ tiêu để thực hiện đối chiếu văn bản.")
 
         st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
         
-        # Nút chuyển sang bước gán SOP mẫu
-        if st.button("➡️ Xác Nhận Chốt & Chọn Phương Pháp Mẫu", type="primary", width="stretch"):
+        # Nút quay lại Bước 1 (non-destructive) & chuyển sang bước gán SOP mẫu
+        c_2a_back, c_2a_next = st.columns([1, 2.2])
+        with c_2a_back:
+            if st.button("⬅️ Quay lại Bước 1", key="btn_ho_so_back_to_step1", width="stretch", help="Quay lại Bước 1 mà không làm mất kết quả đã quét"):
+                st.session_state.ho_so_phase = 0
+                st.rerun()
+        with c_2a_next:
+            btn_confirm_chot = st.button("➡️ Xác Nhận Chốt & Chọn Phương Pháp Mẫu", type="primary", width="stretch")
+
+        if btn_confirm_chot:
             if tbl_view_mode != "📑 Xuống dòng đầy đủ (Xem chi tiết 100%)":
                 _sync_ho_so_comparison_editor_data()
             df_to_save = _ensure_row_ids(st.session_state.ho_so_scan_df).copy().reset_index(drop=True)
@@ -1318,7 +1485,8 @@ KẾT QUẢ: Trả về JSON Array:
                     st.session_state.ho_so_run_ai_criteria = mapped_criteria
                     st.session_state.ho_so_hsnl_raw_data = hsnl_raw_data
                     st.session_state.ho_so_phase = 2
-                    time.sleep(1)
+                    st.session_state["_ho_so_flash_notice"] = "✅ Bước 2 hoàn tất: Đã bóc tách chi tiết hồ sơ kiểm nghiệm!"
+                    st.toast("✅ Đã bóc tách xong chỉ tiêu!")
                     st.rerun()
 
                 except Exception as e:
@@ -1337,6 +1505,50 @@ def render_ho_so_phase_2():
     st.divider()
     st.markdown("<h3 style='color: #0071e3;'>📝 Bước 3: Bản Nháp Hồ Sơ Kiểm Nghiệm</h3>", unsafe_allow_html=True)
     st.info("Kiểm tra và chỉnh sửa nội dung bên dưới. Chọn nguồn cách làm bằng cách bấm nút tương ứng để sao chép vào ô chốt, sau đó chỉnh sửa trực tiếp.")
+
+    with st.expander("⚙️ Đổi mô hình AI xử lý / dịch cho Bước 3 (Tùy chọn)", expanded=False):
+        _mc_p2 = load_model_config()
+        _provs_p2 = list(_mc_p2.keys())
+        if _provs_p2:
+            def _on_draft_model_override():
+                _np = st.session_state.get("ho_so_draft_p3")
+                _nm = st.session_state.get("ho_so_draft_m3")
+                _opts = _mc_p2.get(_np, [])
+                if _opts and _nm not in _opts:
+                    _, _dm = get_default_model_for_task("fast", provider_preference=_np)
+                    _nm = _dm if _dm in _opts else _opts[0]
+                    st.session_state["ho_so_draft_m3"] = _nm
+                st.session_state["ho_so_p3"] = _np
+                st.session_state["ho_so_m3"] = _nm
+                st.session_state["ho_so_sel_p3"] = _np
+                st.session_state["ho_so_sel_m3"] = _nm
+                st.session_state["_ho_so_manual_p3_override"] = True
+
+            _cur_p3 = st.session_state.get("ho_so_p3") or st.session_state.get("ho_so_sel_p3")
+            if _cur_p3 not in _provs_p2:
+                _cur_p3 = _provs_p2[0]
+            if not st.session_state.get("_ho_so_manual_p3_override", False) or st.session_state.get("ho_so_draft_p3") not in _provs_p2:
+                st.session_state["ho_so_draft_p3"] = _cur_p3
+            _d_c1, _d_c2 = st.columns(2)
+            _sel_dp = _d_c1.selectbox(
+                "Provider Bước 3",
+                _provs_p2,
+                key="ho_so_draft_p3",
+                on_change=_on_draft_model_override,
+            )
+            _d_opts = _mc_p2.get(_sel_dp, ["(Chưa có mô hình)"])
+            _cur_m3 = st.session_state.get("ho_so_m3") or st.session_state.get("ho_so_sel_m3")
+            if _d_opts and (
+                not st.session_state.get("_ho_so_manual_p3_override", False)
+                or st.session_state.get("ho_so_draft_m3") not in _d_opts
+            ):
+                st.session_state["ho_so_draft_m3"] = _cur_m3 if _cur_m3 in _d_opts else _d_opts[0]
+            _d_c2.selectbox(
+                "Model Bước 3",
+                _d_opts,
+                key="ho_so_draft_m3",
+                on_change=_on_draft_model_override,
+            )
 
     # Thông tin hành chính tóm tắt (lấy động trực tiếp từ widgets của Bước 1)
     with st.container(border=True):
@@ -1500,7 +1712,8 @@ def render_ho_so_phase_2():
             )
             status_text.success(_success_msg)
             progress_bar.empty()
-            time.sleep(1.5)
+            st.session_state["_ho_so_flash_notice"] = _success_msg
+            st.toast(_success_msg)
             st.rerun()
 
     display_order = list(run_ai_criteria.keys())
@@ -1786,7 +1999,16 @@ def render_ho_so_phase_2():
                 )
 
     st.divider()
-    if st.button("🚀 Bước 3: Xác Nhận & Xuất File Word", type="primary", width="stretch"):
+    c_p2_back, c_p2_next = st.columns([1, 2.2])
+    with c_p2_back:
+        if st.button("⬅️ Quay lại Bước 2b (Sắp xếp chỉ tiêu)", key="btn_ho_so_back_to_step2b", width="stretch", help="Quay lại sắp xếp / chọn SOP mà không xóa bản nháp"):
+            st.session_state.ho_so_phase = 1
+            st.session_state.ho_so_chot_done = True
+            st.session_state.ho_so_sop_done = True
+            st.rerun()
+    with c_p2_next:
+        btn_export_word = st.button("🚀 Bước 3: Xác Nhận & Xuất File Word", type="primary", width="stretch")
+    if btn_export_word:
         ph_node = st.empty()
         draw_node(ph_node, "running", "Node 3: Kết xuất Word", "Đang nạp dữ liệu vào template...")
 
@@ -2259,27 +2481,60 @@ def render_ho_so_phase_3():
     tab_dl, tab_json = st.tabs(["📥 TẢI XUỐNG & LÀM MỚI", "👁️ XEM JSON DEBUG"])
 
     with tab_dl:
-        col_dl, col_rs = st.columns(2)
+        col_dl, col_back3, col_rs = st.columns([1.4, 1, 1.2])
         with col_dl:
-            final_bytes = (
-                st.session_state.ho_so_final_io.getvalue()
-                if hasattr(st.session_state.ho_so_final_io, "getvalue")
-                else st.session_state.ho_so_final_io
-            )
-            st.download_button(
-                label="📥 Tải Hồ Sơ (.docx)",
-                data=final_bytes,
-                file_name=st.session_state.ho_so_file_name,
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                type="primary",
-                width="stretch"
-            )
-        with col_rs:
-            if st.button("🔄 Làm mới để tạo hồ sơ khác", width="stretch"):
-                for key in list(st.session_state.keys()):
-                    if key.startswith("ho_so_"):
-                        del st.session_state[key]
+            raw_final_io = st.session_state.get("ho_so_final_io")
+            dl_file_name = st.session_state.get("ho_so_file_name") or "KQ.docx"
+            if raw_final_io is None:
+                st.info("ℹ️ Chưa có file Hồ sơ nào được tạo. Hãy hoàn tất Bước 3 để xuất file Word.")
+                st.download_button(
+                    label="📥 Tải Hồ Sơ (.docx)",
+                    data=b"",
+                    file_name=dl_file_name,
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    type="primary",
+                    width="stretch",
+                    disabled=True,
+                    key="btn_ho_so_dl_empty",
+                )
+            else:
+                final_bytes = (
+                    raw_final_io.getvalue()
+                    if hasattr(raw_final_io, "getvalue")
+                    else raw_final_io
+                )
+                st.download_button(
+                    label="📥 Tải Hồ Sơ (.docx)",
+                    data=final_bytes,
+                    file_name=dl_file_name,
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    type="primary",
+                    width="stretch",
+                    key="btn_ho_so_dl_ready",
+                )
+        with col_back3:
+            if st.button("⬅️ Quay lại Bước 3 (Chỉnh sửa)", key="btn_ho_so_back_to_step3", width="stretch", help="Quay lại bản nháp để chỉnh sửa mà không mất file đã xuất"):
+                st.session_state.ho_so_phase = 2
                 st.rerun()
+        with col_rs:
+            if st.button("🔄 Làm mới để tạo hồ sơ khác", key="btn_ho_so_request_reset", width="stretch"):
+                st.session_state.ho_so_confirm_reset = True
+                st.rerun()
+
+        if st.session_state.get("ho_so_confirm_reset", False):
+            st.warning("⚠️ Bạn có chắc chắn muốn xóa toàn bộ dữ liệu phiên hiện tại để tạo hồ sơ mới không?")
+            c_cf_yes, c_cf_no = st.columns(2)
+            with c_cf_yes:
+                if st.button("✅ Xác nhận làm mới", key="btn_ho_so_confirm_reset_yes", type="primary", width="stretch"):
+                    for key in list(st.session_state.keys()):
+                        if key.startswith("ho_so_") or key.startswith("chk_ho_so_card_") or key.startswith("txt_ho_so_final_") or key == "_ho_so_manual_p3_override":
+                            del st.session_state[key]
+                    st.toast("🔄 Đã làm mới phiên làm việc!")
+                    st.rerun()
+            with c_cf_no:
+                if st.button("❌ Hủy bỏ", key="btn_ho_so_confirm_reset_no", width="stretch"):
+                    st.session_state.ho_so_confirm_reset = False
+                    st.rerun()
         
         # ── Nút Lưu làm Hồ Sơ Mẫu ─────────────────────────────────────────────
         st.markdown("---")
@@ -2430,7 +2685,29 @@ def render_ho_so_phase_3():
 def render_ho_so():
     _ensure_ho_so_state()
     st.markdown("<h2 style='text-align: center; color: #1d1d1f !important; font-weight: 600; letter-spacing: -0.02em; margin-bottom: 0;'>Lập Hồ Sơ Kiểm Nghiệm Nguyên Liệu</h2>", unsafe_allow_html=True)
-    st.markdown("<p style='text-align: center; margin-bottom: 30px;'>Hệ thống AI tự động quét, bóc tách SOP và xuất hồ sơ kiểm nghiệm hoàn chỉnh.</p>", unsafe_allow_html=True)
+    st.markdown("<p style='text-align: center; margin-bottom: 10px;'>Hệ thống AI tự động quét, bóc tách SOP và xuất hồ sơ kiểm nghiệm hoàn chỉnh.</p>", unsafe_allow_html=True)
+    try:
+        _hs_preset = load_routing_config().get("preset", "balanced")
+    except Exception:
+        _hs_preset = "balanced"
+    _hs_badge = render_routing_session_badge(_hs_preset, get_session_token_total())
+    st.markdown(f"<div style='text-align: center; margin-bottom: 16px;'>{_hs_badge}</div>", unsafe_allow_html=True)
+
+    _flash = st.session_state.pop("_ho_so_flash_notice", None)
+    if _flash:
+        st.success(_flash)
+        st.toast(_flash)
+
+    # ─── STEPPER 4 BƯỚC (CÓ THỂ THU GỌN) ─────────────────────────────
+    _hs_phase = int(st.session_state.get("ho_so_phase", 0) or 0)
+    _hs_steps = [
+        ("Bước 1", "Nhập & Quét"),
+        ("Bước 2", "Đối chiếu & Chốt"),
+        ("Bước 3", "Bản nháp"),
+        ("Bước 4", "Tải xuống"),
+    ]
+    with st.expander("🧭 Tiến trình 4 bước lập Hồ Sơ Kiểm Nghiệm", expanded=True):
+        st.markdown(render_stepper_html(_hs_steps, min(max(_hs_phase, 0), 3)), unsafe_allow_html=True)
 
     # ─── CẤU HÌNH AI ─────────────────────────────────────────────────
     model_config = load_model_config()
@@ -2449,7 +2726,48 @@ def render_ho_so():
             st.session_state[model_key] = def_m_for_p if def_m_for_p in opts else opts[0]
 
     _ensure_ho_so_sel_defaults("ho_so_sel_p2", "ho_so_sel_m2", "extraction")
+    if not st.session_state.get("_ho_so_manual_p3_override", False):
+        if st.session_state.get("ho_so_sel_p2") in providers:
+            st.session_state["ho_so_sel_p3"] = st.session_state["ho_so_sel_p2"]
+            _p3_opts = model_config.get(st.session_state["ho_so_sel_p3"], [])
+            if st.session_state.get("ho_so_sel_m2") in _p3_opts:
+                st.session_state["ho_so_sel_m3"] = st.session_state["ho_so_sel_m2"]
     _ensure_ho_so_sel_defaults("ho_so_sel_p3", "ho_so_sel_m3", "extraction")
+
+    if not st.session_state.get("_ho_so_manual_p3_override", False):
+        st.session_state["ho_so_p3"] = st.session_state.get("ho_so_sel_p3")
+        st.session_state["ho_so_m3"] = st.session_state.get("ho_so_sel_m3")
+        st.session_state["ho_so_draft_p3"] = st.session_state.get("ho_so_p3")
+        st.session_state["ho_so_draft_m3"] = st.session_state.get("ho_so_m3")
+
+    def _on_ho_so_p2_change():
+        if st.session_state.get("_ho_so_manual_p3_override", False):
+            return
+        new_p2 = st.session_state.get("ho_so_sel_p2")
+        new_m2 = st.session_state.get("ho_so_sel_m2")
+        if new_p2 in providers:
+            st.session_state["ho_so_sel_p3"] = new_p2
+            opts3 = model_config.get(new_p2, [])
+            if opts3:
+                if new_m2 in opts3:
+                    st.session_state["ho_so_sel_m3"] = new_m2
+                else:
+                    _, dm3 = get_default_model_for_task("extraction", provider_preference=new_p2)
+                    st.session_state["ho_so_sel_m3"] = dm3 if dm3 in opts3 else opts3[0]
+            st.session_state["ho_so_p3"] = st.session_state.get("ho_so_sel_p3")
+            st.session_state["ho_so_m3"] = st.session_state.get("ho_so_sel_m3")
+            st.session_state["ho_so_draft_p3"] = st.session_state.get("ho_so_p3")
+            st.session_state["ho_so_draft_m3"] = st.session_state.get("ho_so_m3")
+
+    def _on_ho_so_p3_override_change():
+        st.session_state["_ho_so_manual_p3_override"] = True
+        new_p3 = st.session_state.get("ho_so_sel_p3")
+        opts3 = model_config.get(new_p3, [])
+        if opts3 and st.session_state.get("ho_so_sel_m3") not in opts3:
+            _, dm3 = get_default_model_for_task("extraction", provider_preference=new_p3)
+            st.session_state["ho_so_sel_m3"] = dm3 if dm3 in opts3 else opts3[0]
+        st.session_state["ho_so_p3"] = new_p3
+        st.session_state["ho_so_m3"] = st.session_state.get("ho_so_sel_m3")
 
     # Bước 1 luôn luôn hiển thị đầy đủ thông tin để người dùng xem/chỉnh sửa
     st.markdown("<h3 style='color: #0071e3;'>📋 Bước 1: Thông Tin & Tài Liệu Đầu Vào</h3>", unsafe_allow_html=True)
@@ -2457,21 +2775,24 @@ def render_ho_so():
         st.markdown("<h4 style='margin-top: 10px; color: #1d1d1f !important; font-weight: 600;'>Cấu hình AI</h4>", unsafe_allow_html=True)
         c1_2, c2_2, c3_2 = st.columns([1.5, 1, 1])
         c1_2.markdown("🌐 **AI Scanner:** Quét chỉ tiêu (Bước 1)")
-        p2 = c2_2.selectbox("Provider Scan", providers, key="ho_so_sel_p2", label_visibility="collapsed")
+        p2 = c2_2.selectbox("Provider Scan", providers, key="ho_so_sel_p2", label_visibility="collapsed", on_change=_on_ho_so_p2_change)
         m2_options = model_config.get(p2, ["(Chưa có mô hình)"])
         if m2_options and st.session_state.get("ho_so_sel_m2") not in m2_options:
             _, _def_m2 = get_default_model_for_task("extraction", provider_preference=p2)
             st.session_state["ho_so_sel_m2"] = _def_m2 if _def_m2 in m2_options else m2_options[0]
-        m2 = c3_2.selectbox("Model Scan", m2_options, key="ho_so_sel_m2", label_visibility="collapsed")
+            if not st.session_state.get("_ho_so_manual_p3_override", False):
+                st.session_state["ho_so_sel_m3"] = st.session_state["ho_so_sel_m2"]
+                st.session_state["ho_so_m3"] = st.session_state["ho_so_sel_m2"]
+        m2 = c3_2.selectbox("Model Scan", m2_options, key="ho_so_sel_m2", label_visibility="collapsed", on_change=_on_ho_so_p2_change)
 
         c1_3, c2_3, c3_3 = st.columns([1.5, 1, 1])
         c1_3.markdown("🧩 **AI Extractor:** Bóc tách SOP (Bước 2)")
-        p3 = c2_3.selectbox("Provider Extract", providers, key="ho_so_sel_p3", label_visibility="collapsed")
+        p3 = c2_3.selectbox("Provider Extract", providers, key="ho_so_sel_p3", label_visibility="collapsed", on_change=_on_ho_so_p3_override_change)
         m3_options = model_config.get(p3, ["(Chưa có mô hình)"])
         if m3_options and st.session_state.get("ho_so_sel_m3") not in m3_options:
             _, _def_m3 = get_default_model_for_task("extraction", provider_preference=p3)
             st.session_state["ho_so_sel_m3"] = _def_m3 if _def_m3 in m3_options else m3_options[0]
-        m3 = c3_3.selectbox("Model Extract", m3_options, key="ho_so_sel_m3", label_visibility="collapsed")
+        m3 = c3_3.selectbox("Model Extract", m3_options, key="ho_so_sel_m3", label_visibility="collapsed", on_change=_on_ho_so_p3_override_change)
 
         c1_4, c2_4, c3_4 = st.columns([1.5, 1, 1])
         c1_4.markdown("⚡ **Tốc độ:** Cấu hình song song")
@@ -2575,8 +2896,9 @@ def render_ho_so():
                 if coa_files: source_buckets["COA"] = coa_files
                 if moa_files: source_buckets["MOA"] = moa_files
 
-                # Trích xuất văn bản thô theo trang để phục vụ Dual Document Inspector
+                # Trích xuất văn bản thô & ảnh trang gốc theo nguồn để phục vụ Dual Document Inspector
                 raw_docs_text = extract_raw_docs_pages(source_buckets)
+                raw_docs_images = _extract_raw_docs_images(source_buckets)
 
                 draw_node(ph_node, "running", "Node 1: AI đang quét từng rổ tài liệu...", f"Đang xử lý {len(source_buckets)} nguồn song song.")
 
@@ -2676,6 +2998,10 @@ def render_ho_so():
                 st.session_state.ho_so_scan_df = _ensure_row_ids(scan_df)
                 st.session_state.ho_so_source_labels = list(source_buckets.keys())
                 st.session_state.ho_so_raw_docs_text = raw_docs_text
+                st.session_state.ho_so_raw_docs_images = raw_docs_images
+                st.session_state.ho_so_reviewed_row_ids = []
+                st.session_state.ho_so_exception_cursor = 0
+                st.session_state.ho_so_exception_filter = "Tất cả"
                 st.session_state.ho_so_p2 = p2
                 st.session_state.ho_so_m2 = m2
                 st.session_state.ho_so_p3 = p3
@@ -2729,13 +3055,19 @@ def render_ho_so():
                     del st.session_state.ho_so_key_to_row_id
 
                 st.session_state.ho_so_phase = 1
-                time.sleep(1)
+                st.session_state["_ho_so_flash_notice"] = f"✅ Bước 1 hoàn tất: Đã quét {len(scan_df)} chỉ tiêu từ {len(source_buckets)} nguồn!"
+                st.toast(f"✅ Đã quét xong {len(scan_df)} chỉ tiêu!")
                 st.rerun()
 
             except Exception as e:
                 draw_node(ph_node, "error", "Node 1: Lỗi quét", str(e))
                 st.error(f"❌ Lỗi Bước 1: {traceback.format_exc()}")
                 st.stop()
+
+    if st.session_state.ho_so_phase == 0 and isinstance(st.session_state.get("ho_so_scan_df"), pd.DataFrame) and not st.session_state.ho_so_scan_df.empty:
+        if st.button("➡️ Tiếp tục tới Bước 2 (Dữ liệu đã quét sẵn)", key="btn_ho_so_resume_step2", width="stretch"):
+            st.session_state.ho_so_phase = 1
+            st.rerun()
 
     # RENDER CÁC BƯỚC TIẾP THEO (Nếu đã đạt phase tương ứng, không ẩn bước trước)
     if st.session_state.ho_so_phase >= 1:

@@ -71,7 +71,13 @@ class Test01GitHygieneAndJunkCleanup(unittest.TestCase):
         self.assertEqual(offending, [], f"Forbidden files still tracked in Git: {offending}")
 
     def test_gitignore_ignores_secret_and_draft_paths(self):
-        for rel_path in ("drive/client_secret_x.json", "api_key.json", "implementation_plan.md"):
+        for rel_path in (
+            "drive/client_secret_x.json",
+            "api_key.json",
+            "implementation_plan.md",
+            "model_routing_config.json",
+            "token_usage.json",
+        ):
             proc = subprocess.run(
                 ["git", "check-ignore", "-v", rel_path],
                 cwd=ROOT_DIR,
@@ -639,6 +645,7 @@ class Test09GoogleModelsAndKeyRotation(unittest.TestCase):
         "gemma-4-31b-it",
         "gemma-4-26b-a4b-it",
     }
+    APPROVED_DEEPSEEK_MODELS = {"deepseek-flash", "deepseek-v4-pro"}
     APPROVED_OPENAI_MODELS = {"gpt-4o", "gpt-4o-mini"}
     RETIRED_MODELS = {
         "gemini-1.5-pro",
@@ -655,6 +662,28 @@ class Test09GoogleModelsAndKeyRotation(unittest.TestCase):
         "gpt-3.5-turbo",
     }
 
+    def setUp(self):
+        from core import model_routing, token_tracker
+
+        self._iso_tmp = tempfile.TemporaryDirectory()
+        self._p_tok = patch.object(
+            token_tracker,
+            "TOKEN_USAGE_FILE",
+            os.path.join(self._iso_tmp.name, "token_usage.json"),
+        )
+        self._p_rt = patch.object(
+            model_routing,
+            "ROUTING_CONFIG_FILE",
+            os.path.join(self._iso_tmp.name, "model_routing_config.json"),
+        )
+        self._p_tok.start()
+        self._p_rt.start()
+
+    def tearDown(self):
+        self._p_rt.stop()
+        self._p_tok.stop()
+        self._iso_tmp.cleanup()
+
     def test_model_roster_100_percent_approved_zero_retired(self):
         from core import ai_handler, key_manager
 
@@ -662,15 +691,19 @@ class Test09GoogleModelsAndKeyRotation(unittest.TestCase):
             mc = json.load(fp)
 
         self.assertEqual(set(mc["Google API"]), self.APPROVED_GOOGLE_MODELS)
+        self.assertEqual(set(mc["DeepSeek"]), self.APPROVED_DEEPSEEK_MODELS)
         self.assertEqual(set(mc["OpenAI"]), self.APPROVED_OPENAI_MODELS)
         self.assertEqual(set(key_manager.DEFAULT_MODELS["Google API"]), self.APPROVED_GOOGLE_MODELS)
+        self.assertEqual(set(key_manager.DEFAULT_MODELS["DeepSeek"]), self.APPROVED_DEEPSEEK_MODELS)
         self.assertEqual(set(key_manager.DEFAULT_MODELS["OpenAI"]), self.APPROVED_OPENAI_MODELS)
         self.assertTrue(set(ai_handler.GOOGLE_FALLBACK_MODELS).issubset(self.APPROVED_GOOGLE_MODELS))
 
         all_listed = (
             set(mc.get("Google API", []))
+            | set(mc.get("DeepSeek", []))
             | set(mc.get("OpenAI", []))
             | set(key_manager.DEFAULT_MODELS.get("Google API", []))
+            | set(key_manager.DEFAULT_MODELS.get("DeepSeek", []))
             | set(key_manager.DEFAULT_MODELS.get("OpenAI", []))
             | set(ai_handler.GOOGLE_FALLBACK_MODELS)
         )
@@ -773,16 +806,20 @@ class Test09GoogleModelsAndKeyRotation(unittest.TestCase):
 # =====================================================================
 class Test10TaskTierModelResolver(unittest.TestCase):
     def _run_resolver_with_keys(self, keys_list):
-        from core import key_manager
+        from core import key_manager, model_routing, token_tracker
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_key_file = os.path.join(tmpdir, "api_key.json")
             tmp_mc_file = os.path.join(tmpdir, "model_config.json")
+            tmp_rt_file = os.path.join(tmpdir, "model_routing_config.json")
+            tmp_tok_file = os.path.join(tmpdir, "token_usage.json")
             with open(tmp_mc_file, "w", encoding="utf-8") as fp:
                 json.dump(key_manager.DEFAULT_MODELS, fp)
 
             with patch.object(key_manager, "API_KEY_FILE", tmp_key_file), \
-                 patch.object(key_manager, "MODEL_CONFIG_FILE", tmp_mc_file):
+                 patch.object(key_manager, "MODEL_CONFIG_FILE", tmp_mc_file), \
+                 patch.object(model_routing, "ROUTING_CONFIG_FILE", tmp_rt_file), \
+                 patch.object(token_tracker, "TOKEN_USAGE_FILE", tmp_tok_file):
                 key_manager.save_api_keys({"last_cleared_month": "2026-12", "keys": keys_list})
                 return {
                     "reasoning": key_manager.get_default_model_for_task("reasoning"),

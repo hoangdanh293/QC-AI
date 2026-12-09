@@ -11,6 +11,10 @@
         "gemma-4-31b-it",
         "gemma-4-26b-a4b-it"
     ],
+    "DeepSeek": [
+        "deepseek-flash",
+        "deepseek-v4-pro"
+    ],
     "OpenAI": [
         "gpt-4o",
         "gpt-4o-mini"

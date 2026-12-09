@@ -53,6 +53,7 @@ def tcnl_ai_semantic_reconciliation(
         ai_text = call_ai_engine_compat(
             system_prompt, prompt, provider, model, google_keys, openai_keys,
             is_json=True, temperature=0.0,
+            task_tier="reasoning",
         )
         reconciled_list = []
         if ai_text:
@@ -488,6 +489,7 @@ def tcnl_generate_methods(
                 "Sinh phuong phap kiem nghiem chi tiet.",
                 provider, model, google_keys, openai_keys,
                 is_json=True, temperature=0.0, files=files_data,
+                task_tier="extraction",
             )
             if ai_text and "gemma" in model.lower():
                 stripped_m = ai_text.strip()
@@ -517,6 +519,7 @@ def tcnl_generate_methods(
                         "Generate test methods.",
                         provider, model, google_keys, openai_keys,
                         is_json=True, temperature=0.0, files=files_data,
+                        task_tier="extraction",
                     )
                     if retry_text:
                         rt_stripped = retry_text.strip()
@@ -597,6 +600,7 @@ def tcnl_extract_monograph_name(
             "Trích xuất tên chuyên luận từ Dược điển.",
             provider, model, google_keys, openai_keys,
             is_json=False, temperature=0.0, files=truncated_files_data,
+            task_tier="fast",
         )
         if res:
             val = res.strip().replace('"', "").replace("'", "")

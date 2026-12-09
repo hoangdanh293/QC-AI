@@ -6,7 +6,9 @@ Offline Tests for core/ai_handler.py (Milestone 1.12: AI-003, AI-005, AI-006, AI
 
 import base64
 import inspect
+import os
 import re
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,11 +16,31 @@ from unittest.mock import MagicMock, patch
 import fitz
 from google.genai import types
 
-from core import ai_handler
+from core import ai_handler, model_routing, token_tracker
 from core.processing import prompt_builders
 
 
 class TestAIHandlerContracts(unittest.TestCase):
+    def setUp(self):
+        self._iso_tmp = tempfile.TemporaryDirectory()
+        self._p_tok = patch.object(
+            token_tracker,
+            "TOKEN_USAGE_FILE",
+            os.path.join(self._iso_tmp.name, "token_usage.json"),
+        )
+        self._p_rt = patch.object(
+            model_routing,
+            "ROUTING_CONFIG_FILE",
+            os.path.join(self._iso_tmp.name, "model_routing_config.json"),
+        )
+        self._p_tok.start()
+        self._p_rt.start()
+
+    def tearDown(self):
+        self._p_rt.stop()
+        self._p_tok.stop()
+        self._iso_tmp.cleanup()
+
     def test_signatures_and_parallel_forwarding(self):
         expected_params = {"files", "is_json", "response_schema", "thinking_level", "max_output_tokens"}
         sig_sync = inspect.signature(ai_handler.call_ai_engine)
@@ -232,10 +254,26 @@ class TestAIHandlerContracts(unittest.TestCase):
 
 class TestPhase2FilesApiAndContextCaching(unittest.TestCase):
     def setUp(self):
+        self._iso_tmp = tempfile.TemporaryDirectory()
+        self._p_tok = patch.object(
+            token_tracker,
+            "TOKEN_USAGE_FILE",
+            os.path.join(self._iso_tmp.name, "token_usage.json"),
+        )
+        self._p_rt = patch.object(
+            model_routing,
+            "ROUTING_CONFIG_FILE",
+            os.path.join(self._iso_tmp.name, "model_routing_config.json"),
+        )
+        self._p_tok.start()
+        self._p_rt.start()
         ai_handler.clear_ai_caches()
 
     def tearDown(self):
         ai_handler.clear_ai_caches()
+        self._p_rt.stop()
+        self._p_tok.stop()
+        self._iso_tmp.cleanup()
 
     def _dummy_pdf_files(self, content: bytes = b"%PDF-1.4\ndummy_content"):
         return [

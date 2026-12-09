@@ -315,6 +315,11 @@ def render_reagent_library():
     # TAB 1 — TRA CỨU & QUẢN LÝ
     # ══════════════════════════════════════════
     with tab1:
+        _rg_flash = st.session_state.pop("_reagent_flash", None)
+        if _rg_flash:
+            st.success(_rg_flash)
+            st.toast(_rg_flash)
+
         editing_id = st.session_state.editing_reagent_id
 
         # ── EDIT MODE ──────────────────────────
@@ -352,8 +357,9 @@ def render_reagent_library():
                         }
                         save_reagent_lib(lib_data)
                         st.session_state.editing_reagent_id = None
-                        st.success("✅ Đã cập nhật thành công!")
-                        time.sleep(0.8)
+                        msg = "✅ Đã cập nhật thành công!"
+                        st.session_state["_reagent_flash"] = msg
+                        st.toast(msg)
                         st.rerun()
 
         # ── LIST MODE ──────────────────────────

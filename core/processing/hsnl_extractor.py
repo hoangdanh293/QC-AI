@@ -87,6 +87,7 @@ def node_phase_1_scan_metadata(uploaded_files, provider, model, google_keys, ope
             "Scan document metadata and list all test criteria names.",
             provider, model, google_keys, openai_keys,
             is_json=True, temperature=0.0, files=files_data,
+            task_tier="extraction",
         )
         if not ai_text:
             return {"Danh_sach_TEN_cac_chi_tieu": []}
@@ -183,6 +184,7 @@ def worker_task_deep_extract(
             "Bóc tách chi tiết các chỉ tiêu được yêu cầu.",
             provider, model, google_keys, openai_keys,
             is_json=True, temperature=0.0, files=all_files,
+            task_tier="extraction",
         )
         if not ai_text:
             return {}
@@ -349,6 +351,7 @@ def worker_task_extract_from_source(
             f"Bóc tách chi tiết phương pháp từ {source_label}.",
             provider, model, google_keys, openai_keys,
             is_json=True, temperature=0.0, files=files_data,
+            task_tier="extraction",
         )
         if not ai_text:
             return {k: {"ten": "", "yeu_cau": "", "gioi_han": "", "sop_text": ""} for k in criteria_subset.keys()}
@@ -431,6 +434,7 @@ def worker_task_extract_from_source(
                         f"Extract criteria from {source_label} document.",
                         provider, model, google_keys, openai_keys,
                         is_json=True, temperature=0.0, files=files_data,
+                        task_tier="extraction",
                     )
                     if retry_text:
                         retry_parsed = safe_json_loads(retry_text, expected_type="dict")
@@ -670,6 +674,7 @@ def node_phase_2_extract_other_criteria(
             "Quét tìm các chỉ tiêu ngoại lệ.",
             provider, model, google_keys, openai_keys,
             is_json=True, temperature=0.0, files=all_files,
+            task_tier="extraction",
         )
         if not ai_text:
             return []

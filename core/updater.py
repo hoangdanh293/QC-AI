@@ -48,6 +48,8 @@ PROTECTED_EXACT = {
     "app_version.json",
     "updater_cache.json",
     "pending_pip_install.flag",
+    "model_routing_config.json",
+    "token_usage.json",
     "personal_style.json",
     "ui_cache.dat",
     "render_state.dat",
@@ -56,6 +58,7 @@ PROTECTED_EXACT = {
     "shutdown.txt",
     "desktop.ini",
 }
+PROTECTED_FILES = PROTECTED_EXACT
 
 # Local secret / OAuth / cache files that must NEVER be seeded from an incoming archive even if missing locally
 SECRET_NEVER_COPY_EXACT = {
@@ -66,7 +69,10 @@ SECRET_NEVER_COPY_EXACT = {
     "github_token.json",
     "updater_cache.json",
     "pending_pip_install.flag",
+    "model_routing_config.json",
+    "token_usage.json",
 }
+ARCHIVE_NEVER_SEED = SECRET_NEVER_COPY_EXACT
 
 _SECRET_FILENAME_PREFIXES = (
     "client_secret",

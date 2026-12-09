@@ -6,15 +6,19 @@ Offline Tests for UI State, Editor Callbacks, AppTest Interactions & Static Hygi
 """
 
 import ast
+import base64
 import glob
+import importlib
 import io
 import json
 import os
 import re
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import fitz
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
@@ -389,12 +393,40 @@ class TestStaticUiHygiene(unittest.TestCase):
         self.assertNotIn("sendValue(null)", m_reset.group(1))
 
     def test_zero_hardcoded_models_or_api_dek_in_ui_modules(self):
-        pattern = re.compile(r"gemini-|gemma-|api_dek|ui_cache\.dat")
+        pattern = re.compile(r"gemini-|gemma-|deepseek-|api_dek|ui_cache\.dat")
         for path in sorted(glob.glob(os.path.join(ROOT_DIR, "ui_modules", "*.py"))):
             with open(path, "r", encoding="utf-8") as f:
                 content = f.read()
             matches = pattern.findall(content)
             self.assertEqual(matches, [], f"Forbidden pattern in {os.path.basename(path)}: {matches}")
+
+    def test_zero_time_sleep_and_zero_split_divs_in_ui_modules(self):
+        for path in sorted(glob.glob(os.path.join(ROOT_DIR, "ui_modules", "*.py"))):
+            bn = os.path.basename(path)
+            with open(path, "r", encoding="utf-8") as f:
+                src = f.read()
+            tree = ast.parse(src, filename=path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    fn = node.func
+                    if (
+                        isinstance(fn, ast.Attribute)
+                        and fn.attr == "sleep"
+                        and isinstance(fn.value, ast.Name)
+                        and fn.value.id == "time"
+                    ):
+                        self.fail(f"Blocking time.sleep call found in {bn}:{node.lineno}")
+                    if isinstance(fn, ast.Attribute) and fn.attr == "markdown" and node.args:
+                        arg = node.args[0]
+                        if isinstance(arg, (ast.Constant, ast.JoinedStr)):
+                            txt = ast.unparse(arg)
+                            opens = len(re.findall(r"<div\b", txt, re.IGNORECASE))
+                            closes = len(re.findall(r"</div\s*>", txt, re.IGNORECASE))
+                            self.assertEqual(
+                                opens,
+                                closes,
+                                f"Split/unbalanced <div> in st.markdown at {bn}:{node.lineno}: opens={opens}, closes={closes}",
+                            )
 
     def test_phase2_ui_deprecations_component_consolidation_and_cross_imports(self):
         ui_paths = sorted(glob.glob(os.path.join(ROOT_DIR, "ui_modules", "*.py")))
@@ -512,6 +544,203 @@ class TestStaticUiHygiene(unittest.TestCase):
 
         # Verify APP_VERSION matches expected non-empty string
         self.assertTrue(isinstance(APP_VERSION, str) and bool(APP_VERSION.strip()))
+
+
+class TestPhase3UiEnhancements(unittest.TestCase):
+    def test_review_by_exception_classifier_stepper_badge_and_pdf_image_inspector(self):
+        from core.processing.file_ingestion import render_pdf_pages_to_images
+        from core.ui_theme import (
+            classify_exception_bucket,
+            render_routing_session_badge,
+            render_stepper_html,
+        )
+
+        # 3-color Review-by-Exception classification
+        self.assertEqual(classify_exception_bucket("coa_looser"), "red")
+        self.assertEqual(classify_exception_bucket("dd_only"), "red")
+        self.assertEqual(classify_exception_bucket("coa_only"), "red")
+        self.assertEqual(classify_exception_bucket("", "🔴 COA nới lỏng"), "red")
+        self.assertEqual(classify_exception_bucket("coa_stricter"), "yellow")
+        self.assertEqual(classify_exception_bucket("diff_text"), "yellow")
+        self.assertEqual(classify_exception_bucket("manual"), "yellow")
+        self.assertEqual(classify_exception_bucket("", "🟡 Cần rà soát"), "yellow")
+        self.assertEqual(classify_exception_bucket("equivalent"), "green")
+        self.assertEqual(classify_exception_bucket("", "🟢 Tương đương"), "green")
+
+        # HTML escaping on routing badge & stepper
+        badge = render_routing_session_badge('<script>alert(1)</script>"x', 12345)
+        self.assertNotIn("<script>", badge)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;&quot;x", badge)
+        self.assertIn("12,345", badge)
+
+        stepper = render_stepper_html(
+            [("1", "<script>S1</script>"), ("2", "S2'"), ("3", "S3"), ("4", "S4")],
+            current_idx=1,
+        )
+        self.assertNotIn("<script>", stepper)
+        self.assertIn("&lt;script&gt;S1&lt;/script&gt;", stepper)
+        self.assertIn("S2&#x27;", stepper)
+        self.assertIn("is-done", stepper)
+        self.assertIn("is-active", stepper)
+
+        # Dual PDF image renderer via PyMuPDF
+        doc = fitz.open()
+        for idx in range(2):
+            p = doc.new_page()
+            p.insert_text((72, 72), f"Page {idx + 1}")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        pages = render_pdf_pages_to_images(pdf_bytes, max_pages=4, dpi=100, file_name="test.pdf")
+        self.assertEqual(len(pages), 2)
+        self.assertEqual(pages[0]["mime_type"], "image/png")
+        raw_png = base64.b64decode(pages[0]["data"])
+        self.assertTrue(raw_png.startswith(b"\x89PNG"))
+
+    def test_ui_api_key_five_tabs_deepseek_routing_and_token_dashboard_isolated(self):
+        from core import token_tracker
+
+        def run_manager_fn():
+            import os
+            import streamlit as st
+            from unittest.mock import patch
+            from core import key_manager as km, model_routing as mr, token_tracker as tt
+            from ui_modules import ui_api_key
+
+            tmpdir = st.session_state["_p3_tmpdir"]
+            with patch.object(km, "API_KEY_FILE", os.path.join(tmpdir, "api_key.json")), \
+                 patch.object(km, "MODEL_CONFIG_FILE", os.path.join(tmpdir, "model_config.json")), \
+                 patch.object(mr, "ROUTING_CONFIG_FILE", os.path.join(tmpdir, "model_routing_config.json")), \
+                 patch.object(tt, "TOKEN_USAGE_FILE", os.path.join(tmpdir, "token_usage.json")), \
+                 patch("ui_modules.ui_api_key.updater.get_local_version", return_value={"commit_sha": "abc1234"}):
+                ui_api_key._render_manager()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rt_path = os.path.join(tmpdir, "model_routing_config.json")
+            tok_path = os.path.join(tmpdir, "token_usage.json")
+
+            # 1. Empty state: renders all 5 tabs cleanly without creating routing/token files on disk
+            at = AppTest.from_function(run_manager_fn)
+            at.session_state["_p3_tmpdir"] = tmpdir
+            at.run()
+            self.assertFalse(at.exception, f"Unexpected AppTest exception (empty): {at.exception}")
+            self.assertFalse(os.path.exists(rt_path))
+            self.assertFalse(os.path.exists(tok_path))
+
+            tab_labels = [t.label for t in at.tabs]
+            self.assertEqual(len(tab_labels), 5)
+            self.assertIn("🧭 Ưu tiên & Dự phòng", tab_labels)
+            self.assertIn("📊 Thống kê Token", tab_labels)
+
+            # 2. DeepSeek provider selection updates models immediately
+            at.selectbox(key="add_key_provider").select("DeepSeek").run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.selectbox(key="add_key_model").options, ["deepseek-flash", "deepseek-v4-pro"])
+
+            # 3. 1-click preset switch saves routing config in isolated tmpdir
+            at.button(key="btn_preset_economy").click().run()
+            self.assertFalse(at.exception)
+            self.assertTrue(os.path.isfile(rt_path))
+            with open(rt_path, "r", encoding="utf-8") as f:
+                saved_rt = json.load(f)
+            self.assertEqual(saved_rt["preset"], "economy")
+
+            # 4. Seed token_usage.json and verify Token Dashboard + CSV export render cleanly
+            token_tracker.record_token_usage(
+                provider="DeepSeek",
+                actual_model="deepseek-flash",
+                requested_model="deepseek-v4-pro",
+                is_fallback=True,
+                task_tier="extraction",
+                input_tokens=1200,
+                cached_input_tokens=400,
+                output_tokens=300,
+                total_tokens=1500,
+                latency_ms=420,
+                usage_file=tok_path,
+            )
+            at2 = AppTest.from_function(run_manager_fn)
+            at2.session_state["_p3_tmpdir"] = tmpdir
+            at2.run()
+            self.assertFalse(at2.exception, f"Unexpected AppTest exception (seeded): {at2.exception}")
+            rendered_md = "\n".join(getattr(m, "value", "") for m in at2.markdown)
+            self.assertIn("1,500", rendered_md)
+
+    def test_benchmark_scripts_import_cleanly_zero_network_zero_side_effects(self):
+        orig_cwd = os.getcwd()
+        orig_stdout = sys.stdout
+        if ROOT_DIR not in sys.path:
+            sys.path.insert(0, ROOT_DIR)
+
+        with patch("google.genai.Client", side_effect=AssertionError("Network call on import")), \
+             patch("openai.OpenAI", side_effect=AssertionError("Network call on import")), \
+             patch("requests.get", side_effect=AssertionError("Network call on import")), \
+             patch("requests.post", side_effect=AssertionError("Network call on import")):
+            for mod_name in (
+                "Test.test_hsnl_benchmark",
+                "Test.test_tcnl_benchmark",
+                "Test.benchmark_api_speed",
+                "Test.test_tcnl_potassium_sorbate_benchmark",
+                "Test.evaluate_translation_quality",
+            ):
+                if mod_name in sys.modules:
+                    importlib.reload(sys.modules[mod_name])
+                else:
+                    importlib.import_module(mod_name)
+
+        self.assertEqual(os.getcwd(), orig_cwd)
+        self.assertIs(sys.stdout, orig_stdout)
+
+    def test_regression_tab3_save_preserves_tab4_monthly_token_limits(self):
+        def run_manager_fn():
+            import os
+            import streamlit as st
+            from unittest.mock import patch
+            from core import key_manager as km, model_routing as mr, token_tracker as tt
+            from ui_modules import ui_api_key
+
+            tmpdir = st.session_state["_reg_tmpdir"]
+            with patch.object(km, "API_KEY_FILE", os.path.join(tmpdir, "api_key.json")), \
+                 patch.object(km, "MODEL_CONFIG_FILE", os.path.join(tmpdir, "model_config.json")), \
+                 patch.object(mr, "ROUTING_CONFIG_FILE", os.path.join(tmpdir, "model_routing_config.json")), \
+                 patch.object(tt, "TOKEN_USAGE_FILE", os.path.join(tmpdir, "token_usage.json")), \
+                 patch("ui_modules.ui_api_key.updater.get_local_version", return_value={"commit_sha": "abc1234"}):
+                ui_api_key._render_manager()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rt_path = os.path.join(tmpdir, "model_routing_config.json")
+            at = AppTest.from_function(run_manager_fn)
+            at.session_state["_reg_tmpdir"] = tmpdir
+            at.run()
+            self.assertFalse(at.exception)
+
+            target_model = at.selectbox(key="tok_limit_model_sel").value
+            at.number_input(key="tok_limit_val_inp").set_value(250000).run()
+            at.button(key="btn_save_tok_limit").click().run()
+            self.assertFalse(at.exception)
+
+            at.button(key="btn_save_routing_cfg").click().run()
+            self.assertFalse(at.exception)
+            with open(rt_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved.get("monthly_token_limits", {}).get(target_model), 250000)
+
+    def test_regression_standalone_download_phases_without_final_io(self):
+        def run_hs_p3():
+            from ui_modules import ui_ho_so
+            ui_ho_so.render_ho_so_phase_3()
+
+        def run_tc_p4():
+            from ui_modules import ui_tcnl
+            ui_tcnl.render_tcnl_phase_download()
+
+        at_hs = AppTest.from_function(run_hs_p3)
+        at_hs.run()
+        self.assertFalse(at_hs.exception, f"render_ho_so_phase_3 standalone crashed: {at_hs.exception}")
+
+        at_tc = AppTest.from_function(run_tc_p4)
+        at_tc.run()
+        self.assertFalse(at_tc.exception, f"render_tcnl_phase_download standalone crashed: {at_tc.exception}")
 
 
 if __name__ == "__main__":

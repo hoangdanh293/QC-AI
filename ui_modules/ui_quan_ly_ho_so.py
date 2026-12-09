@@ -15,8 +15,11 @@ import hashlib
 import html
 import os
 import socket
+import time
 import traceback
 import streamlit as st
+
+DRIVE_CACHE_TTL_SECONDS = 60
 
 from core.cache_utils import clean_print_cache, get_safe_cache_path
 from core.drive_manager import (
@@ -306,6 +309,7 @@ Vào <b>APIs & Services → Credentials → Create Credentials → Service Accou
             for k in list(st.session_state.keys()):
                 if k.startswith("_drive_cache_"):
                     del st.session_state[k]
+            st.session_state.pop("_drive_dl_cache", None)
             st.rerun()
 
 
@@ -373,93 +377,102 @@ def _render_breadcrumb():
 # ─────────────────────────────────────────────────────────────────────────────
 def _render_print_panel(file_meta: dict, prefix: str = "browser"):
     """Panel in ấn qua browser và máy in cục bộ."""
+    file_id   = file_meta.get("id", "f")
     file_name = file_meta.get("name", "")
     mime      = file_meta.get("mimeType", "")
     view_link = file_meta.get("webViewLink", "")
     dl_link   = file_meta.get("webContentLink", "")
 
     st.markdown("---")
-    st.markdown(
-        "<div class='print-panel'>",
-        unsafe_allow_html=True
-    )
-    st.markdown(f"**🖨️ In file:** `{file_name}`")
+    with st.container(border=True):
+        st.markdown(f"**🖨️ In file:** `{file_name}`")
 
-    col_p1, col_p2, col_p3 = st.columns([1.5, 1.5, 1])
+        col_p1, col_p2, col_p3 = st.columns([1.5, 1.5, 1])
 
-    with col_p1:
-        safe_view_link = _safe_https_url(view_link)
-        if safe_view_link:
-            esc_view_link = html.escape(safe_view_link, quote=True)
-            # Mở Google Docs viewer → Ctrl+P trong browser
-            st.markdown(
-                f"""
-                <a href="{esc_view_link}" target="_blank" rel="noopener noreferrer"
-                   style="display:inline-flex;align-items:center;gap:8px;
-                          background:#0071e3;color:#fff;border-radius:980px;
-                          padding:10px 22px;font-size:14px;font-weight:600;
-                          text-decoration:none;transition:all 0.18s ease;width:100%;justify-content:center;">
-                    🌐 Mở Để In (Web Drive)
-                </a>
-                """,
-                unsafe_allow_html=True
-            )
-            st.caption("💡 File sẽ mở trong Google Drive — nhấn **Ctrl+P** để in.")
-        elif view_link:
-            st.warning("⚠️ Liên kết xem file không hợp lệ (chỉ hỗ trợ https://).")
-        else:
-            st.warning("⚠️ Không lấy được link xem file này.")
+        with col_p1:
+            safe_view_link = _safe_https_url(view_link)
+            if safe_view_link:
+                esc_view_link = html.escape(safe_view_link, quote=True)
+                # Mở Google Docs viewer → Ctrl+P trong browser
+                st.markdown(
+                    f"""
+                    <a href="{esc_view_link}" target="_blank" rel="noopener noreferrer"
+                       style="display:inline-flex;align-items:center;gap:8px;
+                              background:#0071e3;color:#fff;border-radius:980px;
+                              padding:10px 22px;font-size:14px;font-weight:600;
+                              text-decoration:none;transition:all 0.18s ease;width:100%;justify-content:center;">
+                        🌐 Mở Để In (Web Drive)
+                    </a>
+                    """,
+                    unsafe_allow_html=True
+                )
+                st.caption("💡 File sẽ mở trong Google Drive — nhấn **Ctrl+P** để in.")
+            elif view_link:
+                st.warning("⚠️ Liên kết xem file không hợp lệ (chỉ hỗ trợ https://).")
+            else:
+                st.warning("⚠️ Không lấy được link xem file này.")
 
-    with col_p2:
-        # Tải về & mở trực tiếp bằng Word/PDF trên Windows
-        svc = _get_service()
-        if svc and st.button("⚡ Tải & Mở In Ngay (Cache)", key=f"{prefix}_local_open_{file_meta.get('id', 'f')}", width="stretch"):
-            try:
-                with st.spinner("Đang tải & mở file…"):
-                    # Dọn dẹp cache cũ trước, giới hạn tối đa 30 file
-                    clean_print_cache(max_files=30)
-                    
-                    # Tạo thư mục cache
-                    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-                    cache_dir = os.path.join(base_dir, "cache_print")
-                    os.makedirs(cache_dir, exist_ok=True)
-                    
-                    # Tìm đường dẫn lưu file tạm an toàn (tránh đè lên file đang bị khóa)
-                    temp_path = get_safe_cache_path(cache_dir, file_name)
-                    actual_file_name = os.path.basename(temp_path)
-                    
-                    # Lưu file tạm
-                    file_bytes = download_file(svc, file_meta["id"])
-                    with open(temp_path, "wb") as f:
-                        f.write(file_bytes)
-                    
-                    # Mở file trên Windows
-                    if os.name == 'nt':
-                        os.startfile(temp_path)
-                        st.toast(f"⚡ Đã mở file `{actual_file_name}` bằng Word/PDF Reader!")
-                        st.success(f"✅ Đã mở file cục bộ. Hãy bấm **Ctrl+P** trong phần mềm để in. File tạm sẽ tự động được dọn dẹp sau khi bạn tắt file.")
-                    else:
-                        st.warning("⚠️ Tính năng mở file trực tiếp chỉ khả dụng trên hệ điều hành Windows.")
-            except Exception as e:
-                st.error(f"❌ Lỗi mở file: {e}")
-
-    with col_p3:
-        if dl_link:
-            # Tải về thủ công để lưu trữ lâu dài
-            if svc and st.button("⬇️ Tải Về Máy", key=f"{prefix}_dl_{file_meta.get('id', 'f')}", width="stretch"):
+        with col_p2:
+            # Tải về & mở trực tiếp bằng Word/PDF trên Windows
+            svc = _get_service()
+            if svc and st.button("⚡ Tải & Mở In Ngay (Cache)", key=f"{prefix}_local_open_{file_id}", width="stretch"):
                 try:
-                    file_bytes = download_file(svc, file_meta["id"])
+                    with st.spinner("Đang tải & mở file…"):
+                        # Dọn dẹp cache cũ trước, giới hạn tối đa 30 file
+                        clean_print_cache(max_files=30)
+                        
+                        # Tạo thư mục cache
+                        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                        cache_dir = os.path.join(base_dir, "cache_print")
+                        os.makedirs(cache_dir, exist_ok=True)
+                        
+                        # Tìm đường dẫn lưu file tạm an toàn (tránh đè lên file đang bị khóa)
+                        temp_path = get_safe_cache_path(cache_dir, file_name)
+                        actual_file_name = os.path.basename(temp_path)
+                        
+                        # Lưu file tạm
+                        dl_cache = st.session_state.setdefault("_drive_dl_cache", {})
+                        file_bytes = dl_cache.get(file_id) if isinstance(dl_cache, dict) else None
+                        if file_bytes is None:
+                            file_bytes = download_file(svc, file_id)
+                            if isinstance(dl_cache, dict):
+                                dl_cache[file_id] = file_bytes
+                        with open(temp_path, "wb") as f:
+                            f.write(file_bytes)
+                        
+                        # Mở file trên Windows
+                        if os.name == 'nt':
+                            os.startfile(temp_path)
+                            st.toast(f"⚡ Đã mở file `{actual_file_name}` bằng Word/PDF Reader!")
+                            st.success(f"✅ Đã mở file cục bộ. Hãy bấm **Ctrl+P** trong phần mềm để in. File tạm sẽ tự động được dọn dẹp sau khi bạn tắt file.")
+                        else:
+                            st.warning("⚠️ Tính năng mở file trực tiếp chỉ khả dụng trên hệ điều hành Windows.")
+                except Exception as e:
+                    st.error(f"❌ Lỗi mở file: {e}")
+
+        with col_p3:
+            if dl_link and svc:
+                dl_cache = st.session_state.setdefault("_drive_dl_cache", {})
+                if isinstance(dl_cache, dict) and len(dl_cache) > 8 and file_id not in dl_cache:
+                    dl_cache.clear()
+                file_bytes = dl_cache.get(file_id) if isinstance(dl_cache, dict) else None
+                if file_bytes is None:
+                    try:
+                        file_bytes = download_file(svc, file_id)
+                        if isinstance(dl_cache, dict):
+                            dl_cache[file_id] = file_bytes
+                    except Exception as e:
+                        st.error(f"❌ Lỗi tải file: {e}")
+                        file_bytes = None
+                if file_bytes is not None:
                     st.download_button(
-                        label="💾 Lưu file",
+                        label="⬇️ Tải Về Máy",
                         data=file_bytes,
                         file_name=file_name,
-                        mime=mime,
-                        key=f"{prefix}_save_{file_meta.get('id', 'f')}"
+                        mime=mime or "application/octet-stream",
+                        key=f"{prefix}_save_{file_id}",
+                        width="stretch",
                     )
-                except Exception as e:
-                    st.error(f"Lỗi tải file: {e}")
-
-    st.markdown("</div>", unsafe_allow_html=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -503,6 +516,7 @@ def _render_browser_tab():
             for k in list(st.session_state.keys()):
                 if k.startswith("_drive_cache_"):
                     del st.session_state[k]
+            st.session_state.pop("_drive_dl_cache", None)
             st.rerun()
     with col_search:
         local_filter = st.text_input(
@@ -514,14 +528,24 @@ def _render_browser_tab():
 
     st.divider()
 
-    # ── Tải danh sách folder + file ─────────────────────────────────────────
+    # ── Tải danh sách folder + file (TTL = DRIVE_CACHE_TTL_SECONDS) ─────────
     cache_key = f"_drive_cache_{current['id']}"
-    if cache_key not in st.session_state:
+    cached_entry = st.session_state.get(cache_key)
+    now_ts = time.time()
+    is_cache_valid = (
+        isinstance(cached_entry, dict)
+        and (now_ts - float(cached_entry.get("ts", 0))) < DRIVE_CACHE_TTL_SECONDS
+    )
+    if not is_cache_valid:
         with st.spinner("Đang tải danh sách…"):
             try:
                 folders = list_folders(svc, current["id"])
                 files   = list_files(svc, current["id"])
-                st.session_state[cache_key] = {"folders": folders, "files": files}
+                st.session_state[cache_key] = {
+                    "folders": folders,
+                    "files": files,
+                    "ts": time.time(),
+                }
             except Exception as e:
                 st.error(f"❌ Lỗi tải dữ liệu: {e}")
                 return
@@ -657,10 +681,8 @@ def _render_search_tab():
             label_visibility="collapsed"
         )
     with col_btn:
-        st.markdown("<div style='margin-top:4px'>", unsafe_allow_html=True)
         do_search = st.button("🔍 Tìm Kiếm", key="do_search_btn",
                               width="stretch", type="primary")
-        st.markdown("</div>", unsafe_allow_html=True)
 
     current_query = query.strip()
     last_query = st.session_state.get("_last_search_query", "")

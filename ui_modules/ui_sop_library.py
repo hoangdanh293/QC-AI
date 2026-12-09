@@ -1,6 +1,5 @@
 import streamlit as st
 import os
-import time
 from core.ai_handler import translate_text_to_bilingual
 from core.custom_components import _drag_drop_reorder
 from core.key_manager import load_model_config
@@ -113,6 +112,11 @@ def render_sop_library():
     # TAB 1: TRA CỨU, CHỈNH SỬA, XÓA & SẮP XẾP
     # ==========================================
     with tab1:
+        _sop_t1_flash = st.session_state.pop("_sop_tab1_flash", None)
+        if _sop_t1_flash:
+            st.success(_sop_t1_flash)
+            st.toast(_sop_t1_flash)
+
         editing_id = st.session_state.get("editing_sop_id")
         
         if editing_id and editing_id in lib_data:
@@ -166,8 +170,9 @@ def render_sop_library():
                         lib_data = update_item_keep_order(editing_id, new_id, new_obj, lib_data)
                         save_sop_lib(lib_data)
                         st.session_state.editing_sop_id = None
-                        st.success(f"✅ Đã cập nhật thành công!")
-                        time.sleep(1)
+                        msg = "✅ Đã cập nhật thành công!"
+                        st.session_state["_sop_tab1_flash"] = msg
+                        st.toast(msg)
                         st.rerun()
         else:
             st.markdown("#### Danh sách các SOP mẫu hiện có")
@@ -213,8 +218,9 @@ def render_sop_library():
                         if act_id in lib_data:
                             del lib_data[act_id]
                             save_sop_lib(lib_data)
-                            st.success(f"✅ Đã xóa thành công SOP '{act_id}' khỏi Thư viện!")
-                            time.sleep(1)
+                            msg = f"✅ Đã xóa thành công SOP '{act_id}' khỏi Thư viện!"
+                            st.session_state["_sop_tab1_flash"] = msg
+                            st.toast(msg)
                             st.rerun()
                             
                 elif isinstance(new_order, list) and not is_searching:
@@ -239,6 +245,11 @@ def render_sop_library():
     # TAB 2: THÊM MỚI PHƯƠNG PHÁP MẪU
     # ==========================================
     with tab2:
+        _sop_t2_flash = st.session_state.pop("_sop_tab2_flash", None)
+        if _sop_t2_flash:
+            st.success(_sop_t2_flash)
+            st.toast(_sop_t2_flash)
+
         st.markdown("#### Khai báo SOP mẫu mới vào hệ thống")
         with st.form("add_sop_form"):
             col_id, col_name = st.columns(2)
@@ -279,7 +290,7 @@ def render_sop_library():
             del st.session_state["add_sop_error"]
             
         if "add_sop_success" in st.session_state and st.session_state["add_sop_success"]:
-            st.success(st.session_state["add_sop_success"])
-            del st.session_state["add_sop_success"]
-            time.sleep(1)
+            msg = st.session_state.pop("add_sop_success")
+            st.session_state["_sop_tab2_flash"] = msg
+            st.toast(msg)
             st.rerun()

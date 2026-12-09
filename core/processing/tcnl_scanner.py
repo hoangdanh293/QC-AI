@@ -195,6 +195,7 @@ def tcnl_scan_criteria_and_limits(
             f"Quét tất cả chỉ tiêu và giới hạn từ tài liệu {source_label}.",
             provider, model, google_keys, openai_keys,
             is_json=True, temperature=0.0, files=files_data,
+            task_tier="extraction",
         )
         if not ai_text:
             return []
@@ -238,6 +239,7 @@ def tcnl_scan_criteria_and_limits(
                     f"Kiểm toán lại tài liệu {source_label} để tìm các chỉ tiêu bị bỏ sót.",
                     provider, model, google_keys, openai_keys,
                     is_json=True, temperature=0.0, files=files_data,
+                    task_tier="extraction",
                 )
                 if audit_ai_text:
                     if "gemma" in model.lower():

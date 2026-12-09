@@ -1,7 +1,6 @@
 import streamlit as st
 import json
 import os
-import time
 from core.custom_components import _drag_drop_reorder
 from core.doc_processor import invalidate_instruction_cache
 from core.key_manager import get_default_model_for_task
@@ -240,15 +239,18 @@ def render_chi_tieu():
     tab1, tab2 = st.tabs(["🔍 Quản lý, Chỉnh sửa & Sắp xếp", "➕ Thêm Chỉ tiêu Mới"])
 
     with tab1:
+        if "edit_chi_tieu_success" in st.session_state:
+            _msg = st.session_state.pop("edit_chi_tieu_success")
+            st.success(_msg)
+            st.toast(_msg)
+        if "del_chi_tieu_success" in st.session_state:
+            _msg = st.session_state.pop("del_chi_tieu_success")
+            st.success(_msg)
+            st.toast(_msg)
+
         editing_id = st.session_state.get("editing_criteria_id")
         
         if editing_id and editing_id in criteria_data:
-            if "edit_chi_tieu_success" in st.session_state:
-                st.success(st.session_state["edit_chi_tieu_success"])
-                del st.session_state["edit_chi_tieu_success"]
-                time.sleep(1.5)
-                st.rerun()
-
             st.markdown(f"#### ⚙️ Chỉnh sửa chỉ tiêu: **{criteria_data[editing_id].get('ten_hien_thi')}**")
             
             if st.button("🔙 Quay lại danh sách", key=f"back_to_list_top_criteria_{editing_id}"):
@@ -515,8 +517,9 @@ def render_chi_tieu():
                         if act_id in criteria_data:
                             del criteria_data[act_id]
                             save_json(CRITERIA_FILE, criteria_data)
-                            st.success(f"✅ Đã xóa thành công chỉ tiêu '{act_id}'!")
-                            time.sleep(1)
+                            msg = f"✅ Đã xóa thành công chỉ tiêu '{act_id}'!"
+                            st.session_state["del_chi_tieu_success"] = msg
+                            st.toast(msg)
                             st.rerun()
 
                 elif isinstance(new_order, list) and not is_searching:
@@ -538,10 +541,9 @@ def render_chi_tieu():
  
     with tab2:
         if "add_chi_tieu_success" in st.session_state:
-            st.success(st.session_state["add_chi_tieu_success"])
-            del st.session_state["add_chi_tieu_success"]
-            time.sleep(1.5)
-            st.rerun()
+            _msg = st.session_state.pop("add_chi_tieu_success")
+            st.success(_msg)
+            st.toast(_msg)
 
         st.markdown("#### Khai báo Chỉ tiêu / Định nghĩa mới")
         

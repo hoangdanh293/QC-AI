@@ -13,6 +13,7 @@ import tempfile
 
 from cryptography.fernet import Fernet
 
+from core import model_routing
 from core.crypto_utils import (
     _ENC_PREFIX,
     decrypt_legacy_enc_value,
@@ -43,6 +44,7 @@ DEFAULT_MODELS = {
         "gemma-4-31b-it",
         "gemma-4-26b-a4b-it",
     ],
+    "DeepSeek": ["deepseek-flash", "deepseek-v4-pro"],
     "OpenAI": ["gpt-4o", "gpt-4o-mini"],
 }
 
@@ -68,6 +70,7 @@ _TASK_TIER_PREFERENCES = {
             "gemini-4-hydrogen",
             "gemini-3.8-flash",
         ],
+        "DeepSeek": ["deepseek-v4-pro", "deepseek-flash"],
         "OpenAI": ["gpt-4o", "gpt-4o-mini"],
     },
     "extraction": {
@@ -77,6 +80,7 @@ _TASK_TIER_PREFERENCES = {
             "gemini-3.6-flash",
             "gemma-4-31b-it",
         ],
+        "DeepSeek": ["deepseek-flash", "deepseek-v4-pro"],
         "OpenAI": ["gpt-4o", "gpt-4o-mini"],
     },
     "fast": {
@@ -87,6 +91,12 @@ _TASK_TIER_PREFERENCES = {
             "gemma-4-26b-a4b-it",
             "gemma-4-31b-it",
         ],
+        "DeepSeek": ["deepseek-flash", "deepseek-v4-pro"],
+        "OpenAI": ["gpt-4o-mini", "gpt-4o"],
+    },
+    "fallback_open_weight": {
+        "Google API": ["gemma-4-31b-it", "gemma-4-26b-a4b-it"],
+        "DeepSeek": ["deepseek-flash", "deepseek-v4-pro"],
         "OpenAI": ["gpt-4o-mini", "gpt-4o"],
     },
 }
@@ -295,14 +305,41 @@ def get_default_model_for_task(
     provider_preference: str | None = None,
 ) -> tuple[str, str]:
     """
-    Resolve (provider, canonical_model) for a task tier ('reasoning', 'extraction', 'fast')
-    using configured model_config.json and active api_key.json entries.
+    Resolve (provider, canonical_model) for a task tier
+    ('reasoning', 'extraction', 'fast', 'fallback_open_weight')
+    using device routing config (`model_routing_config.json`), `model_config.json`,
+    and active `api_key.json` entries.
     Unknown task_tier values safely default to 'extraction'.
     """
     tier_key = (task_tier or "").strip().lower()
     if tier_key not in _TASK_TIER_PREFERENCES:
         tier_key = "extraction"
     tier_prefs = _TASK_TIER_PREFERENCES[tier_key]
+
+    default_api_path = os.path.normcase(resolve_repo_path("api_key.json", _BASE_DIR))
+    current_api_path = os.path.normcase(os.path.abspath(os.fspath(API_KEY_FILE)))
+    default_routing_path = os.path.normcase(resolve_repo_path("model_routing_config.json", _BASE_DIR))
+    current_routing_path = os.path.normcase(os.path.abspath(os.fspath(model_routing.ROUTING_CONFIG_FILE)))
+    if current_api_path != default_api_path and current_routing_path == default_routing_path:
+        routing_cfg_path = str(Path(os.path.abspath(os.fspath(API_KEY_FILE))).with_name("model_routing_config.json"))
+    else:
+        routing_cfg_path = model_routing.ROUTING_CONFIG_FILE
+
+    try:
+        routing_cfg = model_routing.load_routing_config(config_path=routing_cfg_path)
+    except Exception as exc:
+        logger.warning("Failed loading routing config: %s", exc)
+        routing_cfg = model_routing.default_routing_config()
+
+    tier_cfg = model_routing.get_tier_config(tier_key, config=routing_cfg)
+    routing_chain_raw = [tier_cfg["primary"]] + list(tier_cfg.get("fallbacks", []))
+    routing_chain: list[tuple[str, str]] = []
+    for item in routing_chain_raw:
+        prov = str(item.get("provider") or "").strip()
+        raw_m = str(item.get("model") or "").strip()
+        canon_m = resolve_model_alias(raw_m) if prov == "Google API" else raw_m
+        if prov and canon_m and (prov, canon_m) not in routing_chain:
+            routing_chain.append((prov, canon_m))
 
     try:
         raw_config = load_model_config()
@@ -312,15 +349,20 @@ def get_default_model_for_task(
         logger.warning("Failed loading model_config.json: %s", exc)
         raw_config = {}
 
+    all_providers: list[str] = ["Google API", "DeepSeek", "OpenAI"]
+    for extra_prov in raw_config.keys():
+        if isinstance(extra_prov, str) and extra_prov.strip() and extra_prov not in all_providers:
+            all_providers.append(extra_prov)
+
     normalized_config: dict[str, list[str]] = {}
-    for prov in ("Google API", "OpenAI"):
+    for prov in all_providers:
         raw_list = raw_config.get(prov)
         if not isinstance(raw_list, list) or not raw_list:
             raw_list = DEFAULT_MODELS.get(prov, [])
         seen: set[str] = set()
         deduped: list[str] = []
         for m in raw_list:
-            canon = resolve_model_alias(m)
+            canon = resolve_model_alias(m) if prov == "Google API" else str(m or "").strip()
             if canon and canon not in seen:
                 seen.add(canon)
                 deduped.append(canon)
@@ -337,43 +379,64 @@ def get_default_model_for_task(
     active_model_keys: set[tuple[str, str]] = set()
     active_providers: set[str] = set()
     for item in key_data.get("keys", []):
-        if item.get("is_active") is not True:
+        if not isinstance(item, dict) or item.get("is_active") is not True:
             continue
         ks = item.get("key_string", "")
         if not ks or ks == "[GIẢI MÃ THẤT BẠI]" or is_encrypted(ks):
             continue
         prov = item.get("provider")
-        canon_model = resolve_model_alias(item.get("model"))
+        raw_m = item.get("model")
+        canon_model = resolve_model_alias(raw_m) if prov == "Google API" else str(raw_m or "").strip()
         if prov:
             active_providers.add(prov)
             if canon_model:
                 active_model_keys.add((prov, canon_model))
 
-    pref = (provider_preference or "").strip() or None
-    if pref in ("Google API", "OpenAI"):
-        chosen_provider = pref
-    elif "Google API" in active_providers or not active_providers:
-        chosen_provider = "Google API"
-    else:
-        chosen_provider = "OpenAI"
+    def _candidates_for_provider(prov: str) -> list[str]:
+        ordered: list[str] = []
+        for r_prov, r_model in routing_chain:
+            if r_prov == prov and r_model not in ordered:
+                ordered.append(r_model)
+        for p_model in tier_prefs.get(prov, []):
+            canon_p = resolve_model_alias(p_model) if prov == "Google API" else p_model
+            if canon_p and canon_p not in ordered:
+                ordered.append(canon_p)
+        return ordered
 
     def _pick_for_provider(prov: str) -> tuple[str, str]:
         config_models = normalized_config.get(prov, [])
         config_set = set(config_models)
-        candidates = tier_prefs.get(prov, [])
+        candidates = _candidates_for_provider(prov)
         for candidate in candidates:
             if candidate in config_set and (prov, candidate) in active_model_keys:
                 return (prov, candidate)
         first_in_config = next((c for c in candidates if c in config_set), None)
         if not first_in_config:
-            first_in_config = config_models[0] if config_models else candidates[0]
+            if config_models:
+                first_in_config = config_models[0]
+            elif candidates:
+                first_in_config = candidates[0]
+            else:
+                first_in_config = ""
         return (prov, first_in_config)
 
-    if chosen_provider in active_providers or pref is not None:
-        return _pick_for_provider(chosen_provider)
+    pref = (provider_preference or "").strip() or None
+    if pref and pref in normalized_config:
+        return _pick_for_provider(pref)
 
-    other_provider = "OpenAI" if chosen_provider == "Google API" else "Google API"
-    if other_provider in active_providers:
-        return _pick_for_provider(other_provider)
+    # 1. Exact routing chain order when an active key matches a configured model
+    for r_prov, r_model in routing_chain:
+        if r_model in normalized_config.get(r_prov, []) and (r_prov, r_model) in active_model_keys:
+            return (r_prov, r_model)
 
-    return _pick_for_provider(chosen_provider)
+    # 2. Primary provider (if active or no keys configured at all)
+    primary_prov = tier_cfg["primary"]["provider"] or "Google API"
+    if primary_prov in active_providers or not active_providers:
+        return _pick_for_provider(primary_prov)
+
+    # 3. Fallback to first active provider according to global_fallback_order
+    for fallback_prov in routing_cfg.get("global_fallback_order", all_providers) + all_providers:
+        if fallback_prov in active_providers:
+            return _pick_for_provider(fallback_prov)
+
+    return _pick_for_provider(primary_prov)

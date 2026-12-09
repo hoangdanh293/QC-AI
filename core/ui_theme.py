@@ -613,6 +613,97 @@ div[data-testid="stVerticalBlock"] > div[data-testid="element-container"] {
 .search-result-name { font-weight: 600; color: #0071e3; }
 .search-highlight { background: #fff3cd; border-radius: 3px; padding: 0 2px; }
 
+/* ─── Phase 3: Review-by-Exception, Collapsible Stepper, Routing & Budget Pills ─── */
+.qc-stepper-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 8px 4px;
+}
+.qc-step-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 980px;
+    font-size: 12.5px;
+    font-weight: 600;
+    border: 1px solid var(--apple-separator);
+    background: var(--apple-surface-2);
+    color: var(--apple-text-muted);
+}
+.qc-step-pill.is-done {
+    background: var(--apple-green-bg);
+    border-color: rgba(22, 163, 74, 0.28);
+    color: var(--apple-green);
+}
+.qc-step-pill.is-active {
+    background: var(--apple-blue-light);
+    border-color: rgba(0, 113, 227, 0.35);
+    color: var(--apple-blue);
+    box-shadow: var(--shadow-xs);
+}
+.qc-step-sep {
+    color: var(--apple-text-muted);
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.qc-exc-red {
+    background: var(--apple-red-bg);
+    color: var(--apple-red);
+    border: 1px solid rgba(220, 38, 38, 0.25);
+}
+.qc-exc-yellow {
+    background: var(--apple-orange-bg);
+    color: var(--apple-orange);
+    border: 1px solid rgba(217, 119, 6, 0.28);
+}
+.qc-exc-green {
+    background: var(--apple-green-bg);
+    color: var(--apple-green);
+    border: 1px solid rgba(22, 163, 74, 0.25);
+}
+
+.qc-routing-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--apple-surface);
+    color: var(--apple-text-secondary);
+    border: 1px solid var(--apple-separator-strong);
+    border-radius: 980px;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: var(--shadow-xs);
+    white-space: nowrap;
+}
+.qc-routing-pill-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--apple-blue);
+    display: inline-block;
+}
+
+.qc-budget-ok {
+    background: var(--apple-green-bg);
+    color: var(--apple-green);
+    border: 1px solid rgba(22, 163, 74, 0.25);
+}
+.qc-budget-warning {
+    background: var(--apple-orange-bg);
+    color: var(--apple-orange);
+    border: 1px solid rgba(217, 119, 6, 0.30);
+}
+.qc-budget-exceeded {
+    background: var(--apple-red-bg);
+    color: var(--apple-red);
+    border: 1px solid rgba(220, 38, 38, 0.30);
+}
+
 /* ─── Reduced Motion (Accessibility) ─── */
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
@@ -646,3 +737,82 @@ def render_kpi_card(label: str, value: str, sub: str = "") -> str:
         f"{sub_html}"
         f"</div>"
     )
+
+
+def classify_exception_bucket(status_code: str, eval_badge: str = "") -> str:
+    """Classify a comparison row into 'red', 'yellow', or 'green' review buckets."""
+    code = str(status_code or "").strip().lower()
+    badge = str(eval_badge or "").strip()
+    badge_low = badge.lower()
+
+    if code in ("coa_looser", "dd_only", "coa_only"):
+        return "red"
+    if code in ("coa_stricter", "diff_text", "manual"):
+        return "yellow"
+    if code == "equivalent":
+        return "green"
+
+    if any(tok in badge for tok in ("🔴", "🔵", "🟣")) or any(
+        kw in badge_low for kw in ("coa nới lỏng", "chỉ có dược điển", "chỉ có coa")
+    ):
+        return "red"
+    if any(tok in badge for tok in ("🟡", "🔍")) or any(
+        kw in badge_low for kw in ("coa nghiêm ngặt", "khác biệt", "nhập thủ công")
+    ):
+        return "yellow"
+    if "🟢" in badge or "tương đương" in badge_low:
+        return "green"
+
+    return "yellow"
+
+
+_PRESET_DISPLAY_LABELS = {
+    "balanced": "Cân bằng",
+    "economy": "Tiết kiệm",
+    "max_accuracy": "Chính xác tối đa",
+    "custom": "Tùy chỉnh",
+}
+
+
+def render_routing_session_badge(preset_name: str, session_tokens: int) -> str:
+    """Return HTML-escaped compact routing preset and session token status pill."""
+    raw_preset = str(preset_name or "balanced").strip().lower()
+    preset_label = _PRESET_DISPLAY_LABELS.get(raw_preset, str(preset_name or "balanced"))
+    try:
+        tok_int = max(0, int(session_tokens))
+    except Exception:
+        tok_int = 0
+    esc_preset = html.escape(preset_label, quote=True)
+    esc_tokens = html.escape(f"{tok_int:,}", quote=True)
+    return (
+        "<span class='qc-routing-pill'>"
+        "<span class='qc-routing-pill-dot'></span>"
+        f"<span>🧭 {esc_preset}</span>"
+        "<span>•</span>"
+        f"<span>🪙 {esc_tokens} tok</span>"
+        "</span>"
+    )
+
+
+def render_stepper_html(steps: list[tuple[str, str]], current_idx: int) -> str:
+    """Return HTML-escaped 4-step progress bar markup."""
+    parts = ["<div class='qc-stepper-bar'>"]
+    for idx, (num_label, title) in enumerate(steps):
+        if idx > 0:
+            parts.append("<span class='qc-step-sep'>›</span>")
+        if idx < current_idx:
+            cls = "is-done"
+            prefix = "✅"
+        elif idx == current_idx:
+            cls = "is-active"
+            prefix = "🔵"
+        else:
+            cls = "is-pending"
+            prefix = "⚪"
+        esc_num = html.escape(str(num_label), quote=True)
+        esc_title = html.escape(str(title), quote=True)
+        parts.append(
+            f"<span class='qc-step-pill {cls}'>{prefix} {esc_num}: {esc_title}</span>"
+        )
+    parts.append("</div>")
+    return "".join(parts)

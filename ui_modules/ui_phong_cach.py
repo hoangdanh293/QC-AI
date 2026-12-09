@@ -1,7 +1,7 @@
 import streamlit as st
+import html
 import json
 import os
-import time
 from datetime import datetime
 from core.doc_processor import invalidate_instruction_cache
 from core.key_manager import get_default_model_for_task
@@ -123,6 +123,11 @@ def render_tab_phong_cach():
     phong_cach = style_data.get("phong_cach_rut_ra", {})
     so_ho_so = style_data.get("so_ho_so_da_hoc", 0)
     ngay_cap_nhat = style_data.get("ngay_cap_nhat", "")
+
+    _pc_flash = st.session_state.pop("_phong_cach_flash", None)
+    if _pc_flash:
+        st.success(_pc_flash)
+        st.toast(_pc_flash)
 
     if so_ho_so > 0:
         st.success(f"✅ **Đã học từ {so_ho_so} hồ sơ mẫu** | Cập nhật lần cuối: {ngay_cap_nhat}")
@@ -247,8 +252,9 @@ def render_tab_phong_cach():
                 }
             }
             save_json_safe(PERSONAL_STYLE_FILE, new_style)
-            st.success("✅ Đã lưu phong cách thành công! AI sẽ áp dụng ngay trong lần tạo hồ sơ tiếp theo.")
-            time.sleep(1)
+            msg = "✅ Đã lưu phong cách thành công! AI sẽ áp dụng ngay trong lần tạo hồ sơ tiếp theo."
+            st.session_state["_phong_cach_flash"] = msg
+            st.toast(msg)
             st.rerun()
 
 
@@ -393,11 +399,12 @@ Trả về DUY NHẤT JSON object trên, không giải thích."""
                 }
             }
             save_json_safe(PERSONAL_STYLE_FILE, new_style)
-            st.success(
+            msg = (
                 f"✅ AI đã phân tích xong **{len(entries)} hồ sơ** ({tong_chi_tieu} chỉ tiêu) và cập nhật phong cách!\n"
                 f"Gồm {len(analyzed.get('quy_tac_viet_lach', []))} quy tắc viết lách."
             )
-            time.sleep(1)
+            st.session_state["_phong_cach_flash"] = msg
+            st.toast(f"✅ AI đã phân tích xong {len(entries)} hồ sơ!")
             st.rerun()
         except Exception as e:
             st.error(f"❌ Lỗi phân tích: {str(e)}")
@@ -690,9 +697,11 @@ Tiêu chí đánh giá:
 
             # Hiển thị kết quả
             color = "#22c55e" if diem >= 8 else ("#f59e0b" if diem >= 6 else "#ef4444")
+            esc_diem = html.escape(str(diem), quote=True)
+            esc_nhan_xet = html.escape(str(nhan_xet or ""), quote=True)
             st.markdown(
                 f"<div style='background:{color}22;border-left:4px solid {color};padding:12px;border-radius:8px;'>"
-                f"<b>⭐ Điểm chất lượng: {diem}/10</b><br>{nhan_xet}</div>",
+                f"<b>⭐ Điểm chất lượng: {esc_diem}/10</b><br>{esc_nhan_xet}</div>",
                 unsafe_allow_html=True
             )
 
@@ -725,6 +734,11 @@ Tiêu chí đánh giá:
 def render_tab_ho_so_mau():
     lib_data = load_json_safe(STYLE_LIB_FILE, {"_meta": {}})
     entries = {k: v for k, v in lib_data.items() if k != "_meta" and isinstance(v, dict)}
+
+    _hsm_flash = st.session_state.pop("_ho_so_mau_flash", None)
+    if _hsm_flash:
+        st.success(_hsm_flash)
+        st.toast(_hsm_flash)
 
     st.markdown(f"#### 📦 Thư Viện Hồ Sơ Mẫu ({len(entries)} hồ sơ)")
     st.caption("Upload hồ sơ Word đã hoàn chỉnh HOẶC lưu trực tiếp từ kết quả hệ thống. AI học phong cách từ các hồ sơ này.")
@@ -973,8 +987,9 @@ def render_tab_ho_so_mau():
                             filtered_vi_du = [r for r in updated_vi_du if r.get("ten_chi_tieu").strip() and r.get("noi_dung_mau").strip()]
                             lib_data[entry_id]["vi_du_chi_tiet"] = filtered_vi_du
                             save_json_safe(STYLE_LIB_FILE, lib_data)
-                            st.success(f"✅ Đã cập nhật thành công {len(filtered_vi_du)} chỉ tiêu của '{ten_nl}'!")
-                            time.sleep(0.5)
+                            msg = f"✅ Đã cập nhật thành công {len(filtered_vi_du)} chỉ tiêu của '{ten_nl}'!"
+                            st.session_state["_ho_so_mau_flash"] = msg
+                            st.toast(msg)
                             st.rerun()
 
                     else:
@@ -1008,8 +1023,9 @@ def render_tab_ho_so_mau():
                         if st.button("🗑 Xóa khỏi thư viện", key=f"del_ho_so_{entry_id}"):
                             del lib_data[entry_id]
                             save_json_safe(STYLE_LIB_FILE, lib_data)
-                            st.success(f"✅ Đã xóa hồ sơ '{ten_nl}'")
-                            time.sleep(0.5)
+                            msg = f"✅ Đã xóa hồ sơ '{ten_nl}'"
+                            st.session_state["_ho_so_mau_flash"] = msg
+                            st.toast(msg)
                             st.rerun()
 
 
@@ -1049,8 +1065,9 @@ def _save_new_ho_so_mau(ten_nl, loai_tl, mo_ta, la_mau_vang, noi_dung, vi_du_chi
     if "vi_du_upload_rows" in st.session_state:
         st.session_state.vi_du_upload_rows = [{"ten_chi_tieu": "", "noi_dung_mau": ""}]
 
-    st.success(f"✅ Đã lưu hồ sơ mẫu **'{ten_nl}'** vào thư viện! ({len(noi_dung):,} ký tự, {len(vi_du_chi_tiet)} chỉ tiêu mẫu)")
-    time.sleep(1)
+    msg = f"✅ Đã lưu hồ sơ mẫu **'{ten_nl}'** vào thư viện! ({len(noi_dung):,} ký tự, {len(vi_du_chi_tiet)} chỉ tiêu mẫu)"
+    st.session_state["_ho_so_mau_flash"] = msg
+    st.toast(f"✅ Đã lưu hồ sơ mẫu '{ten_nl}'!")
     st.rerun()
 
 

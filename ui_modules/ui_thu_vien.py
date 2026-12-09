@@ -1,7 +1,6 @@
 import streamlit as st
 import json
 import os
-import time
 from core.custom_components import _drag_drop_reorder
 from core.doc_processor import invalidate_instruction_cache
 from core.key_manager import get_default_model_for_task
@@ -82,6 +81,11 @@ def render_thu_vien():
     # TAB 1: TRA CỨU, CHỈNH SỬA, XÓA & SẮP XẾP
     # ==========================================
     with tab1:
+        _tv_flash = st.session_state.pop("_thu_vien_flash", None)
+        if _tv_flash:
+            st.success(_tv_flash)
+            st.toast(_tv_flash)
+
         editing_id = st.session_state.get("editing_method_id")
         
         if editing_id and editing_id in lib_data:
@@ -195,8 +199,9 @@ def render_thu_vien():
                                 del st.session_state[skey]
                                 
                         st.session_state.editing_method_id = None
-                        st.success(f"✅ Đã cập nhật thành công!")
-                        time.sleep(1)
+                        msg = "✅ Đã cập nhật thành công!"
+                        st.session_state["_thu_vien_flash"] = msg
+                        st.toast(msg)
                         st.rerun()
         else:
             st.markdown("#### Danh sách các phương pháp trong hệ thống")
@@ -244,8 +249,9 @@ def render_thu_vien():
                         if act_id in lib_data:
                             del lib_data[act_id]
                             save_method_lib(lib_data)
-                            st.success(f"✅ Đã xóa thành công phương pháp '{act_id}' khỏi Thư viện!")
-                            time.sleep(1)
+                            msg = f"✅ Đã xóa thành công phương pháp '{act_id}' khỏi Thư viện!"
+                            st.session_state["_thu_vien_flash"] = msg
+                            st.toast(msg)
                             st.rerun()
                             
                 elif isinstance(new_order, list) and not is_searching:

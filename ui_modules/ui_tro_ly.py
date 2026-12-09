@@ -5,6 +5,9 @@ import re
 import streamlit as st
 from core.ai_handler import call_ai_engine_stream, clean_translation_prefix
 from core.key_manager import get_default_model_for_task
+from core.model_routing import load_routing_config
+from core.token_tracker import get_session_token_total
+from core.ui_theme import render_routing_session_badge
 
 # ─── Đường dẫn thư viện ───────────────────────────────────────────────────────
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -696,6 +699,12 @@ def _render_assistant_fragment() -> None:
             "<div style='border-bottom:1px solid rgba(0,0,0,0.05);margin:6px 0 8px;'></div>",
             unsafe_allow_html=True
         )
+        try:
+            _tl_preset = load_routing_config().get("preset", "balanced")
+        except Exception:
+            _tl_preset = "balanced"
+        _tl_badge = render_routing_session_badge(_tl_preset, get_session_token_total())
+        st.markdown(f"<div style='margin-bottom:6px;'>{_tl_badge}</div>", unsafe_allow_html=True)
 
         # ── Vùng chat ─────────────────────────────────────────────────────────
         chat_container = st.container(height=chat_height)
@@ -774,6 +783,7 @@ def _render_assistant_fragment() -> None:
                             provider=_ast_p,
                             model=_ast_m,
                             temperature=0.1,
+                            task_tier="fast",
                         )
                         full_response = resp_placeholder.write_stream(stream_gen)
                         cleaned_response = clean_translation_prefix(str(full_response).strip())

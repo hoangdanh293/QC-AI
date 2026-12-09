@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Comprehensive 10-Criteria Evaluation Suite for QC AI CPC1HN.
-Compares models (gemini-3.1-pro vs gemini-3.8-flash) on:
+Compares approved Phase 3 models on:
   - Test/Potassium Sorbate.pdf (USP-NF Monograph)
   - Test/COA Potassium Sorbate.pdf (Manufacturer COA)
 Outputs:
@@ -10,6 +10,7 @@ Outputs:
   - Test/eval_output/BAO_CAO_DANH_GIA_DICH_THUAT.md
   - Test/eval_output/BAO_CAO_DANH_GIA_DICH_THUAT.html
 """
+import argparse
 import concurrent.futures
 import datetime
 import html as html_lib
@@ -20,13 +21,10 @@ import re
 import sys
 import time
 
-if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf_8"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
-
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
-os.chdir(ROOT)
+BASE_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(BASE_TEST_DIR)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 import docx
 import fitz
@@ -45,13 +43,25 @@ from core.key_manager import load_api_keys
 from core.word_exporter import node_4_generate_word
 from ui_modules.ui_tcnl import _normalize_name
 
-MODELS_TO_TEST = ["gemini-3.1-pro", "gemini-3.8-flash"]
-JUDGE_MODEL = "gemini-3.1-pro"
+MODELS_TO_TEST = [
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+]
+JUDGE_MODEL = "gemini-4-neon"
 
-USP_PATH = os.path.join(ROOT, "Test", "Potassium Sorbate.pdf")
-COA_PATH = os.path.join(ROOT, "Test", "COA Potassium Sorbate.pdf")
+USP_PATH = os.path.join(BASE_TEST_DIR, "Potassium Sorbate.pdf")
+COA_PATH = os.path.join(BASE_TEST_DIR, "COA Potassium Sorbate.pdf")
 TEMPLATE_TCNL = os.path.join(ROOT, "Template_Form_TCNL.docx")
-OUTPUT_DIR = os.path.join(ROOT, "Test", "eval_output")
+OUTPUT_DIR = os.path.join(BASE_TEST_DIR, "eval_output")
+
+
+def _configure_utf8_stdio() -> None:
+    if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf_8"):
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+
 
 # Ground truth for Potassium Sorbate (USP-NF + COA)
 GROUND_TRUTH = {
@@ -82,7 +92,7 @@ GROUND_TRUTH = {
     "dinh_luong": {
         "label": "Định lượng (Assay)",
         "name_kws": ["dinh luong", "assay", "content", "ham luong"],
-        "limit_kws": ["98.0", "101.0", "98,0", "101,0", "%"],
+        "limit_kws": ["98.0", "101.0", "102.0", "98,0", "101,0", "102,0", "%"],
         "required": True,
     },
     "aldehyd": {
@@ -133,7 +143,10 @@ class MockFile:
 
 def extract_pdf_text(path: str) -> str:
     doc = fitz.open(path)
-    return "\n".join(page.get_text("text") for page in doc)
+    try:
+        return "\n".join(page.get_text("text") for page in doc)
+    finally:
+        doc.close()
 
 
 def inspect_docx_output(docx_path: str, expected_criteria_count: int, monograph_name: str) -> dict:
@@ -151,7 +164,6 @@ def inspect_docx_output(docx_path: str, expected_criteria_count: int, monograph_
         kw in joined.lower() for kw in ["potassium sorbate", "kali sorbat", monograph_name.lower()[:10]]
     )
 
-    # Find the main criteria table (table with >= expected_criteria_count rows and >= 3 cols)
     best_table_rows = 0
     non_empty_method_cells = 0
     for tbl in doc.tables:
@@ -192,7 +204,6 @@ def deterministic_score(
     docx_check: dict,
     meta_scan: dict,
 ) -> dict:
-    # Criterion 2: Criteria recognition (Recall & Precision on required items)
     all_scanned = usp_criteria + coa_criteria
     matched_gt = 0
     required_total = 0
@@ -200,7 +211,7 @@ def deterministic_score(
     limit_matched = 0
     detail_rows = []
 
-    for gt_key, gt in GROUND_TRUTH.items():
+    for _gt_key, gt in GROUND_TRUTH.items():
         if gt["required"]:
             required_total += 1
         found_item = None
@@ -240,7 +251,6 @@ def deterministic_score(
     c2_score = round((required_matched / max(1, required_total)) * 8.0 + (matched_gt / len(GROUND_TRUTH)) * 2.0, 2)
     c4_score = round((limit_matched / max(1, matched_gt)) * 10.0, 2)
 
-    # Criterion 3: Semantic reconciliation (same criteria grouped across USP & COA)
     if isinstance(recon_result, list):
         merged_list = recon_result
     elif isinstance(recon_result, dict):
@@ -249,7 +259,7 @@ def deterministic_score(
         merged_list = []
 
     grouped_both = 0
-    for _, kws in EXPECTED_RECON_PAIRS:
+    for _pair_id, kws in EXPECTED_RECON_PAIRS:
         for row in merged_list:
             if not isinstance(row, dict):
                 continue
@@ -259,7 +269,7 @@ def deterministic_score(
                 or row.get("name", "")
             )
             if any(kw in nm for kw in kws):
-                sources = row.get("sources") or row.get("nguon") or row.get("chi_tiet_nguon") or {}
+                sources = row.get("sources") or row.get("nguon") or row.get("chi_tiet_nguon") or row.get("gia_tri_theo_nguon") or {}
                 has_two = (isinstance(sources, (dict, list)) and len(sources) >= 2) or (
                     bool(row.get("gioi_han_usp") or row.get("gioi_han")) and bool(row.get("gioi_han_coa") or row.get("so_sanh"))
                 )
@@ -268,7 +278,6 @@ def deterministic_score(
                 break
     c3_score = round((grouped_both / len(EXPECTED_RECON_PAIRS)) * 10.0, 2) if merged_list else 5.0
 
-    # Criterion 1: Content extraction completeness (methods non-empty + metadata scan)
     non_empty_methods = sum(1 for v in methods_result.values() if isinstance(v, str) and len(v.strip()) > 30)
     method_ratio = non_empty_methods / max(1, len(usp_criteria))
     meta_ok = 1.0 if (isinstance(meta_scan, dict) and len(meta_scan) >= 2) else 0.5
@@ -294,35 +303,36 @@ def llm_judge_model(
     coa_text: str,
     usp_criteria: list,
     coa_criteria: list,
-    recon_result: dict,
+    recon_result: list | dict,
     methods_result: dict,
     google_keys: list[str],
 ) -> dict:
-    """Use AI-as-a-Judge to score all 10 criteria with concrete evidence and improvement notes."""
-    sample_methods = {}
-    for k, v in list(methods_result.items())[:8]:
-        sample_methods[k] = v[:1500] if isinstance(v, str) else str(v)[:1500]
+    """Use AI-as-a-Judge on 100% of full monograph, COA, criteria, reconciliation, and methods text."""
+    full_methods = {
+        k: (v if isinstance(v, str) else str(v))
+        for k, v in methods_result.items()
+    }
 
     prompt = f"""Bạn là Chuyên gia Đảm bảo Chất lượng Dược phẩm (QA/QC) và Kỹ sư AI.
 Hãy đánh giá kết quả đầu ra của mô hình `{model_name}` trên cặp tài liệu gốc Potassium Sorbate (USP-NF & COA) theo đúng 10 tiêu chí bên dưới.
 
-=== TEXT GỐC USP-NF (trích) ===
-{usp_text[:6500]}
+=== TEXT GỐC USP-NF (ĐẦY ĐỦ) ===
+{usp_text}
 
-=== TEXT GỐC COA (trích) ===
-{coa_text[:3000]}
+=== TEXT GỐC COA (ĐẦY ĐỦ) ===
+{coa_text}
 
 === KẾT QUẢ BÓC TÁCH USP ({len(usp_criteria)} chỉ tiêu) ===
-{json.dumps(usp_criteria, ensure_ascii=False, indent=2)[:4000]}
+{json.dumps(usp_criteria, ensure_ascii=False, indent=2)}
 
 === KẾT QUẢ BÓC TÁCH COA ({len(coa_criteria)} chỉ tiêu) ===
-{json.dumps(coa_criteria, ensure_ascii=False, indent=2)[:2500]}
+{json.dumps(coa_criteria, ensure_ascii=False, indent=2)}
 
 === KẾT QUẢ ĐỐI CHIẾU & GỘP CHỈ TIÊU ===
-{json.dumps(recon_result, ensure_ascii=False, indent=2)[:3000]}
+{json.dumps(recon_result, ensure_ascii=False, indent=2)}
 
 === KẾT QUẢ DỊCH PHƯƠNG PHÁP (SOP) ===
-{json.dumps(sample_methods, ensure_ascii=False, indent=2)[:7000]}
+{json.dumps(full_methods, ensure_ascii=False, indent=2)}
 
 Hãy trả về JSON chuẩn (chỉ trả về JSON, không markdown thừa) với cấu trúc sau:
 {{
@@ -354,7 +364,12 @@ Hãy trả về JSON chuẩn (chỉ trả về JSON, không markdown thừa) v�
     )
     parsed = safe_json_loads(raw)
     if not isinstance(parsed, dict) or "scores" not in parsed:
-        return {"scores": {}, "strengths": [], "weaknesses": [f"Judge parse error: {str(raw)[:200]}"], "upgrade_recommendations": []}
+        return {
+            "scores": {},
+            "strengths": [],
+            "weaknesses": [f"Judge parse error: {str(raw)[:200]}"],
+            "upgrade_recommendations": [],
+        }
     return parsed
 
 
@@ -426,7 +441,6 @@ def run_for_model(model_name: str, google_keys: list[str], usp_data: list, coa_d
     timings["methods_s"] = round(time.perf_counter() - t0, 2)
     print(f"  [Node 3] Sinh phương pháp xong: {len(methods_result)} mục ({timings['methods_s']}s)")
 
-    # HSKN metadata scan check
     t0 = time.perf_counter()
     try:
         meta_scan = node_phase_1_scan_metadata([MockFile(USP_PATH)], "Google API", model_name, google_keys, None) or {}
@@ -435,7 +449,6 @@ def run_for_model(model_name: str, google_keys: list[str], usp_data: list, coa_d
         meta_scan = {}
     timings["hskn_meta_s"] = round(time.perf_counter() - t0, 2)
 
-    # Export Word (.docx) via Template_Form_TCNL.docx
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     final_json = {}
     for i in range(50):
@@ -453,24 +466,26 @@ def run_for_model(model_name: str, google_keys: list[str], usp_data: list, coa_d
             final_json[f"tcnl_yc_{idx}"] = "XOA_HANG"
             final_json[f"tcnl_pp_{idx}"] = "XOA_HANG"
 
-    final_json.update({
-        "ten_thuong_mai": "Potassium Sorbate",
-        "ten_nguyen_lieu": monograph_name or "Potassium Sorbate",
-        "nha_san_xuat": "Test Manufacturer",
-        "ma_hang": f"TEST-{model_name}",
-        "tieu_chuan": "USP-NF / TCCS",
-        "soan_thao": "QA Evaluation",
-        "kiem_tra": "",
-        "phe_duyet": "",
-        "ngay_soan_thao": datetime.date.today().strftime("%d/%m/%Y"),
-        "ngay_hieu_luc": "",
-        "han_ra_soat": "",
-        "ngay_sua": "",
-        "noi_dung_sua_doi": "",
-        "ly_do_sua_doi": "",
-        "lan_bh": "01",
-        "bao_quan": "Bảo quản trong bao bì kín, nơi khô mát, tránh ánh sáng.",
-    })
+    final_json.update(
+        {
+            "ten_thuong_mai": "Potassium Sorbate",
+            "ten_nguyen_lieu": monograph_name or "Potassium Sorbate",
+            "nha_san_xuat": "Test Manufacturer",
+            "ma_hang": f"TEST-{model_name}",
+            "tieu_chuan": "USP-NF / TCCS",
+            "soan_thao": "QA Evaluation",
+            "kiem_tra": "",
+            "phe_duyet": "",
+            "ngay_soan_thao": datetime.date.today().strftime("%d/%m/%Y"),
+            "ngay_hieu_luc": "",
+            "han_ra_soat": "",
+            "ngay_sua": "",
+            "noi_dung_sua_doi": "",
+            "ly_do_sua_doi": "",
+            "lan_bh": "01",
+            "bao_quan": "Bảo quản trong bao bì kín, nơi khô mát, tránh ánh sáng.",
+        }
+    )
 
     docx_filename = f"TCNL_Potassium_Sorbate_{model_name.replace('/', '_')}.docx"
     docx_path = os.path.join(OUTPUT_DIR, docx_filename)
@@ -555,14 +570,16 @@ def build_reports(results: list[dict]) -> None:
     md.extend([avg_row, time_row, ""])
 
     for r in results:
-        md.extend([
-            f"## 2. Chi Tiết Đánh Giá: `{r['model']}`",
-            f"- **Tên chuyên luận nhận diện:** `{r['monograph_name']}`",
-            f"- **Số chỉ tiêu bóc tách:** USP={r['deterministic']['total_usp_criteria']} | COA={r['deterministic']['total_coa_criteria']} | Hợp nhất={r['deterministic']['merged_count']}",
-            f"- **File Word xuất thử:** `{os.path.basename(r['docx_path'])}` (Tag sót: `{len(r['docx_check']['leftover_tags'])}`, Hàng bảng: `{r['docx_check']['best_table_rows']}`)",
-            "",
-            "### Nhận xét từng tiêu chí (AI-as-a-Judge)",
-        ])
+        md.extend(
+            [
+                f"## 2. Chi Tiết Đánh Giá: `{r['model']}`",
+                f"- **Tên chuyên luận nhận diện:** `{r['monograph_name']}`",
+                f"- **Số chỉ tiêu bóc tách:** USP={r['deterministic']['total_usp_criteria']} | COA={r['deterministic']['total_coa_criteria']} | Hợp nhất={r['deterministic']['merged_count']}",
+                f"- **File Word xuất thử:** `{os.path.basename(r['docx_path'])}` (Tag sót: `{len(r['docx_check']['leftover_tags'])}`, Hàng bảng: `{r['docx_check']['best_table_rows']}`)",
+                "",
+                "### Nhận xét từng tiêu chí (AI-as-a-Judge)",
+            ]
+        )
         for j_key, label, _ in criteria_labels:
             item = r["judge"].get("scores", {}).get(j_key, {})
             md.append(f"- **{label}** ({item.get('score', '—')}/10): {item.get('reason', '—')}")
@@ -585,7 +602,6 @@ def build_reports(results: list[dict]) -> None:
     with open(md_path, "w", encoding="utf-8") as f:
         f.write(md_text)
 
-    # Simple clean HTML report
     html_rows = ""
     for j_key, label, det_key in criteria_labels:
         tds = ""
@@ -623,7 +639,22 @@ h1,h2{{color:#0071e3}}
 
 
 def main() -> None:
-    keys = [k["key_string"] for k in load_api_keys().get("keys", []) if k.get("is_active") and k.get("provider") == "Google API"]
+    _configure_utf8_stdio()
+    parser = argparse.ArgumentParser(description="Evaluate 10 QC translation & extraction criteria")
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        choices=list(MODELS_TO_TEST),
+        default=list(MODELS_TO_TEST),
+        help="Subset or full list of approved models to evaluate",
+    )
+    args = parser.parse_args()
+
+    keys = [
+        k["key_string"]
+        for k in load_api_keys().get("keys", [])
+        if k.get("is_active") and k.get("provider") == "Google API" and k.get("key_string")
+    ]
     if not keys:
         raise RuntimeError("Không tìm thấy Google API key đang hoạt động trong api_key.json")
 
@@ -634,7 +665,7 @@ def main() -> None:
 
     results = []
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    for model_name in MODELS_TO_TEST:
+    for model_name in args.models:
         res = run_for_model(model_name, keys, usp_data, coa_data, usp_text, coa_text)
         results.append(res)
         partial_path = os.path.join(OUTPUT_DIR, f"partial_{model_name.replace('/', '_')}.json")
