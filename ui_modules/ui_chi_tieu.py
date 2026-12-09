@@ -4,6 +4,7 @@ import os
 import time
 import streamlit.components.v1 as components
 from core.doc_processor import invalidate_instruction_cache
+from core.key_manager import get_default_model_for_task
 
 _parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _component_dir = os.path.join(_parent_dir, "core", "drag_drop_component")
@@ -53,7 +54,8 @@ def callback_suggest_dich_edit(editing_id):
         try:
             from core.ai_handler import call_ai_engine
             prompt = f"Đề xuất một ghi chú dịch thuật / từ điển bắt buộc bằng tiếng Việt cho chỉ tiêu '{ten_val}'. Ví dụ: \"Loss on drying\" BẮT BUỘC dịch là \"Mất khối lượng do làm khô\". Đưa ra câu ngắn gọn, súc tích."
-            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược.", prompt, "Google API", "gemma-4-31b-it")
+            _p, _m = get_default_model_for_task("fast")
+            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược.", prompt, _p, _m)
             st.session_state[f"edit_dich_val_{editing_id}"] = suggestion.strip().replace('"', '')
         except Exception as e:
             st.session_state[f"edit_chi_tieu_error_{editing_id}"] = f"Lỗi gọi AI: {str(e)}"
@@ -66,7 +68,8 @@ def callback_suggest_lenh_edit(editing_id):
         try:
             from core.ai_handler import call_ai_engine
             prompt = f"Viết một prompt lệnh AI bằng tiếng Việt ngắn gọn, xúc tích để yêu cầu mô hình bóc tách chỉ tiêu '{ten_val}' (mã '{editing_id}'). Yêu cầu mô hình copy nguyên văn quy trình chi tiết, thông số và cách thực hiện. Trả về trực tiếp prompt, không chứa lời dẫn."
-            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược.", prompt, "Google API", "gemma-4-31b-it")
+            _p, _m = get_default_model_for_task("fast")
+            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược.", prompt, _p, _m)
             st.session_state[f"edit_lenh_val_{editing_id}"] = suggestion.strip()
         except Exception as e:
             st.session_state[f"edit_chi_tieu_error_{editing_id}"] = f"Lỗi gọi AI: {str(e)}"
@@ -79,7 +82,8 @@ def callback_suggest_rules_edit(editing_id):
         try:
             from core.ai_handler import call_ai_engine
             prompt = f"Hãy đề xuất hướng dẫn Dạy AI (định nghĩa tag là gì, vai trò thế nào) và quy tắc xử lý ngữ cảnh ngắn gọn cho chỉ tiêu/định nghĩa '{ten_val}' khi bóc tách từ các nguồn: COA (nếu có giới hạn số), Dược điển (nếu có sắc ký), MOA (thao tác). Trả về định dạng JSON 4 trường: Training, COA, Duoc_dien, MOA."
-            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược. Trả về JSON 4 trường: Training, COA, Duoc_dien, MOA.", prompt, "Google API", "gemma-4-31b-it", is_json=True)
+            _p, _m = get_default_model_for_task("fast")
+            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược. Trả về JSON 4 trường: Training, COA, Duoc_dien, MOA.", prompt, _p, _m, is_json=True)
             import json
             rules_json = json.loads(suggestion)
             st.session_state[f"edit_training_val_{editing_id}"] = rules_json.get("Training", "")
@@ -97,7 +101,8 @@ def callback_suggest_dich_add():
         try:
             from core.ai_handler import call_ai_engine
             prompt = f"Đề xuất một ghi chú dịch thuật / từ điển bắt buộc bằng tiếng Việt cho chỉ tiêu '{ten_val}'. Ví dụ: \"Loss on drying\" BẮT BUỘC dịch là \"Mất khối lượng do làm khô\". Đưa ra câu ngắn gọn, súc tích."
-            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược.", prompt, "Google API", "gemma-4-31b-it")
+            _p, _m = get_default_model_for_task("fast")
+            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược.", prompt, _p, _m)
             st.session_state["add_dich_val"] = suggestion.strip().replace('"', '')
         except Exception as e:
             st.session_state["add_chi_tieu_error"] = f"Lỗi gọi AI: {str(e)}"
@@ -110,7 +115,8 @@ def callback_suggest_lenh_add():
         try:
             from core.ai_handler import call_ai_engine
             prompt = f"Viết một prompt lệnh AI bằng tiếng Việt ngắn gọn, xúc tích để yêu cầu mô hình bóc tách chỉ tiêu '{ten_val}'. Yêu cầu mô hình copy nguyên văn quy trình chi tiết, thông số và cách thực hiện. Trả về trực tiếp prompt, không chứa lời dẫn."
-            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược.", prompt, "Google API", "gemma-4-31b-it")
+            _p, _m = get_default_model_for_task("fast")
+            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược.", prompt, _p, _m)
             st.session_state["add_lenh_val"] = suggestion.strip()
         except Exception as e:
             st.session_state["add_chi_tieu_error"] = f"Lỗi gọi AI: {str(e)}"
@@ -123,7 +129,8 @@ def callback_suggest_rules_add():
         try:
             from core.ai_handler import call_ai_engine
             prompt = f"Hãy đề xuất hướng dẫn Dạy AI (định nghĩa tag là gì, vai trò thế nào) và quy tắc xử lý ngữ cảnh ngắn gọn cho chỉ tiêu/định nghĩa '{ten_val}' khi bóc tách từ các nguồn: COA (nếu có giới hạn số), Dược điển (nếu có sắc ký), MOA (thao tác). Trả về định dạng JSON 4 trường: Training, COA, Duoc_dien, MOA."
-            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược. Trả về JSON 4 trường: Training, COA, Duoc_dien, MOA.", prompt, "Google API", "gemma-4-31b-it", is_json=True)
+            _p, _m = get_default_model_for_task("fast")
+            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược. Trả về JSON 4 trường: Training, COA, Duoc_dien, MOA.", prompt, _p, _m, is_json=True)
             import json
             rules_json = json.loads(suggestion)
             st.session_state["add_training_val"] = rules_json.get("Training", "")
@@ -141,7 +148,8 @@ def callback_suggest_examples_edit(editing_id):
         try:
             from core.ai_handler import call_ai_engine
             prompt = f"Đề xuất 3 cặp ví dụ Few-Shot (Văn bản gốc bằng tiếng Anh/Việt & Kết quả mong muốn dạng song ngữ Việt-Anh chốt) để dạy AI cách bóc tách chỉ tiêu/định nghĩa '{ten_val}' (mã '{editing_id}'). Trả về định dạng JSON array chứa các đối tượng có 2 trường: van_ban_goc, ket_qua_mong_muon."
-            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT một JSON array.", prompt, "Google API", "gemma-4-31b-it", is_json=True)
+            _p, _m = get_default_model_for_task("fast")
+            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT một JSON array.", prompt, _p, _m, is_json=True)
             import json
             examples_json = json.loads(suggestion)
             if isinstance(examples_json, list):
@@ -157,7 +165,8 @@ def callback_suggest_examples_add():
         try:
             from core.ai_handler import call_ai_engine
             prompt = f"Đề xuất 3 cặp ví dụ Few-Shot (Văn bản gốc bằng tiếng Anh/Việt & Kết quả mong muốn dạng song ngữ Việt-Anh chốt) để dạy AI cách bóc tách chỉ tiêu/định nghĩa '{ten_val}'. Trả về định dạng JSON array chứa các đối tượng có 2 trường: van_ban_goc, ket_qua_mong_muon."
-            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT một JSON array.", prompt, "Google API", "gemma-4-31b-it", is_json=True)
+            _p, _m = get_default_model_for_task("fast")
+            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT một JSON array.", prompt, _p, _m, is_json=True)
             import json
             examples_json = json.loads(suggestion)
             if isinstance(examples_json, list):
@@ -371,7 +380,8 @@ def render_chi_tieu():
                                 if not k_qua or '/' not in k_qua:
                                     try:
                                         context_type = "sop" if len(v_goc) > 50 or "\n" in v_goc or "." in v_goc else "limit"
-                                        translated = translate_text_to_bilingual(v_goc, "Google API", "gemma-4-31b-it", context_type=context_type)
+                                        _p, _m = get_default_model_for_task("fast")
+                                        translated = translate_text_to_bilingual(v_goc, _p, _m, context_type=context_type)
                                         k_qua = translated
                                     except Exception as e:
                                         st.error(f"Lỗi khi dịch dòng '{v_goc}': {e}")
@@ -641,7 +651,8 @@ def render_chi_tieu():
                             if not k_qua or '/' not in k_qua:
                                 try:
                                     context_type = "sop" if len(v_goc) > 50 or "\n" in v_goc or "." in v_goc else "limit"
-                                    translated = translate_text_to_bilingual(v_goc, "Google API", "gemma-4-31b-it", context_type=context_type)
+                                    _p, _m = get_default_model_for_task("fast")
+                                    translated = translate_text_to_bilingual(v_goc, _p, _m, context_type=context_type)
                                     k_qua = translated
                                 except Exception as e:
                                     st.error(f"Lỗi khi dịch dòng '{v_goc}': {e}")

@@ -4,6 +4,7 @@ import os
 import time
 from datetime import datetime
 from core.doc_processor import invalidate_instruction_cache
+from core.key_manager import get_default_model_for_task
 
 STYLE_LIB_FILE = "style_examples_library.json"
 PERSONAL_STYLE_FILE = "personal_style.json"
@@ -325,12 +326,13 @@ Hãy phân tích KỸ LƯỠNG và rút ra phong cách trình bày chuyên nghi�
 
 Trả về DUY NHẤT JSON object trên, không giải thích."""
 
+            _rs_p, _rs_m = get_default_model_for_task("reasoning")
             result = call_ai_engine(
                 "Bạn là chuyên gia QA/QC Dược phẩm với 10 năm kinh nghiệm viết và phê duyệt hồ sơ kiểm nghiệm. "
                 "Hãy phân tích chính xác và chi tiết phong cách từ các ví dụ thực tế được cung cấp.",
                 prompt,
-                "Google API",
-                "gemma-4-31b-it",
+                _rs_p,
+                _rs_m,
                 is_json=True,
                 temperature=0.0
             )
@@ -524,6 +526,7 @@ def _ai_extract_all_criteria(noi_dung_text: str, ten_nl: str):
         pass
 
     # Chuẩn bị tasks song song
+    _ext_p, _ext_m = get_default_model_for_task("extraction")
     tasks = [
         {
             "index": i,
@@ -534,8 +537,8 @@ def _ai_extract_all_criteria(noi_dung_text: str, ten_nl: str):
                 tong_chunk=tong_chunk,
                 noi_dung=chunk
             ),
-            "provider": "Google API",
-            "model": "gemma-4-31b-it",
+            "provider": _ext_p,
+            "model": _ext_m,
             "is_json": True,
             "temperature": 0.0
         }
@@ -556,8 +559,8 @@ def _ai_extract_all_criteria(noi_dung_text: str, ten_nl: str):
                 retry_result = call_ai_engine(
                     SYSTEM_PROMPT_EXTRACT,
                     tasks[err_idx]["user_content"],
-                    "Google API",
-                    "gemma-4-31b-it",
+                    _ext_p,
+                    _ext_m,
                     is_json=True,
                     temperature=0.0
                 )
@@ -646,11 +649,12 @@ Tiêu chí đánh giá:
 
     with st.spinner("🔍 AI đang đánh giá chất lượng bóc tách..."):
         try:
+            _qa_p, _qa_m = get_default_model_for_task("reasoning")
             result = call_ai_engine(
                 "Bạn là chuyên gia QA/QC kiểm tra chất lượng hồ sơ kiểm nghiệm. Trả về DUY NHẤT JSON object.",
                 prompt,
-                "Google API",
-                "gemma-4-31b-it",
+                _qa_p,
+                _qa_m,
                 is_json=True,
                 temperature=0.0
             )

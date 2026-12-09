@@ -9,6 +9,25 @@ def is_port_in_use(port):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         return s.connect_ex(('127.0.0.1', port)) == 0
 
+
+def build_streamlit_cmd(script_path: str, port: int, address: str | None = None) -> list[str]:
+    bind_addr = (
+        address if address is not None else os.environ.get("QC_AI_BIND_ADDRESS", "127.0.0.1")
+    ).strip() or "127.0.0.1"
+    return [
+        sys.executable,
+        "-m",
+        "streamlit",
+        "run",
+        script_path,
+        "--server.headless",
+        "true",
+        "--server.port",
+        str(port),
+        "--server.address",
+        bind_addr,
+    ]
+
 def main():
     port = 2903
     script_path = os.path.join(os.path.dirname(__file__), "main.py")
@@ -43,7 +62,7 @@ def main():
         log_file = open(log_path, "a", encoding="utf-8")
         
         proc = subprocess.Popen(
-            [sys.executable, "-m", "streamlit", "run", script_path, "--server.headless", "true", "--server.port", str(port)],
+            build_streamlit_cmd(script_path, port),
             stdout=log_file,
             stderr=log_file,
             creationflags=creationflags,

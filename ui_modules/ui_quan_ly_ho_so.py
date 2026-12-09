@@ -11,6 +11,7 @@ Chức năng:
   • In             – In file qua webViewLink (Google Docs viewer) trên browser
 """
 
+import html
 import os
 import io
 import json
@@ -130,6 +131,30 @@ _CSS = """
 .search-highlight { background: #fff3cd; border-radius: 3px; padding: 0 2px; }
 </style>
 """
+
+def _safe_https_url(url) -> str:
+    if isinstance(url, str):
+        u = url.strip()
+        if u.startswith("https://"):
+            return u
+    return ""
+
+
+def _highlight_escaped_match(text: str, query: str) -> str:
+    raw = str(text or "")
+    q = str(query or "").strip()
+    if q and q.lower() in raw.lower():
+        idx = raw.lower().index(q.lower())
+        before = html.escape(raw[:idx], quote=True)
+        matched = html.escape(raw[idx:idx + len(q)], quote=True)
+        after = html.escape(raw[idx + len(q):], quote=True)
+        return (
+            f"{before}"
+            f"<mark style='background:#fff3cd;border-radius:3px;padding:0 2px'>{matched}</mark>"
+            f"{after}"
+        )
+    return html.escape(raw, quote=True)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Session state helpers
@@ -452,8 +477,9 @@ def _render_breadcrumb():
                 is_current = (i == len(unique_crumbs) - 1)
                 label = f"📁 {crumb['name']}" if not crumb["name"].startswith("🏠") else crumb["name"]
                 if is_current:
+                    esc_label = html.escape(str(label), quote=True)
                     st.markdown(
-                        f"<span style='font-weight:700;color:#1d1d1f;font-size:13px'>{label}</span>",
+                        f"<span style='font-weight:700;color:#1d1d1f;font-size:13px'>{esc_label}</span>",
                         unsafe_allow_html=True
                     )
                 else:
@@ -557,11 +583,13 @@ def _render_print_panel(file_meta: dict, prefix: str = "browser"):
     col_p1, col_p2, col_p3 = st.columns([1.5, 1.5, 1])
 
     with col_p1:
-        if view_link:
+        safe_view_link = _safe_https_url(view_link)
+        if safe_view_link:
+            esc_view_link = html.escape(safe_view_link, quote=True)
             # Mở Google Docs viewer → Ctrl+P trong browser
             st.markdown(
                 f"""
-                <a href="{view_link}" target="_blank"
+                <a href="{esc_view_link}" target="_blank" rel="noopener noreferrer"
                    style="display:inline-flex;align-items:center;gap:8px;
                           background:#0071e3;color:#fff;border-radius:980px;
                           padding:10px 22px;font-size:14px;font-weight:600;
@@ -572,6 +600,8 @@ def _render_print_panel(file_meta: dict, prefix: str = "browser"):
                 unsafe_allow_html=True
             )
             st.caption("💡 File sẽ mở trong Google Drive — nhấn **Ctrl+P** để in.")
+        elif view_link:
+            st.warning("⚠️ Liên kết xem file không hợp lệ (chỉ hỗ trợ https://).")
         else:
             st.warning("⚠️ Không lấy được link xem file này.")
 
@@ -714,20 +744,11 @@ def _render_browser_tab():
             with col_info:
                 # Tô sáng từ khóa tìm kiếm trong tên folder
                 fname = folder.get("name", "")
-                if filter_q and filter_q in fname.lower():
-                    idx = fname.lower().index(filter_q)
-                    fname_hl = (
-                        fname[:idx]
-                        + f"<mark style='background:#fff3cd;border-radius:3px;padding:0 2px'>"
-                        + fname[idx:idx + len(filter_q)]
-                        + "</mark>"
-                        + fname[idx + len(filter_q):]
-                    )
-                else:
-                    fname_hl = fname
+                fname_hl = _highlight_escaped_match(fname, filter_q)
+                esc_mtime = html.escape(str(format_datetime(folder.get('modifiedTime', ''))), quote=True)
                 st.markdown(
                     f"<div class='drive-title'>{fname_hl}</div>"
-                    f"<div class='drive-meta'>Sửa lần cuối: {format_datetime(folder.get('modifiedTime', ''))}</div>",
+                    f"<div class='drive-meta'>Sửa lần cuối: {esc_mtime}</div>",
                     unsafe_allow_html=True
                 )
             with col_btn:
@@ -768,21 +789,13 @@ def _render_browser_tab():
             with col_info:
                 # Tô sáng từ khóa tìm kiếm trong tên file
                 fname = f.get("name", "")
-                if filter_q and filter_q in fname.lower():
-                    idx = fname.lower().index(filter_q)
-                    fname_hl = (
-                        fname[:idx]
-                        + f"<mark style='background:#fff3cd;border-radius:3px;padding:0 2px'>"
-                        + fname[idx:idx + len(filter_q)]
-                        + "</mark>"
-                        + fname[idx + len(filter_q):]
-                    )
-                else:
-                    fname_hl = fname
+                fname_hl = _highlight_escaped_match(fname, filter_q)
+                esc_size = html.escape(str(size), quote=True)
+                esc_mtime = html.escape(str(mtime), quote=True)
                 selected_style = "color:#0071e3;" if is_selected else ""
                 st.markdown(
                     f"<div class='drive-title' style='{selected_style}'>{fname_hl}</div>"
-                    f"<div class='drive-meta'>{size} &nbsp;|&nbsp; {mtime}</div>",
+                    f"<div class='drive-meta'>{esc_size} &nbsp;|&nbsp; {esc_mtime}</div>",
                     unsafe_allow_html=True
                 )
             with col_actions:
@@ -797,9 +810,11 @@ def _render_browser_tab():
                                 st.session_state.drive_selected_file = f
                             st.rerun()
                 with ac2:
-                    if f.get("webViewLink"):
+                    safe_link = _safe_https_url(f.get("webViewLink"))
+                    if safe_link:
+                        esc_link = html.escape(safe_link, quote=True)
                         st.markdown(
-                            f"<a href='{f['webViewLink']}' target='_blank' "
+                            f"<a href='{esc_link}' target='_blank' rel='noopener noreferrer' "
                             f"style='display:block;text-align:center;padding:8px 4px;"
                             f"font-size:12px;color:#0071e3;font-weight:600;"
                             f"text-decoration:none;'>🔗 Xem</a>",
@@ -885,20 +900,10 @@ def _render_search_tab():
             mtime = format_datetime(f.get("modifiedTime", ""))
 
             # Tô sáng từ khóa trong tên file
-            fname  = f.get("name", "")
-            q_low  = searched_query.lower()
-            f_low  = fname.lower()
-            if q_low in f_low:
-                idx    = f_low.index(q_low)
-                fname_hl = (
-                    fname[:idx]
-                    + f"<mark style='background:#fff3cd;border-radius:3px;padding:0 2px'>"
-                    + fname[idx:idx + len(searched_query)]
-                    + "</mark>"
-                    + fname[idx + len(searched_query):]
-                )
-            else:
-                fname_hl = fname
+            fname = f.get("name", "")
+            fname_hl = _highlight_escaped_match(fname, searched_query)
+            esc_size = html.escape(str(size), quote=True)
+            esc_mtime = html.escape(str(mtime), quote=True)
 
             col_i, col_info, col_act = st.columns([0.5, 5.5, 2])
             with col_i:
@@ -906,7 +911,7 @@ def _render_search_tab():
             with col_info:
                 st.markdown(
                     f"<div class='drive-title'>{fname_hl}</div>"
-                    f"<div class='drive-meta'>{size} &nbsp;|&nbsp; {mtime}</div>",
+                    f"<div class='drive-meta'>{esc_size} &nbsp;|&nbsp; {esc_mtime}</div>",
                     unsafe_allow_html=True
                 )
             with col_act:
@@ -922,9 +927,11 @@ def _render_search_tab():
                             st.session_state.drive_selected_file = None if is_sel else f
                             st.rerun()
                 with ac2:
-                    if f.get("webViewLink"):
+                    safe_link = _safe_https_url(f.get("webViewLink"))
+                    if safe_link:
+                        esc_link = html.escape(safe_link, quote=True)
                         st.markdown(
-                            f"<a href='{f['webViewLink']}' target='_blank' "
+                            f"<a href='{esc_link}' target='_blank' rel='noopener noreferrer' "
                             f"style='display:block;text-align:center;padding:8px 4px;"
                             f"font-size:12px;color:#0071e3;font-weight:600;"
                             f"text-decoration:none;'>🔗 Xem</a>",
@@ -960,10 +967,11 @@ def _render_upload_tab():
         current = st.session_state.drive_current_folder
         if current:
             path_str = " › ".join([p["name"] for p in st.session_state.drive_folder_path])
+            esc_path_str = html.escape(str(path_str), quote=True)
             st.markdown(
                 f"<div style='background:#f9f9fb;border:1px solid rgba(60,60,67,0.1);"
                 f"border-radius:10px;padding:10px 14px;font-size:13px;color:#1d1d1f'>"
-                f"📁 {path_str}</div>",
+                f"📁 {esc_path_str}</div>",
                 unsafe_allow_html=True
             )
         else:

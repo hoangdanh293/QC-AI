@@ -1,8 +1,10 @@
 import streamlit as st
+import html
 import json
 import os
 import time
 import traceback
+import uuid
 import pandas as pd
 import unicodedata
 import re
@@ -10,18 +12,30 @@ import concurrent.futures
 
 from core.doc_processor import (
     tcnl_scan_criteria_and_limits,
+    tcnl_ai_semantic_reconciliation,
+    tcnl_extract_monograph_name,
+    clean_bilingual_slashes_to_vietnamese,
     node_phase_2_deep_extract,
     node_phase_2_deep_extract_v2,
     node_phase_2_extract_other_criteria,
     prepare_file_for_ai,
+    safe_json_loads,
 )
 from core.word_exporter import node_4_generate_word
-from core.key_manager import load_model_config
+from core.key_manager import load_model_config, get_default_model_for_task
 
-# Import fuzzy matching utilities from ui_tcnl
-from ui_modules.ui_tcnl import _normalize_name, _fuzzy_match_single, _fuzzy_match, _merge_criteria_union, _find_matched_sop
+# Import fuzzy matching and snippet utilities from ui_tcnl
+from ui_modules.ui_tcnl import (
+    _normalize_name, _fuzzy_match_single, _fuzzy_match, _merge_criteria_union, _find_matched_sop,
+    _highlight_keywords_in_text, _extract_relevant_snippets
+)
 from ui_modules.ui_sop_library import load_sop_lib
-from core.ai_handler import translate_text_to_bilingual, translate_text_to_vietnamese_only
+from core.ai_handler import (
+    call_ai_engine,
+    clean_translation_prefix,
+    translate_text_to_bilingual,
+    translate_text_to_vietnamese_only,
+)
 
 import streamlit.components.v1 as components
 
@@ -32,14 +46,16 @@ _drag_drop_reorder = components.declare_component("drag_drop_reorder", path=_com
 
 # Callbacks for bilingual translations to avoid StreamlitAPIException
 def translate_ho_so_name_callback(key):
-    p3 = st.session_state.get("ho_so_p3", "Google API")
-    m3 = st.session_state.get("ho_so_m3", "gemini-1.5-flash")
+    _def_p, _def_m = get_default_model_for_task("fast", provider_preference=st.session_state.get("ho_so_p3"))
+    p3 = st.session_state.get("ho_so_p3") or _def_p
+    m3 = st.session_state.get("ho_so_m3") or _def_m
     current_name = st.session_state[f"edit_crit_name_{key}"]
     st.session_state[f"edit_crit_name_{key}"] = translate_text_to_bilingual(current_name, p3, m3, "criteria")
 
 def translate_ho_so_sop_callback(key):
-    p3 = st.session_state.get("ho_so_p3", "Google API")
-    m3 = st.session_state.get("ho_so_m3", "gemini-1.5-flash")
+    _def_p, _def_m = get_default_model_for_task("fast", provider_preference=st.session_state.get("ho_so_p3"))
+    p3 = st.session_state.get("ho_so_p3") or _def_p
+    m3 = st.session_state.get("ho_so_m3") or _def_m
     current_text = st.session_state[f"edit_crit_{key}"]
     st.session_state[f"edit_crit_{key}"] = translate_text_to_bilingual(current_text, p3, m3, "sop")
 
@@ -50,7 +66,10 @@ def on_sop_change_mapped(k, display_idx):
     if val and val != "-- Chọn phương pháp mẫu thay thế (SOP Library) --":
         sop_lib = load_sop_lib()
         if val in sop_lib:
-            st.session_state[f"edit_crit_{k}"] = sop_lib[val].get("noi_dung_sop", "")
+            lib_sop = sop_lib[val].get("noi_dung_sop", "")
+            if not st.session_state.get("ho_so_bilingual", True):
+                lib_sop = clean_bilingual_slashes_to_vietnamese(lib_sop)
+            st.session_state[f"edit_crit_{k}"] = lib_sop
 
 def on_sop_change_hsnl(hk):
     sel_key = f"hsnl_sop_select_{hk}"
@@ -58,62 +77,182 @@ def on_sop_change_hsnl(hk):
     if val and val != "-- Chọn phương pháp mẫu (SOP Library) --":
         sop_lib = load_sop_lib()
         if val in sop_lib:
-            st.session_state[f"edit_hsnl_pp_{hk}"] = sop_lib[val].get("noi_dung_sop", "")
+            lib_sop = sop_lib[val].get("noi_dung_sop", "")
+            if not st.session_state.get("ho_so_bilingual", True):
+                lib_sop = clean_bilingual_slashes_to_vietnamese(lib_sop)
+            st.session_state[f"edit_hsnl_pp_{hk}"] = lib_sop
+
+
+def _ensure_row_ids(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or not isinstance(df, pd.DataFrame):
+        return df
+    if "_row_id" not in df.columns:
+        df = df.copy()
+        df["_row_id"] = [str(uuid.uuid4()) for _ in range(len(df))]
+        return df
+    seen = set()
+    needs_fix = False
+    new_ids = []
+    for val in df["_row_id"]:
+        s = "" if pd.isna(val) else str(val).strip()
+        if not s or s in seen:
+            needs_fix = True
+            s = str(uuid.uuid4())
+        seen.add(s)
+        new_ids.append(s)
+    if needs_fix:
+        df = df.copy()
+        df["_row_id"] = new_ids
+    return df
+
+
+def _on_ho_so_card_chk_change(row_id: str):
+    df = st.session_state.get("ho_so_scan_df")
+    if df is None or df.empty or "_row_id" not in df.columns:
+        return
+    mask = df["_row_id"].astype(str) == str(row_id)
+    if mask.any():
+        df.loc[mask, "✅ Chọn"] = bool(st.session_state.get(f"chk_ho_so_card_{row_id}", True))
+
+
+def _on_ho_so_card_txt_change(row_id: str):
+    df = st.session_state.get("ho_so_scan_df")
+    if df is None or df.empty or "_row_id" not in df.columns:
+        return
+    mask = df["_row_id"].astype(str) == str(row_id)
+    if mask.any():
+        df.loc[mask, "Giới hạn chốt"] = st.session_state.get(f"txt_ho_so_final_{row_id}", "")
+
+
+def _on_ho_so_apply_single_limit(row_id: str, new_val: str):
+    df = st.session_state.get("ho_so_scan_df")
+    if df is None or df.empty or "_row_id" not in df.columns:
+        return
+    mask = df["_row_id"].astype(str) == str(row_id)
+    if mask.any():
+        df.loc[mask, "Giới hạn chốt"] = new_val
+    st.session_state[f"txt_ho_so_final_{row_id}"] = str(new_val)
+    st.session_state["_ho_so_editor_ver"] = st.session_state.get("_ho_so_editor_ver", 0) + 1
+
+
+def _on_ho_so_delete_card(row_id: str):
+    df = st.session_state.get("ho_so_scan_df")
+    if df is None or df.empty or "_row_id" not in df.columns:
+        return
+    df_new = df[df["_row_id"].astype(str) != str(row_id)].copy().reset_index(drop=True)
+    for i in range(len(df_new)):
+        df_new.at[i, "STT"] = i + 1
+    st.session_state.ho_so_scan_df = df_new
+    st.session_state.pop(f"chk_ho_so_card_{row_id}", None)
+    st.session_state.pop(f"txt_ho_so_final_{row_id}", None)
+    st.session_state["_ho_so_editor_ver"] = st.session_state.get("_ho_so_editor_ver", 0) + 1
+
+
+def _on_ho_so_apply_bulk_mode(mode: str):
+    _sync_ho_so_comparison_editor_data()
+    df_curr = _ensure_row_ids(st.session_state.get("ho_so_scan_df"))
+    if df_curr is None or df_curr.empty:
+        return
+    df_curr = df_curr.copy()
+    if mode == "tightest":
+        for idx in range(len(df_curr)):
+            tight = df_curr.at[idx, "_tightest_limit"] if "_tightest_limit" in df_curr.columns else ""
+            if tight:
+                df_curr.at[idx, "Giới hạn chốt"] = tight
+                rid = str(df_curr.at[idx, "_row_id"])
+                st.session_state[f"txt_ho_so_final_{rid}"] = str(tight)
+        st.session_state["_ho_so_quick_notice"] = ("success", "✅ Đã áp dụng mức giới hạn nghiêm ngặt nhất cho toàn bộ chỉ tiêu!")
+    elif mode == "dd" and "Dược điển" in df_curr.columns:
+        for idx in range(len(df_curr)):
+            dd_v = df_curr.at[idx, "Dược điển"]
+            if pd.notna(dd_v) and str(dd_v).strip() and str(dd_v).strip() != "Nhập thủ công":
+                df_curr.at[idx, "Giới hạn chốt"] = dd_v
+                rid = str(df_curr.at[idx, "_row_id"])
+                st.session_state[f"txt_ho_so_final_{rid}"] = str(dd_v)
+        st.session_state["_ho_so_quick_notice"] = ("info", "📘 Đã đồng bộ tất cả theo mức quy định của Dược điển!")
+    elif mode == "coa" and "COA" in df_curr.columns:
+        for idx in range(len(df_curr)):
+            coa_v = df_curr.at[idx, "COA"]
+            if pd.notna(coa_v) and str(coa_v).strip() and str(coa_v).strip() != "Nhập thủ công":
+                df_curr.at[idx, "Giới hạn chốt"] = coa_v
+                rid = str(df_curr.at[idx, "_row_id"])
+                st.session_state[f"txt_ho_so_final_{rid}"] = str(coa_v)
+        st.session_state["_ho_so_quick_notice"] = ("warning", "📙 Đã đồng bộ tất cả theo mức phiếu kiểm nghiệm COA!")
+    st.session_state.ho_so_scan_df = df_curr
+    st.session_state["_ho_so_editor_ver"] = st.session_state.get("_ho_so_editor_ver", 0) + 1
 
 
 def sync_ho_so_comparison_editor_callback():
-    editor_state = st.session_state.get("ho_so_comparison_editor", None)
+    ver = st.session_state.get("_ho_so_editor_ver", 0)
+    editor_key = f"ho_so_comparison_editor_{ver}"
+    editor_state = st.session_state.get(editor_key, None)
     if not editor_state:
         return
-        
-    has_adds = len(editor_state.get("added_rows", [])) > 0
-    has_deletes = len(editor_state.get("deleted_rows", [])) > 0
-    
-    if not has_adds and not has_deletes:
-        return
-        
-    df = st.session_state.ho_so_scan_df.copy()
-    source_labels = ["Dược điển", "Tiêu chuẩn nguyên liệu", "COA", "MOA"]
-    
-    # 1. Apply edits
+
     edited_rows = editor_state.get("edited_rows", {})
+    deleted_rows_raw = editor_state.get("deleted_rows", [])
+    added_rows = editor_state.get("added_rows", [])
+    if not edited_rows and not deleted_rows_raw and not added_rows:
+        return
+
+    df = _ensure_row_ids(st.session_state.ho_so_scan_df).copy()
+    source_labels = st.session_state.get("ho_so_source_labels", ["Dược điển", "Tiêu chuẩn nguyên liệu", "COA", "MOA"])
+
+    # 1. Apply edits
     for idx_str, changes in edited_rows.items():
         idx = int(idx_str)
-        if idx < len(df):
+        if 0 <= idx < len(df):
+            rid = str(df.at[idx, "_row_id"])
             for col, val in changes.items():
                 df.at[idx, col] = val
-                
+                if col == "Giới hạn chốt":
+                    st.session_state[f"txt_ho_so_final_{rid}"] = "" if val is None else str(val)
+                elif col == "✅ Chọn":
+                    st.session_state[f"chk_ho_so_card_{rid}"] = bool(val)
+
     # 2. Apply deletes
-    deleted_rows = sorted(editor_state.get("deleted_rows", []), reverse=True)
+    deleted_rows = sorted(deleted_rows_raw, reverse=True)
     for idx in deleted_rows:
-        if idx < len(df):
+        if 0 <= idx < len(df):
+            rid = str(df.at[idx, "_row_id"])
+            st.session_state.pop(f"chk_ho_so_card_{rid}", None)
+            st.session_state.pop(f"txt_ho_so_final_{rid}", None)
             df = df.drop(df.index[idx])
     df = df.reset_index(drop=True)
-            
+
     # 3. Apply adds
-    added_rows = editor_state.get("added_rows", [])
     for row in added_rows:
         if not df.empty:
             next_stt = int(df["STT"].max()) + 1
         else:
             next_stt = 1
-            
+
         new_row = {
+            "_row_id": str(uuid.uuid4()),
             "STT": next_stt,
             "Tên Chỉ Tiêu": row.get("Tên Chỉ Tiêu") or "",
             "✅ Chọn": row.get("✅ Chọn") if row.get("✅ Chọn") is not None else True,
-            "Giới hạn chốt": row.get("Giới hạn chốt") or ""
+            "Giới hạn chốt": row.get("Giới hạn chốt") or "",
+            "Đánh giá & Khuyến nghị": "Nhập thủ công",
+            "_recommendation": "Chỉ tiêu do người dùng bổ sung thủ công.",
+            "_tightest_limit": row.get("Giới hạn chốt") or "",
+            "_status_code": "manual"
         }
         for src in source_labels:
             new_row[src] = row.get(src) or "Nhập thủ công"
-            
+
         df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
-        
+
     # Recalculate STT
     for idx in range(len(df)):
         df.at[idx, "STT"] = idx + 1
-        
+
     st.session_state.ho_so_scan_df = df
+    st.session_state["_ho_so_editor_ver"] = ver + 1
+    st.session_state.pop(editor_key, None)
+
+def _sync_ho_so_comparison_editor_data():
+    sync_ho_so_comparison_editor_callback()
 
 
 DINH_TINH_KEYS = [
@@ -192,16 +331,30 @@ def _match_name_to_master_id(name, master_data):
     return None, None
 
 def draw_progress(placeholder, percent, text_status):
-    html = f"<div style='font-weight: 600; font-size: 14px; color: var(--apple-text-main); margin-bottom: 5px;'>Tiến trình: {percent}%</div><div style='font-size: 13px; color: var(--apple-text-muted); margin-bottom: 8px;'>{text_status}</div><div class='apple-progress-container'><div class='apple-progress-bar' style='width: {percent}%;'></div></div>"
-    placeholder.markdown(html, unsafe_allow_html=True)
+    esc_percent = html.escape(str(percent), quote=True)
+    esc_status = html.escape(str(text_status or ""), quote=True)
+    markup = (
+        f"<div style='font-weight: 600; font-size: 14px; color: var(--apple-text-main); margin-bottom: 5px;'>"
+        f"Tiến trình: {esc_percent}%</div>"
+        f"<div style='font-size: 13px; color: var(--apple-text-muted); margin-bottom: 8px;'>{esc_status}</div>"
+        f"<div class='apple-progress-container'><div class='apple-progress-bar' style='width: {esc_percent}%;'></div></div>"
+    )
+    placeholder.markdown(markup, unsafe_allow_html=True)
 
 def draw_node(placeholder, status, title, desc=""):
     icon = "🔄" if status == "running" else "✅" if status == "success" else "❌" if status == "error" else "⏸️"
-    html = f"<div class='node-card {status}'><div class='node-icon'>{icon}</div><div><div class='node-text-title'>{title}</div><div class='node-text-desc'>{desc}</div></div></div>"
-    placeholder.markdown(html, unsafe_allow_html=True)
+    esc_status = html.escape(str(status or ""), quote=True)
+    esc_title = html.escape(str(title or ""), quote=True)
+    esc_desc = html.escape(str(desc or ""), quote=True)
+    markup = (
+        f"<div class='node-card {esc_status}'><div class='node-icon'>{icon}</div>"
+        f"<div><div class='node-text-title'>{esc_title}</div>"
+        f"<div class='node-text-desc'>{esc_desc}</div></div></div>"
+    )
+    placeholder.markdown(markup, unsafe_allow_html=True)
 
 # =====================================================================
-# PHASE 1: BẢNG TÍCH CHỌN CHỈ TIÊU (4 CỘT SO SÁNH)
+# PHASE 1: BẢNG TÍCH CHỌN CHỈ TIÊU (ĐỐI CHIẾU ĐA NGUỒN)
 # =====================================================================
 def render_ho_so_phase_1():
     """Hiển thị bảng chỉ tiêu AI đã quét để user tích chọn, gán SOP và sắp xếp (Bước 2a, 2ab, 2b)."""
@@ -213,43 +366,560 @@ def render_ho_so_phase_1():
     if "ho_so_sop_done" not in st.session_state:
         st.session_state.ho_so_sop_done = False
 
+    st.session_state.ho_so_scan_df = _ensure_row_ids(st.session_state.ho_so_scan_df)
     scan_df = st.session_state.ho_so_scan_df
-    source_labels = ["Dược điển", "Tiêu chuẩn nguyên liệu", "COA", "MOA"]
+    source_labels = st.session_state.get("ho_so_source_labels", ["Dược điển", "Tiêu chuẩn nguyên liệu", "COA", "MOA"])
 
     # Load SOP Library
     sop_library = load_sop_lib()
 
     # --- BƯỚC 2A: CHỐT CHỈ TIÊU & GIỚI HẠN ---
     if not st.session_state.ho_so_chot_done:
-        st.markdown("<h3 style='color: #0071e3;'>📊 Bước 2a: Chốt Chỉ Tiêu & Giới Hạn</h3>", unsafe_allow_html=True)
-        st.info("Tích chọn các chỉ tiêu cần thiết trong cột **✅ Chọn** và chỉnh sửa giới hạn nếu cần. Nhấn nút dưới bảng để chuyển sang bước chọn phương pháp mẫu. Bạn có thể bấm nút **➕ Add row** ở cuối bảng để thêm chỉ tiêu thủ công mới.")
+        st.markdown("<h3 style='color: #0071e3;'>📊 Bước 2a: Đối Chiếu, Đánh Giá & Chốt Giới Hạn</h3>", unsafe_allow_html=True)
+        st.info("Hệ thống đã tự động đối chiếu ngữ nghĩa giữa các nguồn tài liệu. Bạn có thể sử dụng thanh công cụ chọn nhanh bên dưới hoặc xem đối chiếu trực tiếp văn bản gốc để đưa ra quyết định.")
         
-        col_config = {
-            "STT": st.column_config.NumberColumn("STT", width="small", min_value=1, format="%d", disabled=True),
-            "Tên Chỉ Tiêu": st.column_config.TextColumn("Tên Chỉ Tiêu", width="large"),
-            "Dược điển": st.column_config.TextColumn("Dược điển", width="medium"),
-            "Tiêu chuẩn nguyên liệu": st.column_config.TextColumn("Tiêu chuẩn nguyên liệu", width="medium"),
-            "COA": st.column_config.TextColumn("COA", width="medium"),
-            "MOA": st.column_config.TextColumn("MOA", width="medium"),
-            "✅ Chọn": st.column_config.CheckboxColumn("✅ Chọn", default=True),
-            "Giới hạn chốt": st.column_config.TextColumn("Giới hạn chốt", width="large"),
-        }
+        # ── 1. THỐNG KÊ MA TRẬN ĐÁNH GIÁ (Decision Summary Cards) ──
+        if "Đánh giá & Khuyến nghị" in scan_df.columns:
+            counts = scan_df["Đánh giá & Khuyến nghị"].value_counts()
+            eq_cnt = sum(c for k, c in counts.items() if "Tương đương" in k)
+            coa_stricter_cnt = sum(c for k, c in counts.items() if "COA nghiêm ngặt" in k)
+            coa_looser_cnt = sum(c for k, c in counts.items() if "COA nới lỏng" in k)
+            dd_only_cnt = sum(c for k, c in counts.items() if "Chỉ có Dược điển" in k)
+            coa_only_cnt = sum(c for k, c in counts.items() if "Chỉ có COA" in k)
+            
+            st.markdown(f"""
+            <div style='display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 15px;'>
+                <div style='background: #e8f5e9; border: 1px solid #c8e6c9; border-radius: 8px; padding: 6px 12px; font-size: 13px; font-weight: 600; color: #2e7d32;'>
+                    🟢 Tương đương: {eq_cnt}
+                </div>
+                <div style='background: #fff9c4; border: 1px solid #fff59d; border-radius: 8px; padding: 6px 12px; font-size: 13px; font-weight: 600; color: #f57f17;'>
+                    🟡 COA nghiêm ngặt hơn: {coa_stricter_cnt}
+                </div>
+                <div style='background: #ffebee; border: 1px solid #ffcdd2; border-radius: 8px; padding: 6px 12px; font-size: 13px; font-weight: 600; color: #c62828;'>
+                    🔴 COA nới lỏng hơn (Cảnh báo): {coa_looser_cnt}
+                </div>
+                <div style='background: #e3f2fd; border: 1px solid #bbdefb; border-radius: 8px; padding: 6px 12px; font-size: 13px; font-weight: 600; color: #1565c0;'>
+                    🔵 Chỉ có Dược điển: {dd_only_cnt}
+                </div>
+                <div style='background: #f3e5f5; border: 1px solid #e1bee7; border-radius: 8px; padding: 6px 12px; font-size: 13px; font-weight: 600; color: #6a1b9a;'>
+                    🟣 Chỉ có COA: {coa_only_cnt}
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+            
+        # ── 2. THANH CÔNG CỤ CHỌN NHANH TOÀN BẢNG (Quick Action Buttons) ──
+        quick_notice = st.session_state.pop("_ho_so_quick_notice", None)
+        if quick_notice:
+            n_kind, n_msg = quick_notice
+            if n_kind == "success":
+                st.success(n_msg)
+            elif n_kind == "info":
+                st.info(n_msg)
+            elif n_kind == "warning":
+                st.warning(n_msg)
 
-        edited_df = st.data_editor(
-            scan_df,
-            column_config=col_config,
-            disabled=source_labels,
-            num_rows="dynamic",
-            hide_index=True,
-            use_container_width=True,
-            key="ho_so_comparison_editor",
-            on_change=sync_ho_so_comparison_editor_callback
-        )
-                    
+        b_c1, b_c2, b_c3, b_c4 = st.columns([1, 1, 1, 1.2])
+        with b_c1:
+            st.button(
+                "⚡ Nghiêm ngặt nhất",
+                key="btn_ho_so_tightest",
+                use_container_width=True,
+                help="Tự động áp dụng giới hạn có khoảng hẹp hơn / mức tạp thấp hơn",
+                on_click=_on_ho_so_apply_bulk_mode,
+                args=("tightest",),
+            )
+        with b_c2:
+            st.button(
+                "📘 Theo Dược điển",
+                key="btn_ho_so_all_dd",
+                use_container_width=True,
+                help="Áp dụng toàn bộ giới hạn theo quy định Dược điển",
+                on_click=_on_ho_so_apply_bulk_mode,
+                args=("dd",),
+            )
+        with b_c3:
+            st.button(
+                "📙 Theo COA",
+                key="btn_ho_so_all_coa",
+                use_container_width=True,
+                help="Áp dụng toàn bộ giới hạn theo phiếu kiểm nghiệm COA",
+                on_click=_on_ho_so_apply_bulk_mode,
+                args=("coa",),
+            )
+        with b_c4:
+            if st.button("🔍 AI Quét bù chỉ tiêu sót", key="btn_ho_so_ai_audit", use_container_width=True, help="AI sẽ rà soát lại toàn bộ tài liệu gốc theo từng dòng để phát hiện và bổ sung bất kỳ chỉ tiêu nào bị bỏ sót"):
+                _sync_ho_so_comparison_editor_data()
+                with st.spinner("🔍 AI đang kiểm toán lại toàn bộ tài liệu gốc để tìm các chỉ tiêu bị bỏ sót..."):
+                    try:
+                        _def_p2, _def_m2 = get_default_model_for_task("extraction", provider_preference=st.session_state.get("ho_so_p2"))
+                        p2 = st.session_state.get("ho_so_p2") or _def_p2
+                        m2 = st.session_state.get("ho_so_m2") or _def_m2
+                        g_keys = st.session_state.get("google_api_keys", []) if p2 == "Google API" else None
+                        o_keys = st.session_state.get("openai_api_keys", []) if p2 == "OpenAI" else None
+                        bilingual = st.session_state.get("ho_so_bilingual", False)
+                        files_by_source = st.session_state.get("ho_so_files_by_source", {})
+                        
+                        df_curr = _ensure_row_ids(st.session_state.ho_so_scan_df).copy()
+                        existing_names = [str(x).strip() for x in df_curr["Tên Chỉ Tiêu"].tolist() if pd.notna(x)]
+                        
+                        new_items_found = []
+                        for src_label, f_data in files_by_source.items():
+                            if not f_data: continue
+                            audit_prompt = f"""Bạn là Chuyên gia Kiểm toán QC Dược phẩm (Senior QC/QA Auditor).
+NHIỆM VỤ: So sánh kỹ lưỡng từng dòng/từng hàng trong bảng kiểm nghiệm của tài liệu {src_label} với danh sách chỉ tiêu hiện tại để TÌM CÁC CHỈ TIÊU BỊ BỎ SÓT.
+
+DANH SÁCH CHỈ TIÊU ĐANG CÓ ({len(existing_names)} chỉ tiêu):
+{json.dumps(existing_names, ensure_ascii=False, indent=2)}
+
+QUY TẮC:
+1. Đọc lại toàn bộ tài liệu {src_label}.
+2. Tìm kiếm các phép thử, chỉ tiêu riêng lẻ, dung môi tồn dư, tạp chất cụ thể, nitrosamine, cắn nung, kim loại... có trong tài liệu nhưng CHƯA CÓ trong danh sách trên.
+3. Nếu phát hiện chỉ tiêu BỊ BỎ SÓT: trích xuất {{"ten_chi_tieu": "...", "gioi_han": "..."}} ({'Song ngữ Việt / Anh' if bilingual else 'Tiếng Việt chuẩn Dược điển'}).
+4. Nếu KHÔNG bỏ sót, trả về: []
+
+KẾT QUẢ: Trả về JSON Array:
+[
+  {{"ten_chi_tieu": "Tên chỉ tiêu bị sót", "gioi_han": "Giới hạn tương ứng"}}
+]
+"""
+                            aud_res_text = call_ai_engine(
+                                audit_prompt,
+                                f"Kiểm toán tài liệu {src_label} tìm chỉ tiêu sót",
+                                p2, m2, g_keys, o_keys, is_json=True, temperature=0.0, files=f_data
+                            )
+                            if aud_res_text:
+                                aud_list = safe_json_loads(aud_res_text, expected_type="list") or []
+                                if isinstance(aud_list, list):
+                                    for item in aud_list:
+                                        if isinstance(item, dict) and item.get("ten_chi_tieu"):
+                                            item["_source"] = src_label
+                                            new_items_found.append(item)
+                        
+                        if new_items_found:
+                            added_names = []
+                            for it in new_items_found:
+                                t_name = clean_translation_prefix(it.get("ten_chi_tieu", "")).strip()
+                                t_limit = clean_translation_prefix(it.get("gioi_han", "")).strip()
+                                src_lbl = it.get("_source", "COA")
+                                
+                                t_name_clean = t_name.split("/")[0].strip().lower()
+                                # Bỏ qua các đặc tính Cảm quan (Trạng thái, Màu sắc, Appearance, Color) nếu Cảm quan đã có trong bảng
+                                if any(cq_w in t_name_clean for cq_w in ["trạng thái", "màu sắc", "màu", "mùi", "appearance", "color", "colour", "state", "odour", "cảm quan", "tính chất", "characters"]):
+                                    if any(any(cq_t in str(x).lower() for cq_t in ["cảm quan", "tính chất", "appearance", "characters"]) for x in df_curr["Tên Chỉ Tiêu"]):
+                                        continue
+
+                                # Bỏ qua định tính con nếu Định tính đã có
+                                if any(dt_w in t_name_clean for dt_w in ["định tính", "identification", "dinh tinh"]):
+                                    if any(any(dt_t in str(x).lower() for dt_t in ["định tính", "identification"]) for x in df_curr["Tên Chỉ Tiêu"]):
+                                        continue
+
+                                # Kiểm tra xem đã có trong bảng chưa
+                                norm_t = _normalize_name(t_name)
+                                if not any(_normalize_name(x) == norm_t for x in df_curr["Tên Chỉ Tiêu"]):
+                                    new_row = {
+                                        "_row_id": str(uuid.uuid4()),
+                                        "STT": len(df_curr) + 1,
+                                        "Tên Chỉ Tiêu": t_name,
+                                        "✅ Chọn": True,
+                                        "Giới hạn chốt": t_limit,
+                                        "Đánh giá & Khuyến nghị": f"🟣 Chỉ có {src_lbl}" if src_lbl == "COA" else f"🔵 Chỉ có {src_lbl}",
+                                        "_recommendation": f"Chỉ tiêu bổ sung sau kiểm toán từ {src_lbl}",
+                                        "_tightest_limit": t_limit,
+                                        "_status_code": "coa_only" if src_lbl == "COA" else "dd_only"
+                                    }
+                                    for s in source_labels:
+                                        new_row[s] = t_limit if s == src_lbl else ""
+                                    df_curr = pd.concat([df_curr, pd.DataFrame([new_row])], ignore_index=True)
+                                    added_names.append(t_name)
+                            
+                            if added_names:
+                                st.session_state.ho_so_scan_df = df_curr
+                                st.session_state["_ho_so_editor_ver"] = st.session_state.get("_ho_so_editor_ver", 0) + 1
+                                st.success(f"🎉 AI đã rà soát và bổ sung thành công {len(added_names)} chỉ tiêu bị sót: {', '.join(added_names)}")
+                                time.sleep(1.5)
+                                st.rerun()
+                            else:
+                                st.info("✅ AI đã kiểm tra toàn bộ tài liệu: Tất cả chỉ tiêu đều đã được bóc tách đầy đủ!")
+                        else:
+                            st.info("✅ AI đã kiểm tra toàn bộ tài liệu: Không phát hiện chỉ tiêu nào bị bỏ sót!")
+                    except Exception as e_aud_ui:
+                        st.error(f"⚠️ Lỗi kiểm toán: {str(e_aud_ui)}")
+
         st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
         
+        # ── 3. BẢNG SO SÁNH (HỖ TRỢ XUỐNG DÒNG ĐẦY ĐỦ & BẢNG LƯỚI) ──
+        c_mode_hdr, c_mode_ctrl = st.columns([1.8, 2.2])
+        with c_mode_hdr:
+            st.markdown("<div style='font-size: 15px; font-weight: 700; color: var(--apple-text-main); padding-top: 6px;'>📑 Bảng Đối Chiếu & Chốt Hồ Sơ</div>", unsafe_allow_html=True)
+        with c_mode_ctrl:
+            tbl_view_mode = st.radio(
+                "Chế độ hiển thị bảng:",
+                options=["📑 Xuống dòng đầy đủ (Xem chi tiết 100%)", "📊 Bảng lưới gọn (Grid Editor)"],
+                horizontal=True,
+                key="ho_so_table_display_mode",
+                label_visibility="collapsed"
+            )
+
+        st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
+
+        if tbl_view_mode == "📑 Xuống dòng đầy đủ (Xem chi tiết 100%)":
+            # Đồng bộ dữ liệu từ Grid sang Card View trước khi render
+            _sync_ho_so_comparison_editor_data()
+            
+            # ── CHẾ ĐỘ XEM ĐẦY ĐỦ XUỐNG DÒNG (NATIVE SPACIOUS CARD VIEW) ──
+            st.caption("💡 Chế độ xem chi tiết: Các ô nội dung tự động xuống dòng và mở rộng linh hoạt, giúp bạn đọc và chỉnh sửa dễ dàng toàn bộ phép thử (nhóm định tính, tạp chất, vi sinh...).")
+            
+            # Thanh công cụ & Nút Thêm Chỉ Tiêu Mới Nổi Bật
+            c_tb_left, c_tb_right = st.columns([3, 1.5])
+            with c_tb_left:
+                st.markdown("<div style='font-size: 14px; font-weight: 700; color: #1e293b; padding-top: 6px;'>📋 Danh Sách Các Thẻ Chỉ Tiêu:</div>", unsafe_allow_html=True)
+            with c_tb_right:
+                show_add_card = st.toggle("➕ Thêm chỉ tiêu mới", value=False, key="ho_so_toggle_add_card")
+
+            # Khung Thêm Chỉ Tiêu Mới Mở Rộng Rõ Ràng
+            if show_add_card:
+                with st.container(border=True):
+                    st.markdown("<div style='font-size: 15px; font-weight: 700; color: #0284c7; margin-bottom: 8px;'>➕ NHẬP CHỈ TIÊU MỚI BỔ SUNG</div>", unsafe_allow_html=True)
+                    st.caption("Nhập các chỉ tiêu kiểm nghiệm đặc thù (như Giới hạn nhiễm khuẩn, Độ mịn, Điểm chảy...). Chỉ tiêu sẽ lập tức được chèn vào danh sách.")
+                    
+                    c_add_name, c_add_chk = st.columns([3.5, 1.5])
+                    with c_add_name:
+                        new_add_name = st.text_input("Tên chỉ tiêu mới (* Bắt buộc):", key="ho_so_card_add_name_inp", placeholder="Ví dụ: Giới hạn nhiễm khuẩn, Độ mịn...")
+                    with c_add_chk:
+                        new_add_chk = st.checkbox("Đưa vào hồ sơ", value=True, key="ho_so_card_add_chk_inp")
+                        
+                    c_add_dd, c_add_coa = st.columns(2)
+                    with c_add_dd:
+                        new_add_dd = st.text_area("Quy định Dược điển (nếu có):", key="ho_so_card_add_dd_inp", placeholder="Nội dung Dược điển...")
+                    with c_add_coa:
+                        new_add_coa = st.text_area("Quy định COA NSX (nếu có):", key="ho_so_card_add_coa_inp", placeholder="Nội dung COA...")
+                        
+                    new_add_final = st.text_area("Giới hạn chốt cho Hồ sơ (* Bắt buộc):", key="ho_so_card_add_final_inp", placeholder="Nhập giới hạn chốt...")
+                    
+                    if st.button("💾 Lưu & Thêm Chỉ Tiêu Này Vào Danh Sách", type="primary", use_container_width=True, key="btn_ho_so_save_new_crit"):
+                        if not new_add_name.strip():
+                            st.error("⚠️ Vui lòng nhập tên chỉ tiêu trước khi lưu!")
+                        else:
+                            df_curr = _ensure_row_ids(st.session_state.ho_so_scan_df).copy()
+                            next_stt = len(df_curr) + 1
+                            new_row_dict = {
+                                "_row_id": str(uuid.uuid4()),
+                                "STT": next_stt,
+                                "Tên Chỉ Tiêu": new_add_name.strip(),
+                                "✅ Chọn": new_add_chk,
+                                "Giới hạn chốt": new_add_final.strip() or new_add_name.strip(),
+                                "Đánh giá & Khuyến nghị": "Nhập thủ công",
+                                "Dược điển": new_add_dd.strip() or "Nhập thủ công",
+                                "Tiêu chuẩn nguyên liệu": "Nhập thủ công",
+                                "COA": new_add_coa.strip() or "Nhập thủ công",
+                                "MOA": "Nhập thủ công",
+                                "_recommendation": "Chỉ tiêu do người dùng bổ sung thủ công.",
+                                "_tightest_limit": new_add_final.strip(),
+                                "_status_code": "manual"
+                            }
+                            for src in source_labels:
+                                if src not in new_row_dict:
+                                    new_row_dict[src] = "Nhập thủ công"
+                            
+                            st.session_state.ho_so_scan_df = pd.concat([df_curr, pd.DataFrame([new_row_dict])], ignore_index=True)
+                            st.session_state["_ho_so_editor_ver"] = st.session_state.get("_ho_so_editor_ver", 0) + 1
+                            st.success(f"✅ Đã thêm thành công chỉ tiêu #{next_stt}. {new_add_name.strip()}!")
+                            st.rerun()
+
+            st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
+
+            df_curr = _ensure_row_ids(st.session_state.ho_so_scan_df)
+            st.session_state.ho_so_scan_df = df_curr
+
+            # Xác định các nguồn tài liệu đang có trong scan_df
+            active_sources = [s for s in source_labels if s in df_curr.columns]
+            if not active_sources:
+                active_sources = ["Dược điển", "COA"]
+                
+            for idx in range(len(df_curr)):
+                row = df_curr.iloc[idx]
+                row_id = str(row["_row_id"])
+                stt = row.get("STT", idx + 1)
+                ten_ct = row.get("Tên Chỉ Tiêu", "")
+                eval_badge = row.get("Đánh giá & Khuyến nghị", "")
+                is_checked = bool(row.get("✅ Chọn", True))
+                final_val = str(row.get("Giới hạn chốt", "") or "").strip()
+
+                esc_stt = html.escape(str(stt), quote=True)
+                esc_ten_ct = html.escape(str(ten_ct), quote=True) if ten_ct else "— (Chưa đặt tên) —"
+                esc_eval_badge = html.escape(str(eval_badge or ""), quote=True)
+
+                # Card Container viền chuẩn Streamlit (Tuyệt đối không đè khung hay lộn xộn)
+                with st.container(border=True):
+                    # 1. HEADER CARD: TÊN CHỈ TIÊU & ĐÁNH GIÁ
+                    c_hdr_title, c_hdr_badge = st.columns([3.2, 1.8])
+                    with c_hdr_title:
+                        st.markdown(f"<div style='font-size: 16px; font-weight: 700; color: #0f172a; padding: 2px 0;'>#{esc_stt}. {esc_ten_ct}</div>", unsafe_allow_html=True)
+                    with c_hdr_badge:
+                        st.markdown(f"<div style='text-align: right; font-size: 13px;'>{esc_eval_badge}</div>", unsafe_allow_html=True)
+                    
+                    st.markdown("<hr style='margin: 8px 0 14px 0; border: none; border-top: 1px solid #f1f5f9;'>", unsafe_allow_html=True)
+
+                    # 2. TẦNG 1: SO SÁNH SONG SONG ĐA NGUỒN TÀI LIỆU
+                    src_cols = st.columns(len(active_sources))
+                    source_box_styles = {
+                        "Dược điển": {"hdr": "📘 DƯỢC ĐIỂN", "hdr_c": "#0284c7", "bg": "#f0f9ff", "bdr": "#bae6fd", "txt": "#0369a1"},
+                        "Tiêu chuẩn nguyên liệu": {"hdr": "📄 TIÊU CHUẨN NGUYÊN LIỆU", "hdr_c": "#4f46e5", "bg": "#eef2ff", "bdr": "#c7d2fe", "txt": "#3730a3"},
+                        "COA": {"hdr": "📙 COA NHÀ SẢN XUẤT", "hdr_c": "#ea580c", "bg": "#fff7ed", "bdr": "#fed7aa", "txt": "#c2410c"},
+                        "MOA": {"hdr": "📗 PHƯƠNG PHÁP THỬ (MOA)", "hdr_c": "#059669", "bg": "#ecfdf5", "bdr": "#a7f3d0", "txt": "#047857"}
+                    }
+                    
+                    for s_idx, src_name in enumerate(active_sources):
+                        with src_cols[s_idx]:
+                            style = source_box_styles.get(src_name, {"hdr": f"📑 {src_name}", "hdr_c": "#475569", "bg": "#f8fafc", "bdr": "#cbd5e1", "txt": "#334155"})
+                            val_src = str(row.get(src_name, "") or "").strip()
+                            esc_hdr = html.escape(str(style['hdr']), quote=True)
+                            esc_val_src = html.escape(str(val_src), quote=True)
+                            esc_src_name = html.escape(str(src_name), quote=True)
+                            st.markdown(f"<div style='font-size: 13px; font-weight: 700; color: {style['hdr_c']}; margin-bottom: 6px;'>{esc_hdr}</div>", unsafe_allow_html=True)
+                            if val_src and val_src != "Nhập thủ công":
+                                st.markdown(f"<div style='background: {style['bg']}; border: 1px solid {style['bdr']}; border-radius: 8px; padding: 12px 14px; font-size: 13.5px; color: {style['txt']}; white-space: pre-wrap; line-height: 1.6;'>{esc_val_src}</div>", unsafe_allow_html=True)
+                            else:
+                                st.markdown(f"<div style='background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 8px; padding: 12px 14px; font-size: 13px; color: #94a3b8;'>— Không có trên {esc_src_name} —</div>", unsafe_allow_html=True)
+
+                    # 3. TẦNG 2: GIỚI HẠN CHỐT CHO HỒ SƠ KIỂM NGHIỆM
+                    st.markdown("<div style='margin-top: 14px;'></div>", unsafe_allow_html=True)
+                    c_hs_title, c_hs_chk = st.columns([3.2, 1.8])
+                    with c_hs_title:
+                        st.markdown("<div style='font-size: 13px; font-weight: 700; color: #16a34a; padding-top: 4px;'>🎯 GIỚI HẠN CHỐT (HỒ SƠ KIỂM NGHIỆM)</div>", unsafe_allow_html=True)
+                    with c_hs_chk:
+                        chk_key = f"chk_ho_so_card_{row_id}"
+                        st.session_state.setdefault(chk_key, is_checked)
+                        st.checkbox(
+                            "Đưa vào hồ sơ",
+                            key=chk_key,
+                            on_change=_on_ho_so_card_chk_change,
+                            args=(row_id,),
+                        )
+
+                    # Tính toán chiều cao ô nhập liệu
+                    txt_key = f"txt_ho_so_final_{row_id}"
+                    st.session_state.setdefault(txt_key, final_val)
+                    current_txt_val = str(st.session_state.get(txt_key, final_val) or "")
+                    num_lines = max(1, len(current_txt_val.split("\n")))
+                    calc_height = min(220, max(75, num_lines * 24 + 20))
+
+                    st.text_area(
+                        f"Nội dung giới hạn chốt (#{stt}):",
+                        height=calc_height,
+                        key=txt_key,
+                        on_change=_on_ho_so_card_txt_change,
+                        args=(row_id,),
+                        label_visibility="collapsed"
+                    )
+                    
+                    # Nút bấm hành động nhanh đặt gọn gàng phía dưới ô nhập liệu
+                    action_cols = st.columns(len(active_sources) + 2)
+                    for s_idx, src_name in enumerate(active_sources):
+                        val_src = str(row.get(src_name, "") or "").strip()
+                        btn_label = f"📘 Áp dụng DĐ" if src_name == "Dược điển" else f"📄 Áp dụng TCNL" if src_name == "Tiêu chuẩn nguyên liệu" else f"📙 Áp dụng COA" if src_name == "COA" else f"📗 Áp dụng MOA"
+                        with action_cols[s_idx]:
+                            if val_src and val_src != "Nhập thủ công":
+                                st.button(
+                                    btn_label,
+                                    key=f"btn_get_src_{src_name}_{row_id}",
+                                    use_container_width=True,
+                                    on_click=_on_ho_so_apply_single_limit,
+                                    args=(row_id, val_src),
+                                )
+                                
+                    with action_cols[-2]:
+                        st.button(
+                            "🗑️ Xóa",
+                            key=f"btn_ho_so_del_card_{row_id}",
+                            use_container_width=True,
+                            help="Xóa chỉ tiêu này khỏi hồ sơ",
+                            on_click=_on_ho_so_delete_card,
+                            args=(row_id,),
+                        )
+
+                st.markdown("<div style='margin-bottom: 8px;'></div>", unsafe_allow_html=True)
+        else:
+            # ── CHẾ ĐỘ BẢNG LƯỚI GỌN (GRID EDITOR) ──
+            col_config = {}
+            col_config["STT"] = st.column_config.NumberColumn("STT", width="small", min_value=1, format="%d", disabled=True)
+            col_config["Tên Chỉ Tiêu"] = st.column_config.TextColumn("Tên Chỉ Tiêu", width="large")
+            for src in source_labels:
+                col_config[src] = st.column_config.TextColumn(src, width="medium")
+            if "Đánh giá & Khuyến nghị" in scan_df.columns:
+                col_config["Đánh giá & Khuyến nghị"] = st.column_config.TextColumn("Đánh giá & Khuyến nghị", width="medium", disabled=True)
+            col_config["✅ Chọn"] = st.column_config.CheckboxColumn("✅ Chọn", default=True)
+            col_config["Giới hạn chốt"] = st.column_config.TextColumn("Giới hạn chốt", width="large")
+            
+            # Ẩn các cột nội bộ
+            display_cols = [c for c in scan_df.columns if not c.startswith("_")]
+            editor_ver = st.session_state.get("_ho_so_editor_ver", 0)
+
+            st.data_editor(
+                scan_df[display_cols],
+                column_config=col_config,
+                disabled=source_labels + (["Đánh giá & Khuyến nghị"] if "Đánh giá & Khuyến nghị" in display_cols else []),
+                num_rows="dynamic",
+                hide_index=True,
+                use_container_width=True,
+                key=f"ho_so_comparison_editor_{editor_ver}"
+            )
+        
+        # ── 4. BỘ XEM & SOI TÀI LIỆU SONG SONG (Side-by-Side Dual Document & Snippet Inspector) ──
+        st.markdown("<div style='margin-top: 20px;'></div>", unsafe_allow_html=True)
+        with st.expander("🔍 **Bộ Soi & Đối Chiếu Văn Bản Gốc Song Song (Dược Điển ⟷ COA / MOA)**", expanded=True):
+            st.caption("Xem đối chiếu trực quan văn bản gốc từ Dược điển và COA. Hệ thống tự động lọc bỏ các thông tin rác và làm nổi bật đúng đoạn quy định chỉ tiêu.")
+            
+            raw_docs_text = st.session_state.get("ho_so_raw_docs_text", {})
+            criteria_options = scan_df["Tên Chỉ Tiêu"].tolist()
+            
+            if criteria_options:
+                c_sel1, c_sel2 = st.columns([2.5, 1.5])
+                with c_sel1:
+                    selected_inspect_name = st.selectbox(
+                        "📌 Chọn chỉ tiêu cần soi:",
+                        options=criteria_options,
+                        index=0,
+                        key="ho_so_dual_inspector_selector"
+                    )
+                with c_sel2:
+                    insp_view_mode = st.radio(
+                        "Kiểu xem văn bản:",
+                        options=["📑 Đoạn trích rút gọn", "📜 Toàn văn trang"],
+                        horizontal=True,
+                        key="ho_so_inspector_view_mode"
+                    )
+                
+                # Tìm dòng chỉ tiêu tương ứng
+                matched_rows = scan_df[scan_df["Tên Chỉ Tiêu"] == selected_inspect_name]
+                if not matched_rows.empty:
+                    target_row = matched_rows.iloc[0]
+                    dd_limit = str(target_row.get("Dược điển", "") or "").strip()
+                    coa_limit = str(target_row.get("COA", "") or "").strip()
+                    
+                    keywords_to_highlight = []
+                    name_parts = selected_inspect_name.replace("/", " ").replace("-", " ").replace("(", " ").replace(")", " ").split()
+                    keywords_to_highlight.extend([p.strip() for p in name_parts if len(p.strip()) >= 3])
+                    keywords_to_highlight.extend(["Assay", "Appearance", "Identification", "Alkalinity", "Acidity", "Loss on drying", "Aldehyde", "Lead", "Heavy metals", "Arsenic", "Mercury", "Solubility", "Water", "Chì", "Định lượng", "Tính chất", "Định tính", "Độ kiềm", "Mất khối lượng", "Sấy", "Aldehyd", "Kim loại nặng", "Procedure 1", "Procedure 2", "Definition"])
+                    
+                    insp_col_left, insp_col_right = st.columns(2)
+                    
+                    # ── CỘT TRÁI: DƯỢC ĐIỂN ──
+                    with insp_col_left:
+                        st.markdown("<div style='background: #e3f2fd; padding: 8px 12px; border-radius: 6px; font-weight: 700; color: #1565c0; margin-bottom: 8px;'>📘 DƯỢC ĐIỂN (Văn bản gốc)</div>", unsafe_allow_html=True)
+                        
+                        # Hiển thị thẻ thông tin chuẩn bóc tách bởi AI Vision
+                        if dd_limit and dd_limit != "—" and dd_limit != "Nhập thủ công":
+                            esc_insp_name = html.escape(str(selected_inspect_name), quote=True)
+                            esc_dd_limit = html.escape(str(dd_limit), quote=True)
+                            st.markdown(f"""
+                            <div style='background: #ffffff; border: 1px solid #bbdefb; border-left: 3px solid #1976d2; border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; font-size: 13px; line-height: 1.6;'>
+                                <div style='color: #1976d2; font-weight: 600; font-size: 11px; margin-bottom: 4px;'>📑 Dữ Liệu Bóc Tách Từ Dược Điển</div>
+                                <div style='color: #1d1d1f;'>
+                                    • <b>Chỉ tiêu:</b> {esc_insp_name}<br>
+                                    • <b>Tiêu chuẩn (Specification):</b> <span style='color: #1976d2; font-weight: 600;'>{esc_dd_limit}</span>
+                                </div>
+                            </div>
+                            """, unsafe_allow_html=True)
+                        
+                        dd_pages = raw_docs_text.get("Dược điển", [])
+                        if dd_pages:
+                            found_any_dd = False
+                            for page_info in dd_pages:
+                                p_num = page_info["page"]
+                                p_txt = page_info["text"]
+                                norm_p = _normalize_name(p_txt)
+                                
+                                # Kiểm tra xem trang có chứa từ khóa của chỉ tiêu không
+                                if any(kw in norm_p for kw in [_normalize_name(k) for k in keywords_to_highlight if len(k) >= 3]):
+                                    found_any_dd = True
+                                    if insp_view_mode == "📑 Đoạn trích rút gọn":
+                                        snippets = _extract_relevant_snippets(p_txt, keywords_to_highlight)
+                                        for snip in snippets:
+                                            highlighted_html = _highlight_keywords_in_text(snip, keywords_to_highlight)
+                                            st.markdown(f"""
+                                            <div style='background: #ffffff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 10px; margin-bottom: 8px; font-family: monospace; font-size: 12px; line-height: 1.6;'>
+                                                <div style='color: #0071e3; font-weight: 600; font-size: 11px; margin-bottom: 4px;'>📄 Trang {p_num} (Trích đoạn liên quan)</div>
+                                                <div style='color: #1d1d1f; white-space: pre-wrap;'>{highlighted_html}</div>
+                                            </div>
+                                            """, unsafe_allow_html=True)
+                                    else:
+                                        # Chế độ xem toàn văn
+                                        highlighted_html = _highlight_keywords_in_text(p_txt, keywords_to_highlight)
+                                        st.markdown(f"""
+                                        <div style='background: #ffffff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 10px; margin-bottom: 8px; max-height: 320px; overflow-y: auto; font-family: monospace; font-size: 12px; line-height: 1.6; white-space: pre-wrap;'>
+                                            <div style='color: #0071e3; font-weight: 600; font-size: 11px; margin-bottom: 4px; border-bottom: 1px dashed #e0e0e0; padding-bottom: 2px;'>📄 Toàn văn Trang {p_num}</div>
+{highlighted_html}
+                                        </div>
+                                        """, unsafe_allow_html=True)
+                            if not found_any_dd:
+                                st.info("ℹ️ Không tìm thấy đoạn văn bản trực tiếp trong chuyên luận Dược điển.")
+                        else:
+                            st.caption("Chưa có nội dung văn bản Dược điển để hiển thị.")
+                            
+                    # ── CỘT PHẢI: COA NHÀ SẢN XUẤT ──
+                    with insp_col_right:
+                        st.markdown("<div style='background: #fff3e0; padding: 8px 12px; border-radius: 6px; font-weight: 700; color: #e65100; margin-bottom: 8px;'>📙 COA NHÀ SẢN XUẤT (Văn bản gốc)</div>", unsafe_allow_html=True)
+                        
+                        # Hiển thị thẻ thông tin chuẩn bóc tách bởi AI Vision
+                        if coa_limit and coa_limit != "—" and coa_limit != "Nhập thủ công":
+                            esc_coa_insp_name = html.escape(str(selected_inspect_name), quote=True)
+                            esc_coa_limit = html.escape(str(coa_limit), quote=True)
+                            st.markdown(f"""
+                            <div style='background: #ffffff; border: 1px solid #ffe0b2; border-left: 3px solid #e65100; border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; font-size: 13px; line-height: 1.6;'>
+                                <div style='color: #e65100; font-weight: 600; font-size: 11px; margin-bottom: 4px;'>📑 Dữ Liệu Bóc Tách Từ COA</div>
+                                <div style='color: #1d1d1f;'>
+                                    • <b>Chỉ tiêu:</b> {esc_coa_insp_name}<br>
+                                    • <b>Tiêu chuẩn (Specification):</b> <span style='color: #e65100; font-weight: 600;'>{esc_coa_limit}</span>
+                                </div>
+                            </div>
+                            """, unsafe_allow_html=True)
+                        
+                        coa_pages = raw_docs_text.get("COA", [])
+                        if coa_pages:
+                            found_any_coa = False
+                            for page_info in coa_pages:
+                                p_num = page_info["page"]
+                                p_txt = page_info["text"]
+                                norm_p = _normalize_name(p_txt)
+                                
+                                # Kiểm tra xem trang có chứa từ khóa của chỉ tiêu không
+                                if any(kw in norm_p for kw in [_normalize_name(k) for k in keywords_to_highlight if len(k) >= 3]):
+                                    found_any_coa = True
+                                    if insp_view_mode == "📑 Đoạn trích rút gọn":
+                                        snippets = _extract_relevant_snippets(p_txt, keywords_to_highlight)
+                                        for snip in snippets:
+                                            highlighted_html = _highlight_keywords_in_text(snip, keywords_to_highlight)
+                                            st.markdown(f"""
+                                            <div style='background: #ffffff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 10px; margin-bottom: 8px; font-family: monospace; font-size: 12px; line-height: 1.6;'>
+                                                <div style='color: #e65100; font-weight: 600; font-size: 11px; margin-bottom: 4px;'>📄 Trang {p_num} (Trích đoạn liên quan)</div>
+                                                <div style='color: #1d1d1f; white-space: pre-wrap;'>{highlighted_html}</div>
+                                            </div>
+                                            """, unsafe_allow_html=True)
+                                    else:
+                                        # Chế độ xem toàn văn
+                                        highlighted_html = _highlight_keywords_in_text(p_txt, keywords_to_highlight)
+                                        st.markdown(f"""
+                                        <div style='background: #ffffff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 10px; margin-bottom: 8px; max-height: 320px; overflow-y: auto; font-family: monospace; font-size: 12px; line-height: 1.6; white-space: pre-wrap;'>
+                                            <div style='color: #e65100; font-weight: 600; font-size: 11px; margin-bottom: 4px; border-bottom: 1px dashed #e0e0e0; padding-bottom: 2px;'>📄 Toàn văn Trang {p_num}</div>
+{highlighted_html}
+                                        </div>
+                                        """, unsafe_allow_html=True)
+                            if not found_any_coa:
+                                st.info("ℹ️ Không tìm thấy đoạn văn bản trực tiếp trong phiếu kiểm nghiệm COA.")
+                        else:
+                            st.caption("Chưa có nội dung văn bản COA để hiển thị.")
+            else:
+                st.caption("Chưa có danh sách chỉ tiêu để thực hiện đối chiếu văn bản.")
+
+        st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
+        
+        # Nút chuyển sang bước gán SOP mẫu
         if st.button("➡️ Xác Nhận Chốt & Chọn Phương Pháp Mẫu", type="primary", use_container_width=True):
-            df_to_save = edited_df.copy().reset_index(drop=True)
+            if tbl_view_mode != "📑 Xuống dòng đầy đủ (Xem chi tiết 100%)":
+                _sync_ho_so_comparison_editor_data()
+            df_to_save = _ensure_row_ids(st.session_state.ho_so_scan_df).copy().reset_index(drop=True)
+
             for idx in range(len(df_to_save)):
                 df_to_save.at[idx, "STT"] = idx + 1
                 for src in source_labels:
@@ -707,8 +1377,9 @@ def render_ho_so_phase_2():
         st.markdown("#### 📋 Các chỉ tiêu đã bóc tách:")
     with c_trans_col:
         if st.button(_btn_label, type="secondary", use_container_width=True, help=_btn_help):
-            p3 = st.session_state.get("ho_so_p3", "Google API")
-            m3 = st.session_state.get("ho_so_m3", "gemini-1.5-flash")
+            _def_p3, _def_m3 = get_default_model_for_task("fast", provider_preference=st.session_state.get("ho_so_p3"))
+            p3 = st.session_state.get("ho_so_p3") or _def_p3
+            m3 = st.session_state.get("ho_so_m3") or _def_m3
             _do_bilingual = st.session_state.get("ho_so_bilingual", True)
 
             # Chọn hàm dịch phù hợp
@@ -845,11 +1516,12 @@ def render_ho_so_phase_2():
                 item_container = st.container()
 
             with item_container:
+                esc_label = html.escape(str(label), quote=True)
                 if not is_sub_dinh_tinh:
                     display_idx += 1
-                    st.markdown(f"<div style='margin-top: 25px; margin-bottom: 10px; font-weight: 600; font-size: 16px; color: {header_color};'>🔹 {display_idx}. {label}{note_suffix}</div>", unsafe_allow_html=True)
+                    st.markdown(f"<div style='margin-top: 25px; margin-bottom: 10px; font-weight: 600; font-size: 16px; color: {header_color};'>🔹 {display_idx}. {esc_label}{note_suffix}</div>", unsafe_allow_html=True)
                 else:
-                    st.markdown(f"<div style='margin-top: 5px; margin-bottom: 10px; font-weight: 600; font-size: 15px; color: #2c3e50;'>🔸 {label}{note_suffix}</div>", unsafe_allow_html=True)
+                    st.markdown(f"<div style='margin-top: 5px; margin-bottom: 10px; font-weight: 600; font-size: 15px; color: #2c3e50;'>🔸 {esc_label}{note_suffix}</div>", unsafe_allow_html=True)
 
                 if k == "dinh_tinh":
                     # Đặt thành rỗng để giữ dòng Định tính trong Word
@@ -989,7 +1661,8 @@ def render_ho_so_phase_2():
             is_from_phu_luc_h = bool(h_ph_luc)
             h_header_color = "#ff3b30" if is_from_phu_luc_h else "#6c3483"
             
-            st.markdown(f"<div style='margin-top: 25px; margin-bottom: 10px; font-weight: 600; font-size: 16px; color: {h_header_color};'>➡️ hsnl_{h_slot}: {h_label}</div>", unsafe_allow_html=True)
+            esc_h_label = html.escape(str(h_label), quote=True)
+            st.markdown(f"<div style='margin-top: 25px; margin-bottom: 10px; font-weight: 600; font-size: 16px; color: {h_header_color};'>➡️ hsnl_{h_slot}: {esc_h_label}</div>", unsafe_allow_html=True)
             
             # 4 trường nhập liệu
             col_hsnl_1, col_hsnl_2 = st.columns(2)
@@ -1113,10 +1786,20 @@ def render_ho_so_phase_2():
                     continue
                 hsnl_slot += 1
                 used_hsnl_slot_max = hsnl_slot
-                final_json[f"hsnl_ct_{hsnl_slot}"] = st.session_state.get(f"edit_hsnl_ct_{hk}", h_data.get("ten", ""))
-                final_json[f"hsnl_yc_{hsnl_slot}"] = st.session_state.get(f"edit_hsnl_yc_{hk}", h_data.get("yeu_cau", ""))
-                final_json[f"hsnl_pp_{hsnl_slot}"] = st.session_state.get(f"edit_hsnl_pp_{hk}", h_chot)
-                final_json[f"hsnl_gh_{hsnl_slot}"] = st.session_state.get(f"edit_hsnl_gh_{hk}", h_data.get("gioi_han", ""))
+                ten_raw = st.session_state.get(f"edit_hsnl_ct_{hk}", h_data.get("ten", ""))
+                gh_raw = st.session_state.get(f"edit_hsnl_gh_{hk}", h_data.get("gioi_han", ""))
+                pp_raw = st.session_state.get(f"edit_hsnl_pp_{hk}", h_chot)
+                
+                # Format cột 1: In đậm STT + Tên chỉ tiêu, xuống dòng là Giới hạn
+                final_json[f"hsnl_ct_{hsnl_slot}"] = f"<b>{hsnl_slot}. {ten_raw}</b>"
+                final_json[f"hsnl_gh_{hsnl_slot}"] = gh_raw
+                final_json[f"hsnl_yc_{hsnl_slot}"] = ""
+                
+                # Format cột 2: Phương pháp thử + chốt dòng Kết quả:
+                if pp_raw and not pp_raw.strip().endswith("Kết quả:") and not pp_raw.strip().endswith("Kết quả"):
+                    final_json[f"hsnl_pp_{hsnl_slot}"] = f"{pp_raw}\n<b>Kết quả:</b>"
+                else:
+                    final_json[f"hsnl_pp_{hsnl_slot}"] = pp_raw
             
             # Gán XOA_HANG cho các slot hsnl chưa dùng
             for i in range(used_hsnl_slot_max + 1, MAX_HSNL_SLOTS + 1):
@@ -1126,11 +1809,9 @@ def render_ho_so_phase_2():
                 final_json[f"hsnl_gh_{i}"] = "XOA_HANG"
 
             # --- ÁNH XẠ CÁC KEY SANG PLACEHOLDER THỰC TẾ TRONG WORD TEMPLATE ---
-            # Một số chỉ tiêu trong criteria_master.json có key khác với placeholder trong template
             KEY_MAPPINGS = {
                 "cam_quan": "tinh_chat",               # Cảm quan → placeholder tinh_chat
                 "cam_quan_dung_dich": "do_trong_mau_sac",  # Cảm quan dung dịch → do_trong_mau_sac
-                "tap_chat_lien_quan": "tap_chat_hplc",  # Tạp chất HPLC → placeholder tap_chat_hplc
             }
             for src_key, dest_key in KEY_MAPPINGS.items():
                 if src_key in final_json:
@@ -1140,32 +1821,44 @@ def render_ho_so_phase_2():
                     elif dest_key not in final_json:
                         final_json[dest_key] = val
 
+            # --- TỰ ĐỘNG PHÂN BIỆT ĐỊNH LƯỢNG HPLC VS ĐỊNH LƯỢNG CHUẨN ĐỘ ---
+            def is_hplc_text(text):
+                if not text or str(text).strip() in ["XOA_HANG", "XOA_DONG", ""]:
+                    return False
+                t_clean = str(text).lower()
+                hplc_indicators = [
+                    "hplc", "sắc ký", "sắc ký lỏng", "chromatograph", "cột sắc ký",
+                    "cột silica", "pha động", "detector", "đầu dò", "thời gian lưu",
+                    "diện tích pic", "tốc độ dòng", "thể tích tiêm", "tiêm dung dịch",
+                    "buồng tiêm", "bơm mẫu", "gradient", "nhiệt độ cột", "quang phổ hấp thụ uv ở bước sóng"
+                ]
+                return any(kw in t_clean for kw in hplc_indicators)
+
+            dl_raw_val = ""
+            if "dinh_luong_hplc" in final_json and final_json["dinh_luong_hplc"] not in ["XOA_HANG", "XOA_DONG", ""]:
+                dl_raw_val = final_json["dinh_luong_hplc"]
+            elif "dinh_luong" in final_json and final_json["dinh_luong"] not in ["XOA_HANG", "XOA_DONG", ""]:
+                dl_raw_val = final_json["dinh_luong"]
+
+            if dl_raw_val:
+                if is_hplc_text(dl_raw_val):
+                    final_json["dinh_luong_hplc"] = dl_raw_val
+                    final_json["dinh_luong"] = "XOA_HANG"
+                    final_json["bang_dinh_luong"] = "XOA_HANG"
+                else:
+                    final_json["dinh_luong"] = dl_raw_val
+                    final_json["dinh_luong_hplc"] = "XOA_HANG"
+                    final_json["bang_dinh_luong_hplc"] = "XOA_HANG"
+                    final_json["gioi_han"] = "XOA_HANG"
+
             # --- XỬ LÝ BẢNG LỒNG ĐỊNH TÍNH (nested table trong row 3) ---
-            # Dùng "DT_XOA" thay "XOA_HANG" cho dinh_tinh_a..f không có nội dung.
-            # Lý do: bảng lồng định tính nằm TRONG ô hàng định tính chính.
-            # Nếu dùng "XOA_HANG", khi word_exporter đọc đệ quy (.//w:t) vào bảng lồng,
-            # text của hàng cha sẽ chứa "XOA_HANG" → hàng cha bị xóa nhầm.
-            # "DT_XOA" được xử lý riêng trong word_exporter (BƯỚC 0b) — xóa cả 2 rows
-            # liên tiếp (heading + checkbox "Đúng/Không đúng") khi phương pháp không có.
             _DT_SUBS = ["dinh_tinh_a", "dinh_tinh_b", "dinh_tinh_c",
                         "dinh_tinh_d", "dinh_tinh_e", "dinh_tinh_f"]
             _dt_main_val = str(final_json.get("dinh_tinh", "XOA_HANG")).strip().upper()
-            # QUAN TRỌNG: dùng "not in" thuần túy, KHÔNG dùng "_dt_main_val and ..."
-            # vì khi dinh_tinh="" (chuỗi rỗng), "" and ... = "" = False (falsy) → sai!
-            # dinh_tinh="" = có định tính (chỉ là sub-tests a..f chứa nội dung thực tế)
-            # dinh_tinh="XOA_HANG" = KHÔNG có định tính → mới xóa
             _dt_main_active = _dt_main_val not in ["XOA_HANG", "XOA_DONG"]
 
-            # bang_dinh_tinh LUÔN LUÔN là "" (KHÔNG BAO GIỜ "DT_XOA").
-            # Lý do: {{ bang_dinh_tinh }} nằm CÙNG CELL với {{ dinh_tinh_a }} trong Row 0
-            # của nested table. Nếu gán "DT_XOA" thì cell của Row A sẽ chứa
-            # "DT_XOA" + "A. Theo..." → BƯỚC 0b nhận diện DT_XOA và XÓA NHẦM Row A.
-            # Khi định tính không có (XOA_HANG): tất cả dinh_tinh_a..f = "DT_XOA"
-            # → BƯỚC 0b sẽ tự xóa hết 12 rows của nested table.
             final_json["bang_dinh_tinh"] = ""
 
-            # Từng phương pháp con: dùng DT_XOA nếu không có nội dung;
-            # nếu có nội dung → thêm nhãn chữ cái (A., B., C...) để dễ nhận biết trong Word.
             _DT_LABELS = ["A", "B", "C", "D", "E", "F"]
             for _idx, _sub_k in enumerate(_DT_SUBS):
                 _sub_raw = final_json.get(_sub_k, "")
@@ -1174,7 +1867,6 @@ def render_ho_so_phase_2():
                 if _sub_upper in ["", "XOA_HANG", "XOA_DONG"] or not _sub_str:
                     final_json[_sub_k] = "DT_XOA"
                 else:
-                    # Thêm nhãn chữ cái nếu chưa có (tránh thêm trùng khi render lại)
                     _lbl = _DT_LABELS[_idx]
                     _prefixes_to_check = [
                         f"{_lbl}.", f"{_lbl} .", f"{_lbl}:",
@@ -1185,25 +1877,35 @@ def render_ho_so_phase_2():
                         for p in _prefixes_to_check
                     )
                     if not _already_labeled:
-                        final_json[_sub_k] = f"{_lbl}. {_sub_str}"
-                    # Nếu đã có nhãn → giữ nguyên
-
+                        _formatted_dt = f"<b>{_lbl}.</b> {_sub_str}"
+                    else:
+                        _formatted_dt = _sub_str
+                    
+                    final_json[_sub_k] = _formatted_dt
 
             # --- XỬ LÝ CÁC THAM SỐ ĐIỀU KIỆN SẮC KÝ HPLC ---
-            # Template có các placeholder điều kiện HPLC trong hàng header của bảng Định lượng HPLC
-            # Nếu dinh_luong_hplc hoặc tap_chat_lien_quan bị xóa → set các param về XOA_HANG tương ứng
             HPLC_CONDITION_PARAMS = [
                 "gioi_han", "cot", "detector", "toc_do_dong",
                 "nhiet_do_cot", "nhiet_do_buong_tiem", "the_tich_tiem",
                 "thoi_gian_chay", "chuan_doi_chieu",
                 "thich_hop_he_thong_1", "thich_hop_he_thong_2",
-                "thich_hop_he_thong_3", "thich_hop_he_thong_4"
+                "thich_hop_he_thong_3", "thich_hop_he_thong_4",
+                "cot_2", "detector_2", "toc_do_dong_2", "nhiet_do_cot_2", "nhiet_do_buong_tiem_2", "the_tich_tiem_2", "thoi_gian_chay_2",
+                "cot_3", "detector_3", "toc_do_dong_3", "nhiet_do_cot_3", "nhiet_do_buong_tiem_3", "the_tich_tiem_3", "thoi_gian_chay_3"
             ]
             hplc_val = str(final_json.get("dinh_luong_hplc", "XOA_HANG")).strip().upper()
-            tc_val = str(final_json.get("tap_chat_lien_quan", "XOA_HANG")).strip().upper()
             is_hplc_val_active = hplc_val and hplc_val not in ["XOA_HANG", "XOA_DONG"]
-            is_tc_val_active = tc_val and tc_val not in ["XOA_HANG", "XOA_DONG"]
-            is_hplc_active = is_hplc_val_active or is_tc_val_active
+
+            # Thu thập danh sách các phép thử tạp chất HPLC riêng biệt
+            tc_list = []
+            if "tap_chat_lien_quan" in final_json and str(final_json["tap_chat_lien_quan"]).strip() not in ["XOA_HANG", "XOA_DONG", ""]:
+                tc_list.append(final_json["tap_chat_lien_quan"])
+            if "tap_chat_hplc" in final_json and str(final_json["tap_chat_hplc"]).strip() not in ["XOA_HANG", "XOA_DONG", ""]:
+                if final_json["tap_chat_hplc"] not in tc_list:
+                    tc_list.append(final_json["tap_chat_hplc"])
+
+            is_tc_active = len(tc_list) > 0
+            is_hplc_active = is_hplc_val_active or is_tc_active
 
             # Tự động bóc tách tham số HPLC từ nội dung đã chốt
             def extract_hplc_param_from_text(text):
@@ -1243,22 +1945,22 @@ def render_ho_so_phase_2():
             if is_hplc_val_active:
                 extracted_params = extract_hplc_param_from_text(final_json.get("dinh_luong_hplc", ""))
             
-            if is_tc_val_active:
-                tc_extracted = extract_hplc_param_from_text(final_json.get("tap_chat_lien_quan", ""))
+            if is_tc_active:
+                tc_extracted = extract_hplc_param_from_text(tc_list[0])
                 for pk, pv in tc_extracted.items():
                     if not extracted_params.get(pk) and pv:
                         extracted_params[pk] = pv
 
             for param in HPLC_CONDITION_PARAMS:
-                # Riêng gioi_han chỉ hoạt động nếu dinh_luong_hplc hoạt động
                 if param == "gioi_han":
                     final_json[param] = "" if is_hplc_val_active else "XOA_HANG"
+                elif param.endswith("_2") or param.endswith("_3"):
+                    # Các tham số phụ cho Form 2 & Form 3 tạp chất
+                    final_json[param] = "XOA_HANG"
                 else:
-                    # Nếu param được bóc tách từ nội dung và có giá trị -> điền vào
                     if param in extracted_params and extracted_params[param]:
                         final_json[param] = extracted_params[param]
                     elif param not in final_json or not str(final_json.get(param, "")).strip():
-                        # Nếu không bóc tách được nhưng HPLC vẫn hoạt động -> giữ trống, ngược lại -> XOA_HANG
                         final_json[param] = "" if is_hplc_active else "XOA_HANG"
 
             # Tự động lược bỏ phần "A. Điều kiện sắc ký" và bảng chương trình chạy Gradient để không lặp lại trong nội dung kết xuất
@@ -1282,19 +1984,15 @@ def render_ho_so_phase_2():
                     line_strip = line.strip()
                     cleaned_line = line_clean_for_regex(line_strip)
                     
-                    # Lược bỏ các dòng chứa bảng markdown (Gradient) để không in ra ô kết quả thô
                     if line_strip.count("|") >= 2:
                         continue
                     
-                    # Loại bỏ tiền tố dạng "A. " hoặc "a. "
                     cleaned_without_prefix = re.sub(r'^[a-zA-Z]\.\s*', '', cleaned_line).strip()
                     
-                    # Nếu bắt đầu phần A
                     if a_pattern.match(cleaned_without_prefix):
                         in_section_a = True
                         continue
                         
-                    # Nếu bắt đầu phần B
                     if b_pattern.match(cleaned_without_prefix):
                         in_section_a = False
                         
@@ -1325,11 +2023,9 @@ def render_ho_so_phase_2():
                         if line_str.endswith("|"):
                             parts = parts[:-1]
                             
-                        # Skip separator line
                         if any(p and all(c in "-: " for c in p) for p in parts):
                             continue
                             
-                        # Skip header line
                         parts_joined = " ".join(parts).lower()
                         if any(w in parts_joined for w in ["thời gian", "time", "pha động", "dung dịch", "a (%)", "b (%)"]):
                             continue
@@ -1346,18 +2042,11 @@ def render_ho_so_phase_2():
                 return rows
 
             def split_tap_chat_at_gradient(text, has_gradient):
-                """
-                Tách nội dung tap_chat thành 2 phần để đặt bảng Gradient đúng vị trí:
-                  - Phần A (tap_chat_hplc_a): nội dung từ đầu đến hết dòng tiêu đề Gradient
-                  - Phần B (tap_chat_hplc_b): nội dung tiếp theo sau bảng Gradient
-                Nếu không có gradient hoặc không tìm thấy tiêu đề: toàn bộ vào phần A, phần B rỗng.
-                """
                 if not has_gradient or not text:
                     return text, ""
                 
                 lines = text.split("\n")
                 gradient_heading_idx = None
-                # Tìm dòng tiêu đề "Chương trình chạy máy" hoặc "Gradient"
                 for idx, line in enumerate(lines):
                     line_clean = line.strip().replace("**", "").lower()
                     if any(kw in line_clean for kw in [
@@ -1369,18 +2058,13 @@ def render_ho_so_phase_2():
                         break
                 
                 if gradient_heading_idx is None:
-                    # Không tìm thấy tiêu đề → toàn bộ vào phần A
                     return text, ""
                 
-                # Phần A: từ đầu đến hết dòng tiêu đề (bao gồm tiêu đề)
                 part_a_lines = lines[:gradient_heading_idx + 1]
-                # Phần B: từ sau tiêu đề trở đi
-                # Bỏ qua các dòng là hàng của markdown table (| ... |) trong phần B
                 remaining = lines[gradient_heading_idx + 1:]
                 part_b_lines = []
                 for ln in remaining:
                     ln_strip = ln.strip()
-                    # Bỏ qua dòng markdown table (| col | col |) — đã được đặt vào bảng Word
                     if ln_strip.startswith("|") or (ln_strip and all(c in "-| " for c in ln_strip)):
                         continue
                     part_b_lines.append(ln)
@@ -1389,23 +2073,17 @@ def render_ho_so_phase_2():
                 part_b = "\n".join(part_b_lines).lstrip("\n")
                 return part_a, part_b
 
-            # Trích xuất chương trình chạy Gradient từ nội dung HPLC hoặc Tạp chất trước khi strip
+            # Trích xuất chương trình chạy Gradient
             gradient_rows = []
             if is_hplc_val_active:
                 gradient_rows = extract_gradient_table_from_text(final_json.get("dinh_luong_hplc", ""))
-            if not gradient_rows and is_tc_val_active:
-                gradient_rows = extract_gradient_table_from_text(final_json.get("tap_chat_lien_quan", ""))
+            if not gradient_rows and is_tc_active:
+                gradient_rows = extract_gradient_table_from_text(tc_list[0])
             
             has_gradient = len(gradient_rows) > 0
-            # QUAN TRỌNG: Dùng "GR_XOA" thay vì "XOA_HANG" cho bảng Gradient.
-            # Lý do: Bảng Gradient là bảng LỒNG bên trong ô của hàng tap_chat_hplc.
-            # Khi word_exporter dùng .//w:t để thu thập cell text, nó đọc đệ quy
-            # vào cả bảng lồng. Nếu dùng "XOA_HANG", hàng cha (tap_chat_hplc) sẽ
-            # bị đánh dấu xóa nhầm vì cell text của nó chứa "XOA_HANG" từ bảng lồng.
-            # "GR_XOA" được xử lý riêng trong word_exporter (Bước 0) trước bước XOA_HANG.
             final_json["bang_gradient"] = "" if has_gradient else "GR_XOA"
             
-            for i in range(1, 16):  # Bao phủ tối đa 15 dòng gradient trong template
+            for i in range(1, 16):
                 tg_key = f"gr_tg_{i}"
                 a_key = f"gr_a_{i}"
                 b_key = f"gr_b_{i}"
@@ -1415,7 +2093,6 @@ def render_ho_so_phase_2():
                     final_json[a_key] = row_data["pha_a"]
                     final_json[b_key] = row_data["pha_b"]
                 else:
-                    # Dùng GR_XOA (không phải XOA_HANG) để tránh nhiễu với hàng cha
                     final_json[tg_key] = "GR_XOA"
                     final_json[a_key] = "GR_XOA"
                     final_json[b_key] = "GR_XOA"
@@ -1423,38 +2100,62 @@ def render_ho_so_phase_2():
             # Áp dụng strip để lược bỏ A. Điều kiện sắc ký và bảng Gradient
             if is_hplc_val_active:
                 stripped_hplc = strip_hplc_conditions_section(final_json.get("dinh_luong_hplc", ""))
-                # Tách nội dung thành 2 phần quanh bảng Gradient (tương tự tap_chat_hplc):
-                #   dinh_luong_hplc_a → trước bảng (đến hết dòng "Chương trình chạy máy")
-                #   dinh_luong_hplc_b → sau bảng (phần còn lại)
                 dl_part_a, dl_part_b = split_tap_chat_at_gradient(stripped_hplc, has_gradient)
                 final_json["dinh_luong_hplc_a"] = dl_part_a
                 final_json["dinh_luong_hplc_b"] = dl_part_b
-                final_json["dinh_luong_hplc"] = stripped_hplc  # giữ fallback
+                final_json["dinh_luong_hplc"] = stripped_hplc
+                final_json["bang_dinh_luong_hplc"] = ""
+            else:
+                final_json["dinh_luong_hplc_a"] = "XOA_HANG"
+                final_json["dinh_luong_hplc_b"] = "XOA_HANG"
+                final_json["dinh_luong_hplc"] = "XOA_HANG"
+                final_json["bang_dinh_luong_hplc"] = "XOA_HANG"
             
-            if is_tc_val_active:
-                stripped_tc = strip_hplc_conditions_section(final_json.get("tap_chat_lien_quan", ""))
-                final_json["tap_chat_lien_quan"] = stripped_tc
-                # Tách nội dung thành 2 phần để bảng Gradient xuất hiện đúng vị trí trong Word:
-                #   tap_chat_hplc_a → trước bảng (đến hết dòng tiêu đề "Chương trình chạy máy")
-                #   tap_chat_hplc_b → sau bảng (phần còn lại)
-                tc_part_a, tc_part_b = split_tap_chat_at_gradient(stripped_tc, has_gradient)
-                final_json["tap_chat_hplc_a"] = tc_part_a
-                final_json["tap_chat_hplc_b"] = tc_part_b
-                # Giữ lại tap_chat_hplc cho các phiên bản cũ / fallback
-                final_json["tap_chat_hplc"] = stripped_tc
+            # --- ĐIỀN CHÍNH XÁC VÀO CÁC FORM TẠP CHẤT HPLC (1, 2, 3) ---
+            # Form 1:
+            if len(tc_list) >= 1:
+                tc1_raw = tc_list[0]
+                stripped_tc1 = strip_hplc_conditions_section(tc1_raw)
+                tc1_a, tc1_b = split_tap_chat_at_gradient(stripped_tc1, has_gradient)
+                final_json["tap_chat_1_gh"] = ""
+                final_json["tap_chat_1_a"] = tc1_a
+                final_json["tap_chat_1_b"] = tc1_b
+                final_json["tap_chat_hplc_a"] = tc1_a
+                final_json["tap_chat_hplc_b"] = tc1_b
+                final_json["tap_chat_hplc"] = stripped_tc1
+            else:
+                final_json["tap_chat_1_gh"] = "XOA_HANG"
+                final_json["tap_chat_1_a"] = "XOA_HANG"
+                final_json["tap_chat_1_b"] = "XOA_HANG"
+                final_json["tap_chat_hplc_a"] = "XOA_HANG"
+                final_json["tap_chat_hplc_b"] = "XOA_HANG"
+                final_json["tap_chat_hplc"] = "XOA_HANG"
 
-            # Đảm bảo tap_chat_hplc_a và tap_chat_hplc_b luôn có giá trị
-            # (phòng trường hợp is_tc_val_active = False hoặc không có HPLC tạp chất)
-            if "tap_chat_hplc_a" not in final_json:
-                final_json["tap_chat_hplc_a"] = final_json.get("tap_chat_hplc", "")
-            if "tap_chat_hplc_b" not in final_json:
-                final_json["tap_chat_hplc_b"] = ""
+            # Form 2:
+            if len(tc_list) >= 2:
+                tc2_raw = tc_list[1]
+                stripped_tc2 = strip_hplc_conditions_section(tc2_raw)
+                tc2_a, tc2_b = split_tap_chat_at_gradient(stripped_tc2, False)
+                final_json["tap_chat_2_gh"] = ""
+                final_json["tap_chat_2_a"] = tc2_a
+                final_json["tap_chat_2_b"] = tc2_b
+            else:
+                final_json["tap_chat_2_gh"] = "XOA_HANG"
+                final_json["tap_chat_2_a"] = "XOA_HANG"
+                final_json["tap_chat_2_b"] = "XOA_HANG"
 
-            # Đảm bảo dinh_luong_hplc_a và dinh_luong_hplc_b luôn có giá trị
-            if "dinh_luong_hplc_a" not in final_json:
-                final_json["dinh_luong_hplc_a"] = final_json.get("dinh_luong_hplc", "")
-            if "dinh_luong_hplc_b" not in final_json:
-                final_json["dinh_luong_hplc_b"] = ""
+            # Form 3:
+            if len(tc_list) >= 3:
+                tc3_raw = tc_list[2]
+                stripped_tc3 = strip_hplc_conditions_section(tc3_raw)
+                tc3_a, tc3_b = split_tap_chat_at_gradient(stripped_tc3, False)
+                final_json["tap_chat_3_gh"] = ""
+                final_json["tap_chat_3_a"] = tc3_a
+                final_json["tap_chat_3_b"] = tc3_b
+            else:
+                final_json["tap_chat_3_gh"] = "XOA_HANG"
+                final_json["tap_chat_3_a"] = "XOA_HANG"
+                final_json["tap_chat_3_b"] = "XOA_HANG"
 
             # Xử lý bảng đi kèm (hỗ trợ các bảng dùng chung bởi nhiều chỉ tiêu)
             # Gom nhóm các chỉ tiêu (parent) theo từng bảng đi kèm (table_key)
@@ -1517,9 +2218,14 @@ def render_ho_so_phase_3():
     with tab_dl:
         col_dl, col_rs = st.columns(2)
         with col_dl:
+            final_bytes = (
+                st.session_state.ho_so_final_io.getvalue()
+                if hasattr(st.session_state.ho_so_final_io, "getvalue")
+                else st.session_state.ho_so_final_io
+            )
             st.download_button(
                 label="📥 Tải Hồ Sơ (.docx)",
-                data=st.session_state.ho_so_final_io,
+                data=final_bytes,
                 file_name=st.session_state.ho_so_file_name,
                 mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 type="primary",
@@ -1644,6 +2350,21 @@ def render_ho_so():
     model_config = load_model_config()
     providers = list(model_config.keys())
 
+    def _ensure_ho_so_sel_defaults(prov_key: str, model_key: str, tier: str):
+        if not providers:
+            return
+        def_p, _ = get_default_model_for_task(tier)
+        if st.session_state.get(prov_key) not in providers:
+            st.session_state[prov_key] = def_p if def_p in providers else providers[0]
+        cur_p = st.session_state[prov_key]
+        opts = model_config.get(cur_p, [])
+        if opts and st.session_state.get(model_key) not in opts:
+            _, def_m_for_p = get_default_model_for_task(tier, provider_preference=cur_p)
+            st.session_state[model_key] = def_m_for_p if def_m_for_p in opts else opts[0]
+
+    _ensure_ho_so_sel_defaults("ho_so_sel_p2", "ho_so_sel_m2", "extraction")
+    _ensure_ho_so_sel_defaults("ho_so_sel_p3", "ho_so_sel_m3", "extraction")
+
     # Bước 1 luôn luôn hiển thị đầy đủ thông tin để người dùng xem/chỉnh sửa
     st.markdown("<h3 style='color: #0071e3;'>📋 Bước 1: Thông Tin & Tài Liệu Đầu Vào</h3>", unsafe_allow_html=True)
     with st.container(border=True):
@@ -1652,12 +2373,18 @@ def render_ho_so():
         c1_2.markdown("🌐 **AI Scanner:** Quét chỉ tiêu (Bước 1)")
         p2 = c2_2.selectbox("Provider Scan", providers, key="ho_so_sel_p2", label_visibility="collapsed")
         m2_options = model_config.get(p2, ["(Chưa có mô hình)"])
+        if m2_options and st.session_state.get("ho_so_sel_m2") not in m2_options:
+            _, _def_m2 = get_default_model_for_task("extraction", provider_preference=p2)
+            st.session_state["ho_so_sel_m2"] = _def_m2 if _def_m2 in m2_options else m2_options[0]
         m2 = c3_2.selectbox("Model Scan", m2_options, key="ho_so_sel_m2", label_visibility="collapsed")
 
         c1_3, c2_3, c3_3 = st.columns([1.5, 1, 1])
         c1_3.markdown("🧩 **AI Extractor:** Bóc tách SOP (Bước 2)")
         p3 = c2_3.selectbox("Provider Extract", providers, key="ho_so_sel_p3", label_visibility="collapsed")
         m3_options = model_config.get(p3, ["(Chưa có mô hình)"])
+        if m3_options and st.session_state.get("ho_so_sel_m3") not in m3_options:
+            _, _def_m3 = get_default_model_for_task("extraction", provider_preference=p3)
+            st.session_state["ho_so_sel_m3"] = _def_m3 if _def_m3 in m3_options else m3_options[0]
         m3 = c3_3.selectbox("Model Extract", m3_options, key="ho_so_sel_m3", label_visibility="collapsed")
 
         c1_4, c2_4, c3_4 = st.columns([1.5, 1, 1])
@@ -1768,6 +2495,41 @@ def render_ho_so():
                 if coa_files: source_buckets["COA"] = coa_files
                 if moa_files: source_buckets["MOA"] = moa_files
 
+                # Trích xuất văn bản thô theo trang để phục vụ Dual Document Inspector
+                raw_docs_text = {}
+                for label, files in source_buckets.items():
+                    raw_pages = []
+                    for f_obj in files:
+                        try:
+                            f_name = getattr(f_obj, "name", "file.pdf")
+                            f_bytes = f_obj.getvalue() if hasattr(f_obj, "getvalue") else f_obj.read()
+                            if hasattr(f_obj, "seek"): f_obj.seek(0)
+                            
+                            if f_name.lower().endswith(".pdf"):
+                                try:
+                                    import pypdf
+                                    import io
+                                    reader = pypdf.PdfReader(io.BytesIO(f_bytes))
+                                    for p_idx, page in enumerate(reader.pages):
+                                        p_txt = page.extract_text() or ""
+                                        if p_txt.strip():
+                                            raw_pages.append({"page": p_idx + 1, "text": p_txt})
+                                except Exception:
+                                    pass
+                            elif f_name.lower().endswith(".docx"):
+                                try:
+                                    import docx
+                                    import io
+                                    doc_in = docx.Document(io.BytesIO(f_bytes))
+                                    all_p = "\n".join([p.text for p in doc_in.paragraphs if p.text.strip()])
+                                    if all_p:
+                                        raw_pages.append({"page": 1, "text": all_p})
+                                except Exception:
+                                    pass
+                        except Exception:
+                            pass
+                    raw_docs_text[label] = raw_pages
+
                 draw_node(ph_node, "running", "Node 1: AI đang quét từng rổ tài liệu...", f"Đang xử lý {len(source_buckets)} nguồn song song.")
 
                 source_results = {}
@@ -1790,38 +2552,82 @@ def render_ho_so():
                             source_results[label] = []
                             st.warning(f"⚠️ Lỗi quét nguồn '{label}': {str(e)}")
 
-                draw_progress(ph_progress, 70, "Đang gộp và so sánh các nguồn...")
+                draw_progress(ph_progress, 70, "Đang đối chiếu ngữ nghĩa & đánh giá ma trận quyết định...")
 
-                # Gộp thành danh sách hợp nhất
-                unified_names, source_map = _merge_criteria_union(source_results)
+                # Áp dụng đối chiếu ngữ nghĩa nâng cao (Semantic Reconciliation)
+                g_keys = test_keys if p2 == "Google API" else None
+                o_keys = test_keys if p2 == "OpenAI" else None
+                try:
+                    ai_reconciled = tcnl_ai_semantic_reconciliation(source_results, p2, m2, g_keys, o_keys, bilingual)
+                except Exception as e:
+                    ai_reconciled = []
                 
-                # Tạo DataFrame so sánh với đầy đủ 4 cột
-                rows = []
-                for idx, name in enumerate(unified_names, 1):
-                    # Mặc định giới hạn chốt lấy theo mức ưu tiên: Tiêu chuẩn nguyên liệu -> Dược điển -> COA -> MOA
-                    limit_val = (source_map.get(name, {}).get("Tiêu chuẩn nguyên liệu", "") or
-                                 source_map.get(name, {}).get("Dược điển", "") or
-                                 source_map.get(name, {}).get("COA", "") or
-                                 source_map.get(name, {}).get("MOA", ""))
-                    row = {
-                        "STT": idx,
-                        "Tên Chỉ Tiêu": name,
-                        "Dược điển": source_map.get(name, {}).get("Dược điển", ""),
-                        "Tiêu chuẩn nguyên liệu": source_map.get(name, {}).get("Tiêu chuẩn nguyên liệu", ""),
-                        "COA": source_map.get(name, {}).get("COA", ""),
-                        "MOA": source_map.get(name, {}).get("MOA", ""),
-                        "✅ Chọn": True,
-                        "Giới hạn chốt": limit_val
-                    }
-                    rows.append(row)
+                source_labels = list(source_buckets.keys())
+                if ai_reconciled and isinstance(ai_reconciled, list) and len(ai_reconciled) > 0:
+                    rows = []
+                    for idx, item in enumerate(ai_reconciled, 1):
+                        name = item.get("ten_chi_tieu", f"Chỉ tiêu {idx}")
+                        src_vals = item.get("gia_tri_theo_nguon", {})
+                        row = {"_row_id": str(uuid.uuid4()), "STT": idx, "Tên Chỉ Tiêu": name}
+                        for src in source_labels:
+                            row[src] = src_vals.get(src, "")
+                        
+                        badge = item.get("danh_gia", "")
+                        rec = item.get("khuyen_nghi", "")
+                        chosen_val = item.get("gioi_han_chot", "")
+                        st_code = item.get("status_code", "none")
+                        
+                        row["Đánh giá & Khuyến nghị"] = badge
+                        row["_recommendation"] = rec
+                        row["_tightest_limit"] = chosen_val
+                        row["_status_code"] = st_code
+                        row["✅ Chọn"] = True
+                        row["Giới hạn chốt"] = chosen_val
+                        rows.append(row)
+                    scan_df = pd.DataFrame(rows)
+                else:
+                    # Fallback gộp hợp nhất
+                    unified_names, source_map = _merge_criteria_union(source_results)
+                    rows = []
+                    for idx, name in enumerate(unified_names, 1):
+                        limit_val = (source_map.get(name, {}).get("Tiêu chuẩn nguyên liệu", "") or
+                                     source_map.get(name, {}).get("Dược điển", "") or
+                                     source_map.get(name, {}).get("COA", "") or
+                                     source_map.get(name, {}).get("MOA", ""))
+                        row = {
+                            "_row_id": str(uuid.uuid4()),
+                            "STT": idx,
+                            "Tên Chỉ Tiêu": name,
+                            "✅ Chọn": True,
+                            "Giới hạn chốt": limit_val,
+                            "Đánh giá & Khuyến nghị": "🟢 Tương đương",
+                            "_recommendation": "",
+                            "_tightest_limit": limit_val,
+                            "_status_code": "equivalent"
+                        }
+                        for src in source_labels:
+                            row[src] = source_map.get(name, {}).get(src, "")
+                        rows.append(row)
+                    scan_df = pd.DataFrame(rows)
 
-                scan_df = pd.DataFrame(rows)
+                # Nếu chỉ chọn Tiếng Việt -> dọn sạch dấu gạch chéo song ngữ còn sót
+                if not bilingual and not scan_df.empty:
+                    cols_to_clean = ["Tên Chỉ Tiêu", "Giới hạn chốt"] + [c for c in scan_df.columns if c in source_labels]
+                    for col in cols_to_clean:
+                        if col in scan_df.columns:
+                            scan_df[col] = scan_df[col].apply(clean_bilingual_slashes_to_vietnamese)
 
-                draw_node(ph_node, "success", "Node 1: Quét hoàn tất", f"Đã phát hiện {len(rows)} chỉ tiêu từ các nguồn.")
+                draw_node(ph_node, "success", "Node 1: Quét hoàn tất", f"Đã phát hiện và đối chiếu {len(scan_df)} chỉ tiêu từ các nguồn.")
                 draw_progress(ph_progress, 100, "Hoàn tất! Đang chuyển sang bảng tích chọn...")
 
                 # Lưu vào session
-                st.session_state.ho_so_scan_df = scan_df
+                for k in list(st.session_state.keys()):
+                    if k.startswith("chk_ho_so_card_") or k.startswith("txt_ho_so_final_"):
+                        st.session_state.pop(k, None)
+                st.session_state["_ho_so_editor_ver"] = st.session_state.get("_ho_so_editor_ver", 0) + 1
+                st.session_state.ho_so_scan_df = _ensure_row_ids(scan_df)
+                st.session_state.ho_so_source_labels = list(source_buckets.keys())
+                st.session_state.ho_so_raw_docs_text = raw_docs_text
                 st.session_state.ho_so_p2 = p2
                 st.session_state.ho_so_m2 = m2
                 st.session_state.ho_so_p3 = p3

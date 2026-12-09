@@ -4,6 +4,7 @@ import os
 import time
 import streamlit.components.v1 as components
 from core.doc_processor import invalidate_instruction_cache
+from core.key_manager import get_default_model_for_task
 
 METHOD_FILE = "method_library.json"
 
@@ -126,7 +127,8 @@ def render_thu_vien():
                             with st.spinner("AI đang gợi ý thuộc tính..."):
                                 from core.ai_handler import call_ai_engine
                                 prompt = f"Hãy gợi ý danh sách các mã thuộc tính (Tag) và mô tả nhiệm vụ trích xuất tương ứng cho phương pháp '{edit_name.strip()}' (ID '{editing_id}'). Các mã thuộc tính bắt buộc phải chọn trong các từ khóa sau: {', '.join(criteria_keys)}.\nTrả về dạng JSON array của các object có 2 trường: ma_thuoc_tinh, mo_ta."
-                                suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT JSON array.", prompt, "Google API", "gemma-4-31b-it", is_json=True)
+                                _p, _m = get_default_model_for_task("fast")
+                                suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT JSON array.", prompt, _p, _m, is_json=True)
                                 try:
                                     import json
                                     tags_json = json.loads(suggestion)
@@ -307,7 +309,8 @@ def render_thu_vien():
                         with st.spinner("AI đang gợi ý thuộc tính..."):
                             from core.ai_handler import call_ai_engine
                             prompt = f"Hãy gợi ý danh sách các mã thuộc tính (Tag) và mô tả nhiệm vụ trích xuất tương ứng cho phương pháp '{ten_moi.strip()}' (ID '{ma_moi}'). Các mã thuộc tính bắt buộc phải chọn trong các từ khóa sau: {', '.join(criteria_keys)}.\nTrả về dạng JSON array của các object có 2 trường: ma_thuoc_tinh, mo_ta."
-                            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT JSON array.", prompt, "Google API", "gemma-4-31b-it", is_json=True)
+                            _p, _m = get_default_model_for_task("fast")
+                            suggestion = call_ai_engine("Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT JSON array.", prompt, _p, _m, is_json=True)
                             try:
                                 import json
                                 tags_json = json.loads(suggestion)

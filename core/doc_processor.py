@@ -722,116 +722,434 @@ def extract_sop_text_from_value(v):
     return str(v).strip()
 
 
-def safe_json_loads(json_str):
-    if not json_str: return {}
-    clean_str = json_str.replace("```json", "").replace("```", "").strip()
-    
-    # 1. Trích xuất ứng viên là Mảng hoặc Đối tượng để loại bỏ lời thoại rác của AI
-    array_start = clean_str.find('[')
-    array_end = clean_str.rfind(']')
-    
-    dict_start = clean_str.find('{')
-    dict_end = clean_str.rfind('}')
-    
-    candidates = []
-    
-    # Ưu tiên Mảng nếu có dấu ngoặc vuông và dấu mở ngoặc vuông xuất hiện trước dấu mở ngoặc nhọn
-    if array_start != -1 and array_end != -1 and array_end > array_start:
-        if dict_start == -1 or array_start < dict_start:
-            candidates.append(clean_str[array_start:array_end+1])
-            
-    # Ưu tiên Đối tượng nhọn
-    if dict_start != -1 and dict_end != -1 and dict_end > dict_start:
-        candidates.append(clean_str[dict_start:dict_end+1])
-        
-    # Thêm Mảng vào sau nếu chưa được thêm
-    if array_start != -1 and array_end != -1 and array_end > array_start:
-        cand = clean_str[array_start:array_end+1]
-        if cand not in candidates:
-            candidates.append(cand)
-            
-    candidates.append(clean_str)
+_JSON_ATOM_VALUE_RE = re.compile(r'^(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$')
 
-    def try_parse(s):
-        # 1. Standard json loads
-        try:
-            return json.loads(s, strict=False)
-        except Exception:
-            pass
-            
-        # 2. Fix unescaped backslashes
-        try:
-            fixed = re.sub(r'\\(?!["\\\/bfnrt]|u[0-9a-fA-F]{4})', r'\\\\', s)
-            return json.loads(fixed, strict=False)
-        except Exception:
-            pass
-            
-        # 3. Python ast.literal_eval fallback (very safe and flexible)
-        try:
-            temp = re.sub(r'\bnull\b', 'None', s)
-            temp = re.sub(r'\btrue\b', 'True', temp)
-            temp = re.sub(r'\bfalse\b', 'False', temp)
-            import ast
-            return ast.literal_eval(temp)
-        except Exception:
-            pass
-            
+
+def _fix_invalid_json_escapes(s: str) -> str:
+    """Escape invalid backslashes inside double-quoted JSON strings without altering string contents."""
+    out = []
+    in_string = False
+    escape = False
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if not in_string:
+            if ch == '"':
+                in_string = True
+            out.append(ch)
+            i += 1
+        else:
+            if escape:
+                escape = False
+                if ch in '"\\/bfnrt':
+                    out.append('\\' + ch)
+                elif ch == 'u':
+                    hex_part = s[i + 1:i + 5]
+                    if len(hex_part) == 4 and all(c in '0123456789abcdefABCDEF' for c in hex_part):
+                        out.append('\\u')
+                    else:
+                        out.append('\\\\u')
+                else:
+                    out.append('\\\\' + ch)
+                i += 1
+            else:
+                if ch == '\\':
+                    if i == n - 1:
+                        out.append('\\\\')
+                    else:
+                        escape = True
+                    i += 1
+                elif ch == '"':
+                    in_string = False
+                    out.append(ch)
+                    i += 1
+                else:
+                    out.append(ch)
+                    i += 1
+    return "".join(out)
+
+
+def _tokenize_json(s: str) -> list[tuple[str, str]]:
+    """Tokenize JSON text while preserving double-quoted string literals intact."""
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == '"':
+            j = i + 1
+            esc = False
+            closed = False
+            while j < n:
+                cj = s[j]
+                if esc:
+                    esc = False
+                elif cj == '\\':
+                    esc = True
+                elif cj == '"':
+                    closed = True
+                    j += 1
+                    break
+                j += 1
+            tokens.append(("STRING" if closed else "UNCLOSED_STRING", s[i:j]))
+            i = j
+        elif ch == '{':
+            tokens.append(("LBRACE", ch))
+            i += 1
+        elif ch == '}':
+            tokens.append(("RBRACE", ch))
+            i += 1
+        elif ch == '[':
+            tokens.append(("LBRACK", ch))
+            i += 1
+        elif ch == ']':
+            tokens.append(("RBRACK", ch))
+            i += 1
+        elif ch == ':':
+            tokens.append(("COLON", ch))
+            i += 1
+        elif ch == ',':
+            tokens.append(("COMMA", ch))
+            i += 1
+        elif ch.isspace():
+            j = i + 1
+            while j < n and s[j].isspace():
+                j += 1
+            tokens.append(("WS", s[i:j]))
+            i = j
+        else:
+            j = i + 1
+            while j < n and not s[j].isspace() and s[j] not in '"{}[]:,':
+                j += 1
+            tokens.append(("ATOM", s[i:j]))
+            i = j
+    return tokens
+
+
+def _repair_json_tokens(s: str) -> str:
+    """Repair invalid escapes, trailing commas, and missing commas outside string literals."""
+    escaped = _fix_invalid_json_escapes(s)
+    tokens = _tokenize_json(escaped)
+    out: list[str] = []
+    last_sig_type: str | None = None
+    last_sig_text: str = ""
+    ws_since_last: str = ""
+    n = len(tokens)
+
+    def _next_non_ws(start_idx: int) -> tuple[str, str] | None:
+        for k in range(start_idx, n):
+            if tokens[k][0] != "WS":
+                return tokens[k]
         return None
 
-    # Thử parse các candidate theo thứ tự ưu tiên
-    for cand in candidates:
-        res = try_parse(cand)
-        if res is not None:
-            return res
-            
-    # Fallback cuối cùng: Sửa dấu phẩy bị thiếu giữa các dòng thuộc tính trong candidate nhọn
-    target_candidate = clean_str[dict_start:dict_end+1] if (dict_start != -1 and dict_end != -1 and dict_end > dict_start) else clean_str
-    fixed_candidate = re.sub(r'("|\d|true|false|null|\]|\})\s*\n\s*"', r'\1,\n"', target_candidate)
-    res = try_parse(fixed_candidate)
-    if res is not None:
-        return res
+    for idx, (ttype, ttext) in enumerate(tokens):
+        if ttype == "WS":
+            ws_since_last += ttext
+            out.append(ttext)
+            continue
 
-    # Try simple key-value extraction using regex as a last resort
+        if ttype == "COMMA":
+            nxt = _next_non_ws(idx + 1)
+            if nxt is not None and nxt[0] in ("RBRACE", "RBRACK", "COMMA"):
+                # Drop trailing or duplicate comma before closing brace/bracket
+                continue
+            out.append(ttext)
+            last_sig_type = ttype
+            last_sig_text = ttext
+            ws_since_last = ""
+            continue
+
+        # Insert missing comma between adjacent value/key tokens outside strings
+        need_comma = False
+        if last_sig_type in ("RBRACE", "RBRACK") and ttype in ("STRING", "LBRACE", "LBRACK", "ATOM"):
+            need_comma = True
+        elif last_sig_type == "STRING" and ttype in ("STRING", "LBRACE", "LBRACK"):
+            if "\n" in ws_since_last or ttype in ("LBRACE", "LBRACK"):
+                need_comma = True
+        elif last_sig_type == "STRING" and ttype == "ATOM" and _JSON_ATOM_VALUE_RE.match(ttext):
+            if "\n" in ws_since_last:
+                need_comma = True
+        elif last_sig_type == "ATOM" and _JSON_ATOM_VALUE_RE.match(last_sig_text):
+            if ttype in ("STRING", "LBRACE", "LBRACK"):
+                need_comma = True
+            elif ttype == "ATOM" and _JSON_ATOM_VALUE_RE.match(ttext):
+                need_comma = True
+
+        if need_comma:
+            out.append(",")
+
+        out.append(ttext)
+        last_sig_type = ttype
+        last_sig_text = ttext
+        ws_since_last = ""
+
+    return "".join(out)
+
+
+def _safe_python_literal_eval(s: str) -> dict | list | None:
+    """Parse Python-style dict/list literals by converting null/true/false ONLY outside quoted strings."""
+    import ast
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    quote_char: str | None = None
+    escape = False
+    _TOKEN_MAP = {"null": "None", "true": "True", "false": "False"}
+
+    while i < n:
+        ch = s[i]
+        if quote_char is not None:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == '\\':
+                escape = True
+            elif ch == quote_char:
+                quote_char = None
+            i += 1
+        else:
+            if ch in ('"', "'"):
+                quote_char = ch
+                out.append(ch)
+                i += 1
+            elif ch.isalpha() or ch == '_':
+                j = i + 1
+                while j < n and (s[j].isalnum() or s[j] == '_'):
+                    j += 1
+                word = s[i:j]
+                out.append(_TOKEN_MAP.get(word, word))
+                i = j
+            else:
+                out.append(ch)
+                i += 1
+
     try:
-        extracted = {}
-        candidate = target_candidate
-        keys = re.findall(r'"([^"]+)"\s*:', candidate)
-        for i, key in enumerate(keys):
-            start_pos = candidate.find(f'"{key}"') + len(key) + 2
-            next_pos = len(candidate)
-            if i + 1 < len(keys):
-                next_key = keys[i+1]
-                next_pos = candidate.find(f'"{next_key}"', start_pos)
-            
-            val_segment = candidate[start_pos:next_pos].strip()
-            if val_segment.endswith(","):
-                val_segment = val_segment[:-1].strip()
-            if val_segment.endswith("}"):
-                if i == len(keys) - 1:
-                    val_segment = val_segment[:-1].strip()
-            
-            if val_segment.startswith('"') and val_segment.endswith('"'):
-                val_segment = val_segment[1:-1]
-            elif val_segment.startswith("'") and val_segment.endswith("'"):
-                val_segment = val_segment[1:-1]
-                
-            # Tránh làm hỏng cấu trúc lồng nhau bị cắt cụt bởi regex parser
-            if val_segment.startswith("{") and not val_segment.endswith("}"):
-                val_segment = ""
-            elif val_segment.startswith("[") and not val_segment.endswith("]"):
-                val_segment = ""
-            elif val_segment in ["{", "[", '{"', "['"]:
-                val_segment = ""
-                
-            extracted[key] = val_segment
-        if extracted:
-            return extracted
+        res = ast.literal_eval("".join(out))
+        if isinstance(res, (dict, list)):
+            return res
     except Exception:
         pass
+    return None
 
-    # Finally fallback to raising the error
-    fixed_str = re.sub(r'\\(?!["\\\/bfnrt]|u[0-9a-fA-F]{4})', r'\\\\', clean_str)
-    return json.loads(fixed_str, strict=False)
+
+def _find_balanced_span(text: str, start_idx: int, open_ch: str, close_ch: str) -> int | None:
+    """Find matching closing delimiter index using string-literal-aware depth tracking."""
+    if start_idx < 0 or start_idx >= len(text) or text[start_idx] != open_ch:
+        return None
+    depth = 0
+    quote_char: str | None = None
+    escape = False
+    for i in range(start_idx, len(text)):
+        ch = text[i]
+        if quote_char is not None:
+            if escape:
+                escape = False
+            elif ch == '\\':
+                escape = True
+            elif ch == quote_char:
+                quote_char = None
+        else:
+            if ch in ('"', "'"):
+                quote_char = ch
+            elif ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return i
+    return None
+
+
+def safe_json_loads(
+    json_str: str | None,
+    expected_type: str | None = None,
+    strict_type: bool = False,
+) -> dict | list | None:
+    exp: str | None = None
+    if isinstance(expected_type, str):
+        norm_exp = expected_type.strip().lower()
+        if norm_exp in ("list", "array"):
+            exp = "list"
+        elif norm_exp == "dict":
+            exp = "dict"
+
+    if not json_str or not str(json_str).strip():
+        return [] if exp == "list" else {}
+
+    raw = str(json_str).strip()
+
+    # Strip outer markdown code fences case-insensitively
+    stripped = re.sub(r'^```(?:json)?\s*', '', raw, flags=re.IGNORECASE)
+    stripped = re.sub(r'\s*```$', '', stripped).strip()
+
+    sources: list[str] = []
+    if raw.startswith(("{", "[")):
+        sources.append(raw)
+    if stripped and stripped not in sources:
+        sources.append(stripped)
+    for m in re.finditer(r'```(?:json)?\s*([\s\S]*?)\s*```', raw, flags=re.IGNORECASE):
+        inner = m.group(1).strip()
+        if inner and inner not in sources:
+            sources.append(inner)
+    if raw not in sources:
+        sources.append(raw)
+
+    def _try_parse(s: str) -> dict | list | None:
+        # 1. Standard json.loads
+        try:
+            res = json.loads(s, strict=False)
+            if isinstance(res, (dict, list)):
+                return res
+        except Exception:
+            pass
+
+        # 2. Fix invalid escapes only
+        try:
+            fixed_esc = _fix_invalid_json_escapes(s)
+            res = json.loads(fixed_esc, strict=False)
+            if isinstance(res, (dict, list)):
+                return res
+        except Exception:
+            pass
+
+        # 3. Token/state-machine repair (escapes + trailing commas + missing commas)
+        try:
+            repaired = _repair_json_tokens(s)
+            res = json.loads(repaired, strict=False)
+            if isinstance(res, (dict, list)):
+                return res
+        except Exception:
+            pass
+
+        # 4. String-aware Python literal fallback (for single-quoted dicts/lists)
+        res = _safe_python_literal_eval(s)
+        if res is not None:
+            return res
+
+        return None
+
+    def _matches_expected(val: dict | list) -> bool:
+        if exp == "dict":
+            return isinstance(val, dict)
+        if exp == "list":
+            return isinstance(val, list)
+        return True
+
+    def _parse_source(text: str) -> tuple[dict | list | None, bool]:
+        """Parse a single source text. Returns (parsed_val, root_type_mismatch_for_strict)."""
+        array_start = text.find('[')
+        array_end = text.rfind(']')
+        dict_start = text.find('{')
+        dict_end = text.rfind('}')
+
+        dict_cands: list[str] = []
+        if dict_start != -1:
+            d_bal = _find_balanced_span(text, dict_start, '{', '}')
+            if d_bal is not None and d_bal > dict_start:
+                dict_cands.append(text[dict_start:d_bal + 1])
+            if dict_end > dict_start:
+                s_slice = text[dict_start:dict_end + 1]
+                if s_slice not in dict_cands:
+                    dict_cands.append(s_slice)
+        else:
+            d_bal = None
+
+        list_cands: list[str] = []
+        if array_start != -1:
+            a_bal = _find_balanced_span(text, array_start, '[', ']')
+            if a_bal is not None and a_bal > array_start:
+                list_cands.append(text[array_start:a_bal + 1])
+            if array_end > array_start:
+                s_slice = text[array_start:array_end + 1]
+                if s_slice not in list_cands:
+                    list_cands.append(s_slice)
+        else:
+            a_bal = None
+
+        dict_encloses_list = (
+            dict_start != -1 and array_start != -1 and dict_start < array_start
+            and ((d_bal is not None and array_start < d_bal) or (d_bal is None and dict_end > array_end))
+        )
+        list_encloses_dict = (
+            array_start != -1 and dict_start != -1 and array_start < dict_start
+            and ((a_bal is not None and dict_start < a_bal) or (a_bal is None and array_end > dict_end))
+        )
+
+        # If one container encloses the other, try the enclosing container first;
+        # if it parses validly as the opposite type under strict_type=True, do NOT unwrap its inner child.
+        if dict_encloses_list:
+            for cand in dict_cands:
+                res = _try_parse(cand)
+                if res is not None:
+                    if _matches_expected(res):
+                        return res, False
+                    if not strict_type:
+                        return res, False
+                    return None, True
+            groups = [list_cands, [text]]
+        elif list_encloses_dict:
+            for cand in list_cands:
+                res = _try_parse(cand)
+                if res is not None:
+                    if _matches_expected(res):
+                        return res, False
+                    if not strict_type:
+                        return res, False
+                    return None, True
+            groups = [dict_cands, [text]]
+        elif exp == "dict":
+            groups = [dict_cands, list_cands, [text]]
+        elif exp == "list":
+            groups = [list_cands, dict_cands, [text]]
+        else:
+            if array_start != -1 and (dict_start == -1 or array_start < dict_start):
+                groups = [list_cands, dict_cands, [text]]
+            else:
+                groups = [dict_cands, list_cands, [text]]
+
+        seen: set[str] = set()
+        first_alt: dict | list | None = None
+        for grp in groups:
+            for cand in grp:
+                if not cand or cand in seen:
+                    continue
+                seen.add(cand)
+                res = _try_parse(cand)
+                if res is not None:
+                    if _matches_expected(res):
+                        return res, False
+                    if not strict_type and first_alt is None:
+                        first_alt = res
+        return first_alt, False
+
+    first_alt_global: dict | list | None = None
+    for src in sources:
+        res, _ = _parse_source(src)
+        if res is not None:
+            if _matches_expected(res):
+                return res
+            if not strict_type and first_alt_global is None:
+                first_alt_global = res
+
+    if not strict_type and first_alt_global is not None:
+        return first_alt_global
+
+    return None
+
+# =====================================================================
+# QUY TẮC XỬ LÝ CHỈ THỊ SỬA ĐỔI DƯỢC ĐIỂN USP-NF (REVISION DIRECTIVES)
+# =====================================================================
+_USP_REVISION_RULES = """
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[QUY TẮC BẮT BUỘC: CHỈ THỊ SỬA ĐỔI DƯỢC ĐIỂN USP-NF (REVISION DIRECTIVES)]
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Khi chuyên luận Dược điển (USP-NF) có chứa các chỉ thị sửa đổi như:
+"Delete the following:", "▲...▲", "Add the following:", "Change to read:":
+  1. BỎ QUA / LOẠI BỎ HOÀN TOÀN (IGNORE / EXCLUDE COMPLETELY) toàn bộ văn bản nằm trong khối "Delete the following:" (cũng như phần nội dung cũ bị đánh dấu xóa trước "Add the following:" hoặc "Change to read:"). Tuyệt đối KHÔNG trích xuất và KHÔNG dịch phương pháp hoặc giới hạn đã bị xóa (ví dụ: bỏ qua phương pháp Chuẩn độ / Titration cũ nếu đã có chỉ thị Delete).
+  2. CHỈ trích xuất và dịch phần nội dung hiệu lực chính thức mới nằm trong khối "Add the following:" hoặc "Change to read:" (ví dụ: trích xuất phương pháp HPLC trong "Procedure 1: Content of Potassium Sorbate" dưới mục "Add the following:", KHÔNG lấy phương pháp Titration đã bị xóa).
+  3. Nếu giới hạn hoặc quy trình được cập nhật bằng "Change to read:", chỉ sử dụng nội dung MỚI sau "Change to read:".
+"""
 
 # =====================================================================
 # HUẤN LUYỆN AI PHÂN BIỆT CÁC THÀNH PHẦN TÀI LIỆU DƯỢC ĐIỂN
@@ -1102,7 +1420,7 @@ CẶP 4: "pH" vs "Giới hạn acid - kiềm"
 CẶP 5: "Tính chất / Cảm quan" vs "Độ trong và màu sắc dung dịch"
   ✓ "Tính chất / Cảm quan" (Appearance/Characters): Mô tả dạng rắn — màu sắc, dạng bột/tinh thể.
   ✓ "Độ trong và màu sắc" (Appearance of solution): Mô tả dung dịch SAU KHI hòa tan mẫu vào dung môi.
-"""
+""" + _USP_REVISION_RULES
 
 SOP_FORMATTING_GUIDELINES = """
 PHONG CÁCH TRÌNH BÀY & DIỄN ĐẠT PHƯƠNG PHÁP (SOP) BẮT BUỘC CHO MỌI CHỈ TIÊU:
@@ -1547,7 +1865,7 @@ RULES:
         # Truyền tham số files=files_data thẳng vào API
         ai_text = call_ai_engine(system_prompt, "Scan document metadata and list all test criteria names.", provider, model, google_keys, openai_keys, is_json=True, temperature=0.0, files=files_data)
         if not ai_text: return {"Danh_sach_TEN_cac_chi_tieu": []}
-        return safe_json_loads(ai_text)
+        return safe_json_loads(ai_text, expected_type="dict") or {"Danh_sach_TEN_cac_chi_tieu": []}
     except Exception as e:
         print(f"Lỗi Node 1 (Scan Metadata): {str(e)}")
         return {"Danh_sach_TEN_cac_chi_tieu": []}
@@ -1700,6 +2018,7 @@ def worker_task_deep_extract(files_data_main, files_data_extra, criteria_subset,
     - Với mỗi chỉ tiêu, bóc tách cách tiến hành (SOP) từ TỪNG nguồn tài liệu trên nếu có nhắc đến.
     - BẮT BUỘC TRÍCH XUẤT NỘI DUNG PHƯƠNG PHÁP: Nếu trong tài liệu có mô tả cách tiến hành/chuẩn bị dung dịch/đo đạc, PHẢI bóc tách chi tiết toàn bộ. Tuyệt đối không ghi "Theo yêu cầu chuyên luận" nếu tài liệu có nội dung hướng dẫn cụ thể.
     - Định dạng SOP bóc tách BẮT BUỘC biên tập đầy đủ theo đúng hướng dẫn:
+    {_USP_REVISION_RULES}
     
     {guidelines}
     
@@ -1742,7 +2061,7 @@ def worker_task_deep_extract(files_data_main, files_data_extra, criteria_subset,
     try:
         ai_text = call_ai_engine(system_prompt, "Bóc tách chi tiết các chỉ tiêu được yêu cầu.", provider, model, google_keys, openai_keys, is_json=True, temperature=0.0, files=all_files)
         if not ai_text: return {}
-        parsed_res = safe_json_loads(ai_text)
+        parsed_res = safe_json_loads(ai_text, expected_type="dict")
         if not isinstance(parsed_res, dict):
             parsed_dict = {}
             if isinstance(parsed_res, list):
@@ -2041,7 +2360,7 @@ Mỗi key là Mã ID chỉ tiêu (từ danh sách trên). Value là object chứ
         if not ai_text:
             return {k: {"ten": "", "yeu_cau": "", "gioi_han": "", "sop_text": ""} for k in criteria_subset.keys()}
 
-        parsed = safe_json_loads(ai_text)
+        parsed = safe_json_loads(ai_text, expected_type="dict")
         
         # Ghi debug log nếu kết quả bị lỗi/hỏng cấu trúc
         is_corrupted = False
@@ -2146,7 +2465,7 @@ Example:
                         is_json=True, temperature=0.0, files=files_data
                     )
                     if retry_text:
-                        retry_parsed = safe_json_loads(retry_text)
+                        retry_parsed = safe_json_loads(retry_text, expected_type="dict")
                         if isinstance(retry_parsed, dict):
                             for k in missing_keys:
                                 rv = retry_parsed.get(k, {})
@@ -2166,6 +2485,200 @@ Example:
         print(f"Lỗi worker_task_extract_from_source ({source_label}): {str(e)}")
         return {k: {"ten": "", "yeu_cau": "", "gioi_han": "", "sop_text": ""} for k in criteria_subset.keys()}
 
+def clean_bilingual_slashes_to_vietnamese(text: str) -> str:
+    """
+    Khi người dùng chọn đơn ngữ (Tiếng Việt), loại bỏ hoàn toàn các phần tiếng Anh 
+    sau dấu gạch chéo ' / ' (Ví dụ: 'Phương pháp: Cảm quan / Method: Appearance' -> 'Phương pháp: Cảm quan',
+    'Yêu cầu: ... / Requirement: ...' -> 'Yêu cầu: ...',
+    'Tính chất / Appearance' -> 'Tính chất',
+    'Định lượng / Assay' -> 'Định lượng').
+    """
+    if not text or not isinstance(text, str):
+        return text or ""
+
+    lines = text.split("\n")
+    cleaned_lines = []
+
+    english_standalone_prefixes = [
+        "method:", "requirement:", "acceptance criteria:", "test sample:", "procedure:",
+        "loss on drying", "sulfated ash", "identification", "related substances", "assay"
+    ]
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            cleaned_lines.append(line)
+            continue
+
+        # 1. Tách phần tiếng Việt trước dấu ' / '
+        if " / " in stripped:
+            parts = stripped.split(" / ")
+            viet_part = parts[0].strip()
+            cleaned_lines.append(viet_part)
+        elif " /" in stripped and not any(u in stripped.lower() for u in ["cfu/", "mg/", "ml/", "g/"]):
+            parts = stripped.split(" /")
+            cleaned_lines.append(parts[0].strip())
+        elif "/ " in stripped and not any(u in stripped.lower() for u in ["/g", "/ml", "/kg", "/l", "/min", "/phút"]):
+            parts = stripped.split("/ ")
+            cleaned_lines.append(parts[0].strip())
+        else:
+            # 2. Kiểm tra nếu là một dòng thuần tiếng Anh lặp lại
+            stripped_lower = stripped.lower()
+            import re
+            has_vietnamese_accent = bool(re.search(r'[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]', stripped_lower))
+            if not has_vietnamese_accent and any(stripped_lower.startswith(ep) for ep in english_standalone_prefixes):
+                continue
+            cleaned_lines.append(line)
+
+    return "\n".join(cleaned_lines)
+
+
+# =====================================================================
+# TCNL MỚI: QUÉT CHỈ TIÊU + GIỚI HẠN TỪ TỪNG NGUỒN TÀI LIỆU
+# =====================================================================
+def tcnl_scan_criteria_and_limits(uploaded_files, source_label, provider, model, google_keys, openai_keys, bilingual=True, files_data=None, monograph_name=None):
+    """Quét 1 rổ tài liệu (VD: Dược điển, COA, MOA, TCCS),
+    trả về danh sách [{ten_chi_tieu, gioi_han}].
+    
+    Tối ưu: Nếu files_data đã được chuẩn bị sẵn (đã encode base64), truyền vào trực tiếp
+    để tránh encode lại. Nếu không, sẽ tự encode từ uploaded_files.
+    """
+    if files_data is None:
+        if not uploaded_files: return []
+        files_data = prepare_file_for_ai(uploaded_files)
+    if not files_data: return []
+    
+    if bilingual:
+        rule_1 = """1. ĐỊNH DẠNG SONG NGỮ VIỆT - ANH BẮT BUỘC: 
+       - TÊN CHỈ TIÊU (ten_chi_tieu): Phải trình bày dưới dạng song ngữ "Tiếng Việt / Tiếng Anh" (Ví dụ: "Định lượng / Assay", "Tính chất / Appearance", "Tro sulfat / Sulfated ash", "Kim loại nặng / Heavy metals", "Mất khối lượng do làm khô / Loss on drying", "Giới hạn acid - kiềm / Acidity or alkalinity").
+       - GIỚI HẠN/YÊU CẦU (gioi_han): Phải trình bày dưới dạng song ngữ "Tiếng Việt / Tiếng Anh" (Ví dụ: "Không quá 0,1% / Not more than 0.1%", "Đạt yêu cầu / Passes test", "Bột kết tinh trắng hoặc tinh thể không màu / White crystalline powder or colorless crystals")."""
+    else:
+        rule_1 = """1. DỊCH VÀ TRÌNH BÀY 100% TIẾNG VIỆT THUẦN TÚY (BẮT BUỘC): 
+       - TÊN CHỈ TIÊU (ten_chi_tieu): Dịch 100% sang Tiếng Việt chuẩn dược lý (Ví dụ: "Tính chất" hoặc "Cảm quan", "Định lượng", "Mất khối lượng do làm khô", "Tro sulfat", "Giới hạn acid - kiềm", "Độ tan", "Định tính", "Tạp chất liên quan"). TUYỆT ĐỐI KHÔNG KÈM TIẾNG ANH, KHÔNG DÙNG DẤU GẠCH CHÉO '/'.
+       - GIỚI HẠN/YÊU CẦU (gioi_han): Trình bày 100% bằng Tiếng Việt (Ví dụ: "Không quá 0,1%", "Đạt yêu cầu phản ứng", "Bột kết tinh màu trắng hoặc hơi ánh vàng"). TUYỆT ĐỐI KHÔNG KÈM BẢN DỊCH TIẾNG ANH."""
+       
+    if bilingual:
+        json_example_bilingual = (
+            '    [\n'
+            '      {"ten_chi_tieu": "Tính chất / Appearance", "gioi_han": "Bột kết tinh trắng / White crystalline powder"},\n'
+            '      {"ten_chi_tieu": "Định tính / Identification", "gioi_han": "Nhóm I: Phép thử A, D. Nhóm II: Phép thử B, C, D.\\n- A: Phổ hồng ngoại phù hợp chất chuẩn / Matches CRS\\n- B: Phù hợp TLC / Complies with TLC"},\n'
+            '      {"ten_chi_tieu": "Định lượng / Assay", "gioi_han": "99,0% đến 101,0% (tính trên chế phẩm khan) / 99.0% to 101.0% (dried substance)"},\n'
+            '      ...\n'
+            '    ]'
+        )
+    else:
+        json_example_bilingual = (
+            '    [\n'
+            '      {"ten_chi_tieu": "Cảm quan", "gioi_han": "Bột kết tinh màu trắng hoặc hơi ánh vàng"},\n'
+            '      {"ten_chi_tieu": "Định tính", "gioi_han": "Nhóm I: Phép thử A, D. Nhóm II: Phép thử B, C, D.\\n- A: Phổ hấp thụ hồng ngoại phù hợp với chất chuẩn\\n- B: Đáp ứng phép thử sắc ký lớp mỏng (TLC)"},\n'
+            '      {"ten_chi_tieu": "Định lượng", "gioi_han": "99,0% đến 101,0% (tính trên chế phẩm đã làm khô)"},\n'
+            '      ...\n'
+            '    ]'
+        )
+    # ── [A2] Ví dụ âm tính: Những gì KHÔNG phải chỉ tiêu ──
+    NEGATIVE_EXAMPLES = """
+    ══════════════════════════════════════════════════════
+    CẢNH BÁO: NHỮNG GÌ TUYỆT ĐỐI KHÔNG PHẢI CHỈ TIÊU
+    ══════════════════════════════════════════════════════
+    TUYỆT ĐỐI KHÔNG đưa vào danh sách kết quả các thông tin sau:
+      ✗ Tên thuốc/hoạt chất (VD: "Paracetamol", "Amoxicillin", "Dexamethasone")
+      ✗ Tên nhà sản xuất, số lô, ngày sản xuất, ngày hết hạn (Exp. Date, Mfg. Date)
+      ✗ Tiêu đề cột bảng (VD: "Test Items", "Specifications", "Results", "Parameters")
+      ✗ Mã dược điển / số chuyên luận chung (VD: "2.2.1", "USP <921>", "EP 2.9.1")
+      ✗ "System Suitability" (Tính thích hợp hệ thống) — đây chỉ là điều kiện kỹ thuật, không phải chỉ tiêu độc lập
+      ✗ Tiêu đề "Definition" hoặc "Content" đầu bài KHÔNG tạo thành chỉ tiêu riêng, mà phải lấy giá trị hàm lượng trong "Definition" để gán làm giới hạn cho chỉ tiêu "Định lượng / Assay".
+      ✗ Tên dung môi, thuốc thử (VD: "Acetonitrile", "Methanol", "HCl 0.1N")
+      ✗ Thông tin bao bì, lưu trữ (VD: "Store below 25°C", "Keep in dry place")
+    """
+
+    # ── Quy tắc bổ sung đặc thù theo loại tài liệu ──
+    is_coa = source_label.upper() in ("COA", "COA/MOA", "MOA")
+    is_pharmacopoeia = any(kw in source_label for kw in ("Dược điển", "Pharmacopoeia", "BP", "EP", "USP", "JP", "CP", "DĐVN"))
+
+    if is_coa:
+        source_specific_rules = """
+    ══════════════════════════════════════════════════════
+    QUY TẮC BÓC TÁCH COA (CERTIFICATE OF ANALYSIS)
+    ══════════════════════════════════════════════════════
+    - COA thường là bảng gồm 3 cột chính: "Items/Test" (Chỉ tiêu) | "Specifications" (Tiêu chuẩn/Giới hạn) | "Results" (Kết quả).
+    - Bạn PHẢI lấy giá trị trong cột "Specifications" (hoặc "Standard") để đưa vào trường "gioi_han".
+    - TUYỆT ĐỐI KHÔNG lấy giá trị trong cột "Results" đưa vào "gioi_han" (Ví dụ: Results là "99.8%" hay "Conforms" là KẾT QUẢ THỰC TẾ CỦA LÔ, còn Specification là "98.0%–102.0%" hay "White crystalline powder" mới là GIỚI HẠN CHUẨN).
+    """
+    elif is_pharmacopoeia:
+        lbl_assay = "Định lượng / Assay" if bilingual else "Định lượng"
+        lbl_ident = "Định tính / Identification" if bilingual else "Định tính"
+        lbl_char = "Tính chất / Appearance" if bilingual else "Cảm quan"
+        lbl_sol = "Độ tan / Solubility" if bilingual else "Độ tan"
+        
+        source_specific_rules = f"""
+    ══════════════════════════════════════════════════════
+    QUY TẮC BÓC TÁCH DƯỢC ĐIỂN (PHARMACOPOEIA)
+    ══════════════════════════════════════════════════════
+    PHÂN BIỆT RÕ 2 MỤC ĐỊNH LƯỢNG KHÁC NHAU:
+    1. Phép thử ĐỊNH LƯỢNG HOẠT CHẤT CHÍNH (Procedure 1):
+       - Trong mục "ASSAY", nếu có "Procedure 1: Content of [Tên chất]" (VD: "Procedure 1: Content of Potassium Sorbate" kèm Acceptance criteria: "98.0%–102.0% on the dried basis"), đây chính là phép thử ĐỊNH LƯỢNG HOẠT CHẤT CHÍNH.
+       - PHẢI trích xuất thành chỉ tiêu "{lbl_assay}" với giới hạn lấy từ DEFINITION hoặc Acceptance criteria của Procedure 1 (VD: "98,0% đến 102,0% (tính trên chế phẩm đã làm khô)"{' / 98.0% to 102.0% on the dried basis' if bilingual else ''}).
+    
+    2. Các phép thử ĐỊNH LƯỢNG THÀNH PHẦN / ION PHỤ (Procedure 2, Procedure 3...):
+       - Nếu có "Procedure 2: Content of Potassium" (hoặc Content of [Kim loại/Ion]), đây là phép thử định lượng ion/thành phần độc lập.
+       - PHẢI trích xuất thành CHỈ TIÊU RIÊNG BIỆT: "Hàm lượng [Ion]{' / Content of [Ion]' if bilingual else ''}" (VD: "Hàm lượng Kali{' / Content of Potassium' if bilingual else ''}" với giới hạn "24,5% đến 27,6% (tính trên chế phẩm đã làm khô)"{' / 24.5%–27.6% on the dried basis' if bilingual else ''}).
+
+    QUY TẮC BẮT BUỘC CHO ĐỊNH TÍNH (IDENTIFICATION):
+    - BẮT BUỘC GỘP TOÀN BỘ PHẦN ĐỊNH TÍNH (bao gồm Quy định nhóm định tính: First identification / Second identification và tất cả các phép thử con A, B, C, D...) THÀNH DUY NHẤT 1 CHỈ TIÊU: "{lbl_ident}".
+    - TUYỆT ĐỐI KHÔNG tách thành nhiều dòng chỉ tiêu Định tính A, B, C, D riêng lẻ hay dòng Quy định nhóm riêng lẻ.
+    - Cấu trúc "gioi_han" của chỉ tiêu Định tính duy nhất này:
+      + Đặt quy định nhóm thử ở đầu (nếu có, VD: "Nhóm I: Phép thử A, D. Nhóm II: Phép thử B, C, D.")
+      + Liệt kê cụ thể từng phép thử A, B, C, D bên dưới:
+        - A: Phổ hấp thụ hồng ngoại phù hợp với chất chuẩn CRS{' / Infrared absorption matches CRS' if bilingual else ''}
+        - B: Đáp ứng phép thử định tính các phenothiazin bằng sắc ký lớp mỏng (TLC){' / Complies with TLC test' if bilingual else ''}
+        - C: Dung dịch tạo tủa rồi tan nhanh tạo dung dịch màu đỏ{' / Precipitate dissolves to give red solution' if bilingual else ''}
+        - D: Cho phản ứng (a) của clorid{' / Gives reaction (a) of chlorides' if bilingual else ''}
+      (Nếu có phép thử dạng tham chiếu "D. Water (see Tests)", ghi "- D: Đáp ứng phép thử Hàm lượng nước (xem mục nước)").
+
+    CẤU TRÚC TRÍCH XUẤT TỪNG MỤC:
+    - "CHARACTERS" hoặc "Appearance" → chỉ tiêu "{lbl_char}"
+    - "Solubility" → chỉ tiêu "{lbl_sol}"
+    - "IDENTIFICATION" → DUY NHẤT 1 CHỈ TIÊU "{lbl_ident}" gộp toàn bộ nhóm thử và A, B, C, D
+    - Mỗi tiểu mục trong "TESTS" → một chỉ tiêu riêng, lấy giới hạn ("Maximum X", "Not more than X"...)
+    - Giới hạn nằm ngay đầu mục (dòng đầu tiên sau tên test), dạng: "Maximum 20 µS·cm⁻¹", "Not more than 0.2 per cent"
+    """
+
+    system_prompt = f"""Bạn là Chuyên gia QA/QC Dược phẩm. 
+    Nhiệm vụ: Hãy trích xuất TẤT CẢ các chỉ tiêu kiểm nghiệm từ tài liệu {source_label} này theo format JSON.
+
+    {rule_1}
+
+    ══════════════════════════════════════════════════════
+    QUY TẮC BÓC TÁCH DỮ LIỆU
+    ══════════════════════════════════════════════════════
+    - Chỉ trích xuất thông tin CÓ SẴN trong tài liệu.
+    - Trình bày kết quả dưới dạng JSON Array: [{{"ten_chi_tieu": "...", "gioi_han": "..."}}, ...]
+    {source_specific_rules}
+    {NEGATIVE_EXAMPLES}
+
+    {f"BẠN ĐANG LÀM VIỆC VỚI: {monograph_name}" if monograph_name else ""}
+
+    KẾT QUẢ ĐẦU RA (JSON format):
+    {json_example_bilingual}
+    """
+    
+    try:
+        response = call_ai_engine(system_prompt, f"Quét chỉ tiêu từ {source_label}.", provider, model, google_keys, openai_keys, is_json=True, temperature=0.0, files=files_data)
+        if not response: return []
+        parsed = safe_json_loads(response, expected_type="list")
+        if not isinstance(parsed, list): return []
+        
+        # Nếu người dùng chọn đơn ngữ (bilingual=False), lọc sạch các phần Anh ngữ bị AI "lỡ tay" thêm vào
+        if not bilingual:
+            for item in parsed:
+                if isinstance(item, dict):
+                    item["ten_chi_tieu"] = clean_bilingual_slashes_to_vietnamese(item.get("ten_chi_tieu", ""))
+                    item["gioi_han"] = clean_bilingual_slashes_to_vietnamese(item.get("gioi_han", ""))
+        
+        return parsed
+    except Exception as e:
+        print(f"Lỗi tcnl_scan_criteria_and_limits: {str(e)}")
+        return []
 
 def node_phase_2_deep_extract_v2(source_files_dict, extra_files_data, criteria_config, dictionary_rules, provider, model, google_keys, openai_keys, bilingual=True, chunk_size=5, max_workers=None):
     """
@@ -2361,7 +2874,7 @@ def node_phase_2_extract_other_criteria(uploaded_files_main, uploaded_files_extr
     try:
         ai_text = call_ai_engine(system_prompt, "Quét tìm các chỉ tiêu ngoại lệ.", provider, model, google_keys, openai_keys, is_json=True, temperature=0.0, files=all_files)
         if not ai_text: return []
-        res = safe_json_loads(ai_text)
+        res = safe_json_loads(ai_text, expected_type="list")
         
         if isinstance(res, list): return res
         if isinstance(res, dict):
@@ -2587,7 +3100,7 @@ def tcnl_scan_criteria_and_limits(uploaded_files, source_label, provider, model,
       ✗ Tiêu đề cột bảng (VD: "Test Items", "Specifications", "Results", "Parameters")
       ✗ Mã dược điển / số chuyên luận chung (VD: "2.2.1", "USP <921>", "EP 2.9.1")
       ✗ "System Suitability" (Tính thích hợp hệ thống) — đây chỉ là điều kiện kỹ thuật, không phải chỉ tiêu độc lập
-      ✗ Phần "Definition" hoặc "Content" đầu chuyên luận BP/EP — Đây là giới hạn của "Định lượng", không phải chỉ tiêu riêng
+      ✗ Tiêu đề "Definition" hoặc "Content" đầu bài KHÔNG tạo thành chỉ tiêu riêng, mà phải lấy giá trị hàm lượng trong "Definition" để gán làm giới hạn cho chỉ tiêu "Định lượng / Assay".
       ✗ Tên dung môi, thuốc thử (VD: "Acetonitrile", "Methanol", "HCl 0.1N")
       ✗ Thông tin bao bì, lưu trữ (VD: "Store below 25°C", "Keep in dry place")
     """
@@ -2632,35 +3145,37 @@ def tcnl_scan_criteria_and_limits(uploaded_files, source_label, provider, model,
     ══════════════════════════════════════════════════════
     Dược điển có cấu trúc: [Tên chuyên luận] → [Content/Definition] → [Characters] → [Identification] → [Tests] → [Assay]
 
-    QUY TẮC BẮT BUỘC ĐỌC ĐỊNH LƯỢNG:
-    - Giới hạn ĐỊNH LƯỢNG (Assay) trong BP/EP KHÔNG nằm ở mục "ASSAY" cuối bài mà nằm ở mục "Content" hoặc "Definition" ĐẦU CHUYÊN LUẬN.
-    - Ví dụ BP ghi: "Content: 98.0 per cent to 102.0 per cent (anhydrous substance)"
-      → gioi_han của Định lượng = "98,0% đến 102,0% (tính trên chế phẩm khan) / 98.0% to 102.0% (anhydrous substance)"
-    - Mục "ASSAY" cuối chuyên luận chỉ mô tả phương pháp, không chứa giới hạn. Đừng bỏ sót phần "Content" đầu bài.
+    ══════════════════════════════════════════════════════
+    QUY TẮC BẮT BUỘC ĐỌC ĐỊNH LƯỢNG (ASSAY & PROCEDURES):
+    ══════════════════════════════════════════════════════
+    1. Giới hạn ĐỊNH LƯỢNG của HOẠT CHẤT CHÍNH (Assay / Content of [Active Substance]):
+       - Trong USP/BP/EP, phần "DEFINITION" (hoặc "Content") ở đầu bài luôn nêu hàm lượng chuẩn (VD: "Potassium Sorbate contains NLT 98.0% and NMT 102.0% of potassium sorbate (C6H7KO2), calculated on the dried basis").
+       - Trong mục "ASSAY", nếu có "Procedure 1: Content of [Tên chất]" (VD: "Procedure 1: Content of Potassium Sorbate" kèm Acceptance criteria: "98.0%–102.0% on the dried basis"), đây chính là phép thử ĐỊNH LƯỢNG HOẠT CHẤT CHÍNH.
+       - PHẢI trích xuất thành chỉ tiêu "Định lượng / Assay" (hoặc "Định lượng") với giới hạn lấy từ DEFINITION hoặc Acceptance criteria của Procedure 1 (VD: "98,0% đến 102,0% (tính trên chế phẩm đã làm khô) / 98.0% to 102.0% on the dried basis").
+    
+    2. Các phép thử ĐỊNH LƯỢNG THÀNH PHẦN / ION PHỤ (Procedure 2, Procedure 3...):
+       - Nếu có "Procedure 2: Content of Potassium" (hoặc Content of [Kim loại/Ion]), đây là phép thử định lượng ion/thành phần độc lập.
+       - PHẢI trích xuất thành CHỈ TIÊU RIÊNG BIỆT: "Hàm lượng [Ion] / Content of [Ion]" (VD: "Hàm lượng Kali / Content of Potassium" với giới hạn "24,5% đến 27,6% (tính trên chế phẩm đã làm khô) / 24.5%–27.6% on the dried basis").
 
     QUY TẮC BẮT BUỘC CHO ĐỊNH TÍNH (IDENTIFICATION):
-    - Dược điển thường ghi Nhóm định tính ngay đầu phần IDENTIFICATION, ví dụ: "First identification: A, B, D", "Second identification: A, C". Bạn PHẢI trích xuất thông tin phân nhóm này thành chỉ tiêu "Định tính nhóm / Identification group" với giới hạn là toàn bộ dòng phân nhóm đó (Ví dụ: "Nhóm I: Phép thử A, B, D. Nhóm II: Phép thử A, C").
-    - Tách riêng biệt từng phép thử Định tính (A, B, C, D...) thành các dòng độc lập.
-    - BẮT BUỘC trích xuất phép thử định tính dạng tham chiếu như "D. Water (see Tests)" hoặc "D. Loss on drying (see Tests)" thành chỉ tiêu độc lập (Ví dụ: "Định tính D (Hàm lượng nước) / Identification D (Water)" với giới hạn là "Đáp ứng phép thử Hàm lượng nước (xem mục nước) / Complies with the test for water").
-
-    ══════════════════════════════════════════════════════
-    QUY TẮC ĐẶC BIỆT QUAN TRỌNG: GIỚI HẠN CHO TỪNG PHÉP THỬ ĐỊNH TÍNH (A, B, C, D...)
-    ══════════════════════════════════════════════════════
-    Mỗi phép thử Định tính (A, B, C, D...) có PHƯƠNG PHÁP riêng. gioi_han của từng phép thử PHẢI mô tả cụ thể nội dung phương pháp/kết quả, KHÔNG được ghi chung chung "Đạt" hay copy từ nhóm định tính.
-    VÍ DỤ CHUẨN:
-    - Định tính A (Quay cực đặc trưng / Specific optical rotation): gioi_han = "Quay cực đặc trưng: +18 đến +22 (tính trên chế phẩm khan) / Specific optical rotation: +18 to +22 (anhydrous substance)"
-    - Định tính B (Phổ hấp thụ hồng ngoại / Infrared absorption spectrophotometry): gioi_han = "Phổ hấp thụ hồng ngoại phù hợp với chất chuẩn CRS / Infrared absorption spectrum matches CRS reference"
-    - Định tính C (Sắc ký lớp mỏng / Thin-layer chromatography): gioi_han = "Vết chính tương tự về vị trí và kích thước với vết đối chiếu (TLC) / Principal spot similar in position and size to reference spot (TLC)"
-    - Định tính D (Hàm lượng nước / Water) khi dạng "see Tests": gioi_han = "Đáp ứng phép thử Hàm lượng nước (xem mục nước) / Complies with the test for water (see Tests)"
-    TUYỆT ĐỐI KHÔNG được ghi gioi_han của Định tính A chỉ là "Đạt / Passes test" hay chép nội dung từ chỉ tiêu Định tính nhóm.
+    - BẮT BUỘC GỘP TOÀN BỘ PHẦN ĐỊNH TÍNH (bao gồm Quy định nhóm định tính: First identification / Second identification và tất cả các phép thử con A, B, C, D...) THÀNH DUY NHẤT 1 CHỈ TIÊU: "Định tính / Identification" (hoặc "Định tính").
+    - TUYỆT ĐỐI KHÔNG tách thành nhiều dòng chỉ tiêu Định tính A, B, C, D riêng lẻ hay dòng Quy định nhóm riêng lẻ.
+    - Cấu trúc "gioi_han" của chỉ tiêu Định tính duy nhất này:
+      + Đặt quy định nhóm thử ở đầu (nếu có, VD: "Nhóm I: Phép thử A, D. Nhóm II: Phép thử B, C, D.")
+      + Liệt kê cụ thể từng phép thử A, B, C, D bên dưới:
+        - A: Phổ hấp thụ hồng ngoại phù hợp với chất chuẩn CRS / Infrared absorption matches CRS
+        - B: Đáp ứng phép thử định tính các phenothiazin bằng sắc ký lớp mỏng (TLC) / Complies with TLC test
+        - C: Dung dịch tạo tủa rồi tan nhanh tạo dung dịch màu đỏ / Precipitate dissolves to give red solution
+        - D: Cho phản ứng (a) của clorid / Gives reaction (a) of chlorides
+      (Nếu có phép thử dạng tham chiếu "D. Water (see Tests)", ghi "- D: Đáp ứng phép thử Hàm lượng nước (xem mục nước)").
 
     CẤU TRÚC TRÍCH XUẤT TỪNG MỤC:
     - "CHARACTERS" hoặc "Appearance" → chỉ tiêu "Tính chất / Appearance"
     - "Solubility" → chỉ tiêu "Độ tan / Solubility"
-    - Mỗi tiểu mục trong "IDENTIFICATION" (A, B, C...) → một chỉ tiêu riêng, gioi_han mô tả phương pháp/kết quả cụ thể
+    - "IDENTIFICATION" → DUY NHẤT 1 CHỈ TIÊU "Định tính / Identification" gộp toàn bộ nhóm thử và A, B, C, D
     - Mỗi tiểu mục trong "TESTS" → một chỉ tiêu riêng, lấy giới hạn ("Maximum X", "Not more than X"...)
     - Giới hạn nằm ngay đầu mục (dòng đầu tiên sau tên test), dạng: "Maximum 20 µS·cm⁻¹", "Not more than 0.2 per cent"
-    """
+    """ + _USP_REVISION_RULES
     else:
         source_specific_rules = """
     ══════════════════════════════════════════════════════
@@ -2747,7 +3262,7 @@ Vi du output:
                 elif lines_r[0].strip().startswith("```"):
                     lines_r = lines_r[1:]
                 ai_text = "\n".join(lines_r).strip()
-        res = safe_json_loads(ai_text)
+        res = safe_json_loads(ai_text, expected_type="list")
         
         scanned_list = []
         if isinstance(res, list):
@@ -2766,6 +3281,60 @@ Vi du output:
         # ── Tầng validation ngữ nghĩa: phát hiện và sửa lỗi logic ──
         scanned_list = _validate_scanned_criteria(scanned_list)
 
+        # ── Tầng KIỂM TOÁN TỰ ĐỘNG BẰNG AI (AI Smart Self-Audit Pass) ──
+        # Tự động rà soát lại tài liệu gốc để phát hiện và phục hồi các chỉ tiêu bị bỏ sót
+        if len(scanned_list) > 0 and files_data:
+            try:
+                scanned_names_preview = [it.get("ten_chi_tieu", "") for it in scanned_list]
+                audit_system_prompt = f"""Bạn là Chuyên gia Kiểm toán QC Dược phẩm (Senior QC/QA Auditor).
+NHIỆM VỤ: So sánh kỹ lưỡng từng hàng/từng trang trong tài liệu {source_label} với danh sách {len(scanned_names_preview)} chỉ tiêu đã bóc tách được dưới đây để TÌM VÀ TRÍCH XUẤT CÁC CHỈ TIÊU BỊ BỎ SÓT.
+
+DANH SÁCH CHỈ TIÊU ĐÃ BÓC TÁCH HIỆN TẠI:
+{json.dumps(scanned_names_preview, ensure_ascii=False, indent=2)}
+
+QUY TẮC KIỂM TOÁN:
+1. Đọc lại toàn bộ bảng kiểm nghiệm trong tài liệu {source_label}.
+2. Tìm kiếm các phép thử, chỉ tiêu riêng lẻ, dung môi tồn dư, tạp chất cụ thể, nitrosamine, cắn nung, kim loại... có trong tài liệu nhưng CHƯA CÓ trong danh sách trên.
+3. Nếu phát hiện chỉ tiêu BỊ BỎ SÓT: trích xuất {{"ten_chi_tieu": "...", "gioi_han": "..."}} ({'Song ngữ Việt / Anh' if bilingual else 'Tiếng Việt chuẩn Dược điển'}).
+4. Nếu KHÔNG bỏ sót chỉ tiêu nào, trả về danh sách rỗng: []
+
+KẾT QUẢ: Trả về DUY NHẤT một JSON Array chứa các chỉ tiêu BỔ SUNG:
+[
+  {{"ten_chi_tieu": "Tên chỉ tiêu bị sót", "gioi_han": "Giới hạn tương ứng"}}
+]
+"""
+                audit_ai_text = call_ai_engine(
+                    audit_system_prompt,
+                    f"Kiểm toán lại tài liệu {source_label} để tìm các chỉ tiêu bị bỏ sót.",
+                    provider, model, google_keys, openai_keys,
+                    is_json=True, temperature=0.0, files=files_data
+                )
+                if audit_ai_text:
+                    if "gemma" in model.lower():
+                        s_aud = audit_ai_text.strip()
+                        if s_aud.startswith("```"):
+                            lines_aud = s_aud.split("\n")
+                            if lines_aud[-1].strip() == "```": lines_aud = lines_aud[1:-1]
+                            elif lines_aud[0].strip().startswith("```"): lines_aud = lines_aud[1:]
+                            audit_ai_text = "\n".join(lines_aud).strip()
+                    aud_res = safe_json_loads(audit_ai_text, expected_type="list")
+                    if isinstance(aud_res, list) and len(aud_res) > 0:
+                        existing_names_norm = {_normalize_name(x.get("ten_chi_tieu", "")) for x in scanned_list}
+                        added_count = 0
+                        for missed_it in aud_res:
+                            if isinstance(missed_it, dict):
+                                m_name = clean_translation_prefix(missed_it.get("ten_chi_tieu", "")).strip()
+                                m_gh = clean_translation_prefix(missed_it.get("gioi_han", "")).strip()
+                                norm_m = _normalize_name(m_name)
+                                if norm_m and norm_m not in existing_names_norm:
+                                    scanned_list.append({"ten_chi_tieu": m_name, "gioi_han": m_gh})
+                                    existing_names_norm.add(norm_m)
+                                    added_count += 1
+                        if added_count > 0:
+                            print(f"🔍 [AI Self-Audit] Đã phát hiện và tự động bổ sung {added_count} chỉ tiêu bị bỏ sót từ {source_label}!")
+            except Exception as e_aud:
+                print(f"⚠️ Lưu ý kiểm toán bổ sung ({source_label}): {str(e_aud)}")
+
         return scanned_list
     except Exception as e:
         import traceback
@@ -2775,8 +3344,296 @@ Vi du output:
 
 
 # =====================================================================
+# TCNL NÂNG CẤP: MODULE HỢP NHẤT & ĐỐI CHIẾU NGỮ NGHĨA BẰNG AI
+# =====================================================================
+def tcnl_ai_semantic_reconciliation(source_results_dict, provider, model, google_keys, openai_keys, bilingual=True):
+    """
+    AI Semantic Alignment & Cross-Document Reconciliation Engine.
+    Nhận danh sách chỉ tiêu thô từ các nguồn (Dược điển, COA, MOA, TCCS...),
+    sử dụng AI chuyên gia Dược học để khớp nối từ đồng nghĩa, phân tách phép thử
+    và so sánh mức độ nghiêm ngặt chuẩn xác 100%.
+    
+    source_results_dict: {"Dược điển": [...], "COA": [...], ...}
+    Trả về: list các dict chứa thông tin chỉ tiêu đã hợp nhất và đánh giá.
+    """
+    if not source_results_dict or not any(source_results_dict.values()):
+        return []
+
+    import json
+    sources_json_str = json.dumps(source_results_dict, ensure_ascii=False, indent=2)
+
+    lang_inst = "Trình bày tên chỉ tiêu và đánh giá dưới dạng Song ngữ Việt - Anh (VD: 'Nhiệt độ nóng chảy / Melting point', 'Định lượng / Assay')." if bilingual else "Trình bày tên chỉ tiêu 100% bằng Tiếng Việt chuẩn Dược điển (VD: 'Nhiệt độ nóng chảy', 'Định lượng')."
+
+    system_prompt = f"""Ban la Chuyen gia Hang dau ve Tieu chuan Duoc dien & QC Kiem nghiem Duoc pham Quoc te (USP, BP, EP, JP, CP, DĐVN).
+
+NHIỆM VỤ:
+Bạn được cung cấp danh sách các chỉ tiêu bóc tách thô từ nhiều tài liệu kiểm nghiệm khác nhau (Dược điển, COA, MOA, TCCS...).
+Hãy tiến hành **HỢP NHẤT VÀ ĐỐI CHIẾU NGỮ NGHĨA DƯỢC HỌC CHUYÊN SÂU** (Semantic Cross-Document Alignment) để tạo ra BẢNG TIÊU CHUẨN SO SÁNH DUY NHẤT, CHUẨN XÁC VÀ KHÔNG TRÙNG LẶP.
+
+══════════════════════════════════════════════════════
+QUY TẮC ĐỒNG NHẤT TỪ ĐỒNG NGHĨA DƯỢC HỌC (BẮT BUỘC):
+══════════════════════════════════════════════════════
+1. ĐỊNH TÍNH / IDENTIFICATION (QUY TẮC BẮT BUỘC):
+   - TẤT CẢ các mục liên quan đến định tính: "Quy định nhóm định tính", "First identification", "Second identification", "Định tính A", "Định tính B", "Định tính C", "Định tính D", "Định tính 1", "Định tính 2", "Identification A/B/C/D", "Định tính A+D", "Phép thử A+D", "鉴别/Identification" -> BẮT BUỘC GỘP LẠI THÀNH DUY NHẤT 1 CHỈ TIÊU: {"'Định tính / Identification'" if bilingual else "'Định tính'"}.
+   - Giới hạn Dược điển của chỉ tiêu Định tính duy nhất này được trình bày mạch lạc:
+     + Dòng quy định nhóm định tính ở đầu (nếu có): "Nhóm I: Phép thử A, D. Nhóm II: Phép thử B, C, D."
+     + Danh sách các phép thử chi tiết bên dưới:
+       - A: Phổ hấp thụ hồng ngoại...
+       - B: Sắc ký lớp mỏng...
+       - C: Phản ứng hóa học...
+       - D: Phản ứng ion clorid.
+   - Giới hạn COA: "Đạt yêu cầu" hoặc "Phép thử A+D đạt yêu cầu".
+   - TUYỆT ĐỐI KHÔNG tách thành nhiều dòng chỉ tiêu Định tính A, B, C, D riêng lẻ hay dòng Quy định nhóm riêng lẻ trên bảng so sánh.
+2. NHIỆT ĐỘ NÓNG CHẢY:
+   - Các tên: "mp", "Melting point", "Melting range", "Nhiệt độ nóng chảy", "Điểm chảy", "熔点" -> PHẢI HỢP NHẤT thành một chỉ tiêu duy nhất: {"'Nhiệt độ nóng chảy / Melting point'" if bilingual else "'Nhiệt độ nóng chảy'"}.
+3. ĐỘ pH / GIỚI HẠN ACID - KIỀM:
+   - Các tên: "pH", "pH (2.2.3)", "Độ pH", "Acidity (pH)", "酸度/Acidity (pH)", "Acid-base" -> PHẢI HỢP NHẤT vào chỉ tiêu pH: {"'Độ pH / pH'" if bilingual else "'Độ pH'"}.
+   - Tuyệt đối không nhầm "pH" với "Chất không xà phòng hóa".
+4. ĐỊNH LƯỢNG (ASSAY) HOẠT CHẤT CHÍNH:
+   - Các tên: "Assay", "Content of [Tên hoạt chất chính]", "Định lượng", "Định lượng (Hàm lượng ...)", "Hàm lượng [Hoạt chất chính]", "含量/Assay" -> PHẢI HỢP NHẤT vào chỉ tiêu: {"'Định lượng / Assay'" if bilingual else "'Định lượng'"}.
+5. HÀM LƯỢNG ION / NGUYÊN TỐ PHỤ (Procedure 2, Procedure 3...):
+   - Các phép thử riêng cho ion kim loại/nguyên tố (VD: "Content of Potassium", "Hàm lượng Kali", "Content of Sodium", "Hàm lượng Natri") -> PHẢI TÁCH THÀNH CHỈ TIÊU ĐỘC LẬP (VD: {"'Hàm lượng Kali / Content of Potassium'" if bilingual else "'Hàm lượng Kali'"}). Tuyệt đối KHÔNG gộp vào Định lượng chính.
+6. CẢM QUAN / TÍNH CHẤT:
+   - Các tên: "Appearance", "Description", "Mô tả", "Cảm quan", "Tính chất", "外观" -> PHẢI HỢP NHẤT thành: {"'Cảm quan / Appearance'" if bilingual else "'Cảm quan'"}.
+7. ĐỘ TAN / SOLUBILITY:
+   - Các tên: "Solubility", "Độ tan", "Khả năng hòa tan", "溶解性" -> PHẢI HỢP NHẤT thành: {"'Độ tan / Solubility'" if bilingual else "'Độ tan'"}.
+8. MẤT KHỐI LƯỢNG DO LÀM KHÔ:
+   - Các tên: "Loss on drying", "Mất khối lượng do làm khô", "Mất khối lượng do sấy", "干燥失重" -> PHẢI HỢP NHẤT thành: {"'Mất khối lượng do làm khô / Loss on drying'" if bilingual else "'Mất khối lượng do làm khô'"}.
+9. TRO SULFAT / CẮN NUNG:
+   - Các tên: "Sulfated ash", "Residue on ignition", "Tro sulfat", "Cắn nung", "硫酸灰分" -> PHẢI HỢP NHẤT thành: {"'Tro sulfat / Sulfated ash'" if bilingual else "'Tro sulfat'"}.
+10. TẠP CHẤT LIÊN QUAN / IMPURITIES:
+   - Các tên: "Related substances", "Impurities", "Organic volatile impurities", "Tạp chất liên quan", "有关物质" -> PHẢI HỢP NHẤT vào: {"'Tạp chất liên quan / Related substances'" if bilingual else "'Tạp chất liên quan'"}.
+11. CÁC TẠP CHẤT ĐỘC LẬP / DUNG MÔI / NITROSAMINE (BẮT BUỘC GIỮ RIÊNG):
+   - Nếu COA hoặc Dược điển có các phép thử tạp chất độc lập (VD: "Acid D-folic / D-Folic acid", "Dung môi tồn dư / Residual solvents", "Tạp chất Nitrosamine", "Kim loại nặng")... -> PHẢI TẠO DÒNG CHỈ TIÊU RIÊNG BIỆT, TUYỆT ĐỐI KHÔNG ĐƯỢC BỎ SÓT.
+
+══════════════════════════════════════════════════════
+ĐÁNH GIÁ & ĐỀ XUẤT QUYẾT ĐỊNH (BẮT BUỘC):
+══════════════════════════════════════════════════════
+Đối với mỗi chỉ tiêu, phân tích giá trị giữa Dược điển và COA:
+- "🟢 Tương đương": Cả 2 bên đều có và mức quy định đồng nhất.
+- "🟡 COA nghiêm ngặt hơn": Khoảng hàm lượng COA hẹp hơn (VD 99.0-101.0% vs 98.0-102.0%) hoặc mức tạp chất COA thấp hơn Dược điển (VD <= 0.1% vs <= 0.15%). Khuyến nghị chọn COA.
+- "🔴 COA nới lỏng hơn": COA rộng hơn hoặc cho phép mức tạp cao hơn Dược điển. Cảnh báo bắt buộc chọn Dược điển.
+- "🔵 Chỉ có Dược điển": Chỉ có trong Dược điển, thiếu trên COA.
+- "🟣 Chỉ có COA": Chỉ có trên COA (chỉ tiêu riêng của nhà sản xuất).
+- "🔍 Khác biệt mô tả": Có sự khác biệt trong mô tả phép thử hoặc điều kiện thử.
+
+Định dạng xuất: JSON Array các Object:
+[
+  {{
+    "ten_chi_tieu": "Tên chỉ tiêu chuẩn hóa ({lang_inst})",
+    "gia_tri_theo_nguon": {{
+      "Dược điển": "Giới hạn gốc từ Dược điển (nếu có, nếu không ghi rỗng '')",
+      "COA": "Giới hạn gốc từ COA (nếu có, nếu không ghi rỗng '')"
+    }},
+    "danh_gia": "🟢 Tương đương / 🟡 COA nghiêm ngặt hơn / 🔴 COA nới lỏng hơn / 🔵 Chỉ có Dược điển / 🟣 Chỉ có COA / 🔍 Khác biệt mô tả",
+    "khuyen_nghi": "Câu khuyến nghị chuyên môn ngắn gọn, súc tích cho Dược sĩ QC",
+    "gioi_han_chot": "Mức giới hạn tối ưu được chọn (Ưu tiên mức nghiêm ngặt hơn hoặc mức Dược điển)",
+    "status_code": "equivalent | coa_stricter | coa_looser | dd_only | coa_only | diff_text"
+  }}
+]
+"""
+
+    prompt = f"""Dưới đây là dữ liệu thô bóc tách từ các nguồn:
+{sources_json_str}
+
+Hãy hợp nhất và đối chiếu ma trận ngữ nghĩa thành JSON Array theo đúng quy tắc chuyên môn. TUYỆT ĐỐI KHÔNG BỎ SÓT BẤT KỲ CHỈ TIÊU NÀO TỪ CÁC NGUỒN."""
+
+    try:
+        ai_text = call_ai_engine(
+            system_prompt, prompt, provider, model, google_keys, openai_keys,
+            is_json=True, temperature=0.0
+        )
+        reconciled_list = []
+        if ai_text:
+            stripped = ai_text.strip()
+            if stripped.startswith("```"):
+                lines_r = stripped.split("\n")
+                if lines_r[-1].strip() == "```":
+                    lines_r = lines_r[1:-1]
+                elif lines_r[0].strip().startswith("```"):
+                    lines_r = lines_r[1:]
+                ai_text = "\n".join(lines_r).strip()
+                
+            res = safe_json_loads(ai_text, expected_type="list")
+            if isinstance(res, list) and len(res) > 0:
+                reconciled_list = res
+            elif isinstance(res, dict):
+                for k, v in res.items():
+                    if isinstance(v, list) and len(v) > 0:
+                        reconciled_list = v
+                        break
+
+        # ── TẦNG KIỂM TOÁN ĐỐI CHIẾU CHÉO (Cross-Document Reconciliation Audit) ──
+        # Đảm bảo 100% các chỉ tiêu trong source_results_dict đều phải có mặt trong kết quả cuối
+        if source_results_dict and isinstance(reconciled_list, list):
+            reconciled_tokens = set()
+            for r_it in reconciled_list:
+                r_name = str(r_it.get("ten_chi_tieu", "")).lower()
+                reconciled_tokens.add(r_name)
+                for w in r_name.replace("/", " ").replace("-", " ").replace("(", " ").replace(")", " ").split():
+                    if len(w) >= 3:
+                        reconciled_tokens.add(w)
+
+            for src_lbl, src_items in source_results_dict.items():
+                if not isinstance(src_items, list):
+                    continue
+                for s_it in src_items:
+                    s_name = s_it.get("ten_chi_tieu", "").strip()
+                    s_limit = s_it.get("gioi_han", "").strip()
+                    if not s_name:
+                        continue
+                    
+                    s_name_clean = s_name.split("/")[0].strip().lower()
+                    
+                    # 1. Bỏ qua các đặc tính Cảm quan (Trạng thái, Màu sắc, Mùi, Appearance, Color, State, Characters) nếu Cảm quan/Tính chất đã có
+                    if any(cq_w in s_name_clean for cq_w in ["trạng thái", "màu sắc", "màu", "mùi", "appearance", "color", "colour", "state", "odour", "cảm quan", "tính chất", "mô tả", "characters"]):
+                        if any(cq_t in tok for tok in reconciled_tokens for cq_t in ["cảm quan", "tính chất", "appearance", "characters", "description"]):
+                            continue
+
+                    # 2. Bỏ qua các phép thử định tính con (vì đã được gộp vào Định tính chung)
+                    if any(dt_w in s_name_clean for dt_w in ["định tính", "identification", "dinh tinh"]):
+                        if any("định tính" in tok or "identification" in tok for tok in reconciled_tokens):
+                            continue
+
+                    # Kiểm tra xem chỉ tiêu này đã được biểu diễn trong reconciled_list chưa
+                    is_present = False
+                    for tok in reconciled_tokens:
+                        if s_name_clean in tok or (len(s_name_clean) >= 4 and tok in s_name_clean):
+                            is_present = True
+                            break
+
+                    if not is_present:
+                        # Tự động phục hồi chỉ tiêu bị bỏ sót
+                        recovered_item = {
+                            "ten_chi_tieu": s_name,
+                            "gia_tri_theo_nguon": {src_lbl: s_limit},
+                            "danh_gia": f"🟣 Chỉ có {src_lbl}" if src_lbl == "COA" else f"🔵 Chỉ có {src_lbl}",
+                            "khuyen_nghi": f"Chỉ tiêu bóc tách từ {src_lbl}, cần bổ sung vào hồ sơ.",
+                            "gioi_han_chot": s_limit,
+                            "status_code": "coa_only" if src_lbl == "COA" else "dd_only"
+                        }
+                        reconciled_list.append(recovered_item)
+                        reconciled_tokens.add(s_name_clean)
+                        print(f"🔍 [Reconciliation Audit] Đã phục hồi chỉ tiêu '{s_name}' từ nguồn '{src_lbl}'!")
+
+        return reconciled_list
+    except Exception as e:
+        print(f"⚠️ Lỗi tcnl_ai_semantic_reconciliation: {str(e)}")
+        return []
+
+
+# =====================================================================
 # TCNL MỚI: SINH PHƯƠNG PHÁP KIỂM NGHIỆM CHI TIẾT
 # =====================================================================
+def _normalize_methods_response(raw_res, batch_criteria, bilingual: bool) -> dict[str, str]:
+    """Normalize dict or list AI output into {canonical_criterion_name: clean_sop_text}."""
+    _SENTINEL_VALUES = {"XOA_HANG", "XOA_DONG", "N/A", "NULL", "NONE", "UNDEFINED"}
+    _NAME_FIELDS = ("ten", "ten_chi_tieu", "criterion", "name", "id")
+    _SOP_FIELDS = (
+        "sop", "sop_text", "noi_dung", "phuong_phap", "method",
+        "chot", "content", "text", "cach_tien_hanh", "value",
+    )
+
+    def _norm_key(s: str) -> str:
+        return " ".join(str(s or "").strip().split()).lower()
+
+    exact_map: dict[str, str] = {}
+    norm_map: dict[str, str] = {}
+    alias_counts: dict[str, int] = {}
+    alias_map: dict[str, str] = {}
+
+    for c in batch_criteria:
+        c_ten = c["ten"]
+        exact_map[c_ten] = c_ten
+        norm_map[_norm_key(c_ten)] = c_ten
+        norm_map[_norm_key(clean_translation_prefix(c_ten))] = c_ten
+
+        candidates = set()
+        if "/" in c_ten:
+            candidates.add(_norm_key(c_ten.split("/")[0]))
+        vn_only = _norm_key(clean_bilingual_slashes_to_vietnamese(c_ten))
+        if vn_only:
+            candidates.add(vn_only)
+        for cand in candidates:
+            if cand and cand not in norm_map:
+                alias_counts[cand] = alias_counts.get(cand, 0) + 1
+                alias_map[cand] = c_ten
+
+    for cand, cnt in alias_counts.items():
+        if cnt == 1:
+            norm_map[cand] = alias_map[cand]
+
+    def _resolve_key(raw_k: str) -> str:
+        raw_s = str(raw_k or "").strip()
+        if raw_s in exact_map:
+            return exact_map[raw_s]
+        k_clean = clean_translation_prefix(raw_s).strip()
+        nk = _norm_key(k_clean)
+        if nk in norm_map:
+            return norm_map[nk]
+        if not bilingual:
+            k_vn = clean_bilingual_slashes_to_vietnamese(k_clean).strip()
+            nk_vn = _norm_key(k_vn)
+            if nk_vn in norm_map:
+                return norm_map[nk_vn]
+            return k_vn
+        return k_clean
+
+    def _clean_val(v) -> str:
+        val_text = extract_sop_text_from_value(v)
+        val_clean = clean_translation_prefix(val_text).strip()
+        if val_clean.strip().upper() in _SENTINEL_VALUES or val_clean.strip() in ("", "{}"):
+            return ""
+        if not bilingual:
+            val_clean = clean_bilingual_slashes_to_vietnamese(val_clean)
+        return val_clean.strip()
+
+    payload = raw_res
+    if isinstance(payload, dict) and len(payload) == 1:
+        only_k, only_v = next(iter(payload.items()))
+        if isinstance(only_v, list) and only_k not in exact_map and _norm_key(only_k) not in norm_map:
+            payload = only_v
+
+    pairs: list[tuple[str, object]] = []
+    if isinstance(payload, dict):
+        pairs = list(payload.items())
+    elif isinstance(payload, list):
+        for item in payload:
+            if not isinstance(item, dict) or not item:
+                continue
+            found_name = None
+            for nf in _NAME_FIELDS:
+                if nf in item and isinstance(item[nf], str) and item[nf].strip():
+                    found_name = item[nf].strip()
+                    break
+            if found_name is not None:
+                found_sop = None
+                for sf in _SOP_FIELDS:
+                    if sf in item and item[sf] is not None and str(item[sf]).strip():
+                        found_sop = item[sf]
+                        break
+                if found_sop is None:
+                    rem = {ik: iv for ik, iv in item.items() if ik not in _NAME_FIELDS}
+                    found_sop = rem if rem else ""
+                pairs.append((found_name, found_sop))
+            elif len(item) == 1:
+                ik, iv = next(iter(item.items()))
+                pairs.append((ik, iv))
+            else:
+                for ik, iv in item.items():
+                    pairs.append((ik, iv))
+
+    cleaned_res: dict[str, str] = {}
+    for rk, rv in pairs:
+        resolved_k = _resolve_key(rk)
+        if not resolved_k:
+            continue
+        val_clean = _clean_val(rv)
+        if val_clean or resolved_k not in cleaned_res:
+            cleaned_res[resolved_k] = val_clean
+    return cleaned_res
+
+
 def tcnl_generate_methods(uploaded_files_all, criteria_list, provider, model, google_keys, openai_keys, chunk_size=None, max_workers=None, bilingual=True, files_data=None):
     """Nhận danh sách chỉ tiêu đã chốt (tên + giới hạn),
     gọi AI sinh phương pháp kiểm nghiệm SOP chi tiết cho từng chỉ tiêu.
@@ -2915,6 +3772,28 @@ Vi du:
 }}
 Chi xuat JSON object thuan tuy."""
 
+        if bilingual:
+            rule_rule_header = """5. QUY TAC BAN DAU PHUONG PHAP (QUAN TRONG CHO DO CHINH XAC):
+        Dong dau tien cua moi phuong phap PHAI neu ro TEN PHUONG PHAP / TEN CHI TIEU bang tieng Viet kem tieng Anh:
+          - Chi tieu "Dinh luong / Assay": dong dau = "Phuong phap: Dinh luong bang sac ky long (HPLC) / Method: Assay by Liquid Chromatography (HPLC)" (hoac phuong phap tuong duong)
+          - Chi tieu "Dinh tinh B" (pho IR): dong dau = "Phuong phap: Pho hap thu hong ngoai / Method: Infrared absorption spectrophotometry"
+          - Chi tieu "Dinh tinh C" (TLC): dong dau = "Phuong phap: Sac ky lop mong / Method: Thin-layer chromatography (TLC)"
+          - Chi tieu "Tap chat lien quan / Related substances": dong dau = "Phuong phap: Sac ky long (HPLC) / Method: Liquid chromatography (HPLC)"
+          - Chi tieu "Ham luong nuoc / Water": dong dau = "Phuong phap: Chuan do Karl Fischer (2.5.12) / Method: Karl Fischer titration"
+          - Chi tieu "Tro sulfat / Sulfated ash": dong dau = "Phuong phap: Tro sulfat (2.4.14) / Method: Sulfated ash (2.4.14)"
+        Viec neu ten phuong phap NGAY TU DAU giup nguoi dung nhan biet ngay phuong phap ap dung."""
+        else:
+            rule_rule_header = """5. QUY TAC BAN DAU PHUONG PHAP (TRINH BAY 100% TIENG VIET):
+        Dong dau tien cua moi phuong phap PHAI neu ro TEN PHUONG PHAP HOAN TOAN BANG TIENG VIET (TUYET DOI KHONG KEM TIENG ANH, KHONG DUNG DAU '/ Method:' HAY '/ Requirement:'):
+          - Chi tieu "Dinh luong": dong dau = "Phuong phap: Dinh luong bang sac ky long (HPLC)" (hoac phuong phap tuong duong)
+          - Chi tieu "Dinh tinh": dong dau = "Phuong phap: Cac phep thu dinh tinh"
+          - Chi tieu "Tap chat lien quan": dong dau = "Phuong phap: Sac ky long (HPLC)"
+          - Chi tieu "Ham luong nuoc": dong dau = "Phuong phap: Chuan do Karl Fischer (2.5.12)"
+          - Chi tieu "Tro sulfat": dong dau = "Phuong phap: Tro sulfat (2.4.14)"
+          - Chi tieu "Cam quan": dong dau = "Phuong phap: Cam quan"
+          - Chi tieu "Do tan": dong dau = "Phuong phap: Do tan"
+        Tuyet doi khong viet song ngu, chi su dung duy nhat Tieng Viet."""
+
         system_prompt = f"""Ban la Chuyen gia QA/QC Duoc pham. Hay \"nhin\" truc tiep cac tai lieu dinh kem.
         
         NHIEM VU: Sinh PHUONG PHAP KIEM NGHIEM chi tiet cho DUNG cac chi tieu sau:
@@ -2949,17 +3828,11 @@ Chi xuat JSON object thuan tuy."""
         
         4. BAT BUOC TRICH XUAT NOI DUNG PHUONG PHAP: Neu trong tai lieu co mo ta cach tien hanh/chuan bi dung dich/do dac cho chi tieu, ban PHAI boc tach chi tiet toan bo cach lam. Tuyet doi khong luoi bieng ghi "Theo yeu cau chuyen luan" neu thuc su tai lieu co noi dung huong dan cach lam. Chi ghi "Theo yeu cau chuyen luan" khi va chi khi tai lieu hoan toan khong co huong dan nao cho chi tieu do.
         
-        5. QUY TAC BAN DAU PHUONG PHAP (QUAN TRONG CHO DO CHINH XAC):
-        Dong dau tien cua moi phuong phap PHAI neu ro TEN PHUONG PHAP / TEN CHI TIEU bang tieng Anh:
-          - Chi tieu "Dinh luong / Assay": dong dau = "Phuong phap: Dinh luong bang sac ky long (HPLC) / Method: Assay by Liquid Chromatography (HPLC)" (hoac phuong phap tuong duong)
-          - Chi tieu "Dinh tinh B" (pho IR): dong dau = "Phuong phap: Pho hap thu hong ngoai / Method: Infrared absorption spectrophotometry"
-          - Chi tieu "Dinh tinh C" (TLC): dong dau = "Phuong phap: Sac ky lop mong / Method: Thin-layer chromatography (TLC)"
-          - Chi tieu "Tap chat lien quan / Related substances": dong dau = "Phuong phap: Sac ky long (HPLC) / Method: Liquid chromatography (HPLC)"
-          - Chi tieu "Ham luong nuoc / Water": dong dau = "Phuong phap: Chuan do Karl Fischer (2.5.12) / Method: Karl Fischer titration"
-          - Chi tieu "Tro sulfat / Sulfated ash": dong dau = "Phuong phap: Tro sulfat (2.4.14) / Method: Sulfated ash (2.4.14)"
-        Viec neu ten phuong phap NGAY TU DAU giup nguoi dung nhan biet ngay phuong phap ap dung.
+        {rule_rule_header}
         
         {training_instructions}
+
+        {_USP_REVISION_RULES}
 
         KET QUA: Tra ve DUY NHAT mot JSON object.
         Moi key la TEN chi tieu (chinh xac nhu danh sach tren), value la doan van SOP.
@@ -2973,9 +3846,7 @@ Chi xuat JSON object thuan tuy."""
                 provider, model, google_keys, openai_keys,
                 is_json=True, temperature=0.0, files=files_data
             )
-            if not ai_text: return {}
-            # Post-process Gemma: strip markdown fences
-            if "gemma" in model.lower():
+            if ai_text and "gemma" in model.lower():
                 stripped_m = ai_text.strip()
                 if stripped_m.startswith("```"):
                     lines_m = stripped_m.split("\n")
@@ -2984,44 +3855,34 @@ Chi xuat JSON object thuan tuy."""
                     elif lines_m[0].strip().startswith("```"):
                         lines_m = lines_m[1:]
                     ai_text = "\n".join(lines_m).strip()
-            raw_res = safe_json_loads(ai_text)
-            if not isinstance(raw_res, dict):
-                raw_res = {}
-            cleaned_res = {}
-            _SENTINEL_VALUES = {"XOA_HANG", "XOA_DONG", "N/A", "n/a", "null", "NULL", "none", "NONE", "undefined"}
-            for k, v in raw_res.items():
-                val_text = extract_sop_text_from_value(v)
-                val_clean = clean_translation_prefix(val_text).strip()
-                # Loc bo cac gia tri sentinel / garbage
-                if val_clean.strip().upper() in _SENTINEL_VALUES or val_clean.strip() in ("", "{}"):
-                    val_clean = ""
-                cleaned_res[clean_translation_prefix(k).strip()] = val_clean
+            raw_res = safe_json_loads(ai_text, expected_type="dict") if ai_text else {}
+            cleaned_res = _normalize_methods_response(raw_res, batch_criteria, bilingual)
 
-            # Gemma Retry: nếu bất kỳ chi tiêu nào thiếu hoặc quá ngắn (<100 ký tự) -&gt; retry
-            if "gemma" in model.lower():
-                missing = [c["ten"] for c in batch_criteria
-                           if not cleaned_res.get(c["ten"], "").strip() or
-                           len(cleaned_res.get(c["ten"], "")) < 100]
-                if len(missing) > 0 and len(missing) > len(batch_criteria) * 0.3:
-                    print(f"[TCNL Retry] {len(missing)}/{len(batch_criteria)} methods trong -> retry...")
-                    retry_crit_desc = "\n".join(
-                        [f'  - "{c["ten"]}": limit={c["gioi_han"]}'
-                         for c in batch_criteria if c["ten"] in missing]
+            # Retry cho MỌI model (Gemini, Gemma, OpenAI) nếu có bất kỳ chỉ tiêu nào thiếu hoặc quá ngắn (<100 ký tự)
+            missing = [
+                c["ten"] for c in batch_criteria
+                if not cleaned_res.get(c["ten"], "").strip()
+                or len(cleaned_res.get(c["ten"], "")) < 100
+            ]
+            if missing:
+                print(f"[TCNL Retry] {len(missing)}/{len(batch_criteria)} methods thieu/ngan -> retry...")
+                retry_batch = [c for c in batch_criteria if c["ten"] in missing]
+                retry_crit_desc = "\n".join(
+                    [f'  - "{c["ten"]}": limit={c["gioi_han"]}' for c in retry_batch]
+                )
+                ex_k = retry_batch[0]["ten"] if retry_batch else "chi_tieu"
+                if bilingual:
+                    lang_instruction = (
+                        "BẮT BUỘC TRÌNH BÀY SONG NGỮ VIỆT - ANH: Mọi mô tả, câu viết, cách tiến hành, cách chuẩn bị dung dịch phải ở dạng "
+                        "`[Tiếng Việt] / [Tiếng Anh]` phân cách bởi dấu gạch chéo `/`. Ví dụ: `Cân 1,0 g mẫu / Weigh 1.0 g of sample.`"
                     )
-                    ex_k = batch_criteria[0]["ten"] if batch_criteria else "chi_tieu"
-                    lang_instruction = ""
-                    if bilingual:
-                        lang_instruction = (
-                            "BẮT BUỘC TRÌNH BÀY SONG NGỮ VIỆT - ANH: Mọi mô tả, câu viết, cách tiến hành, cách chuẩn bị dung dịch phải ở dạng "
-                            "`[Tiếng Việt] / [Tiếng Anh]` phân cách bởi dấu gạch chéo `/`. Ví dụ: `Cân 1,0 g mẫu / Weigh 1.0 g of sample.`"
-                        )
-                    else:
-                        lang_instruction = (
-                            "BẮT BUỘC DỊCH VÀ TRÌNH BÀY 100% TIẾNG VIỆT: Mọi mô tả, cách tiến hành, cách pha dung dịch phải dịch hoàn toàn "
-                            "sang Tiếng Việt thuần túy, không chứa câu tiếng Anh (trừ ký hiệu hóa học, công thức toán học và đơn vị đo)."
-                        )
+                else:
+                    lang_instruction = (
+                        "BẮT BUỘC DỊCH VÀ TRÌNH BÀY 100% TIẾNG VIỆT: Mọi mô tả, cách tiến hành, cách pha dung dịch phải dịch hoàn toàn "
+                        "sang Tiếng Việt thuần túy, không chứa câu tiếng Anh (trừ ký hiệu hóa học, công thức toán học và đơn vị đo)."
+                    )
 
-                    retry_prompt = f"""CRITICAL: Respond with ONLY a valid JSON object starting with '{{'.
+                retry_prompt = f"""CRITICAL: Respond with ONLY a valid JSON object starting with '{{'.
 
 Bạn là Chuyên gia QA/QC Dược phẩm. Hãy đọc kỹ tài liệu đính kèm để trích xuất quy trình kiểm nghiệm.
 
@@ -3031,6 +3892,8 @@ Sinh quy trình SOP chi tiết cho các chỉ tiêu sau:
 Với mỗi chỉ tiêu (dùng đúng tên làm key), cung cấp toàn bộ quy trình kiểm nghiệm chi tiết.
 Yêu cầu bao gồm: cách chuẩn bị dung dịch thử/dung dịch chuẩn/đệm, thông số thiết bị, các bước tiến hành chi tiết từng bước, và công thức/hệ số tính toán nếu có.
 
+{_USP_REVISION_RULES}
+
 QUY TẮC NGÔN NGỮ QUAN TRỌNG:
 {lang_instruction}
 
@@ -3038,37 +3901,36 @@ OUTPUT MUST start immediately with '{{', no markdown, no explanation:
 {{
   "{ex_k}": "Quy trinh..."
 }}"""
-                    try:
-                        retry_text = call_ai_engine(
-                            retry_prompt,
-                            "Generate test methods.",
-                            provider, model, google_keys, openai_keys,
-                            is_json=True, temperature=0.0, files=files_data
-                        )
-                        if retry_text:
-                            # Strip markdown from retry too
-                            rt_stripped = retry_text.strip()
-                            if rt_stripped.startswith("```"):
-                                rt_lines = rt_stripped.split("\n")
-                                if rt_lines[-1].strip() == "```":
-                                    rt_lines = rt_lines[1:-1]
-                                elif rt_lines[0].strip().startswith("```"):
-                                    rt_lines = rt_lines[1:]
-                                retry_text = "\n".join(rt_lines).strip()
-                            retry_res = safe_json_loads(retry_text)
-                            if isinstance(retry_res, dict):
-                                for rk, rv in retry_res.items():
-                                    rv_text = extract_sop_text_from_value(rv)
-                                    rv_clean = clean_translation_prefix(rv_text).strip()
-                                    # Loc bo gia tri sentinel / garbage trong retry
-                                    if rv_clean.strip().upper() in _SENTINEL_VALUES or rv_clean.strip() in ("", "{}"):
-                                        rv_clean = ""
-                                    if rv_clean and len(rv_clean) > 30:
-                                        clean_k = clean_translation_prefix(rk).strip()
-                                        cleaned_res[clean_k] = rv_clean
-                                        print(f"[TCNL Retry] Phuc hoi: {clean_k[:40]}")
-                    except Exception as re_err:
-                        print(f"[TCNL Retry] Loi: {re_err}")
+                try:
+                    retry_text = call_ai_engine(
+                        retry_prompt,
+                        "Generate test methods.",
+                        provider, model, google_keys, openai_keys,
+                        is_json=True, temperature=0.0, files=files_data
+                    )
+                    if retry_text:
+                        rt_stripped = retry_text.strip()
+                        if rt_stripped.startswith("```"):
+                            rt_lines = rt_stripped.split("\n")
+                            if rt_lines[-1].strip() == "```":
+                                rt_lines = rt_lines[1:-1]
+                            elif rt_lines[0].strip().startswith("```"):
+                                rt_lines = rt_lines[1:]
+                            retry_text = "\n".join(rt_lines).strip()
+                        retry_res = safe_json_loads(retry_text, expected_type="dict")
+                        retry_cleaned = _normalize_methods_response(retry_res, retry_batch, bilingual)
+                        for rk, rv_clean in retry_cleaned.items():
+                            if rv_clean and (len(rv_clean) > 30 or not cleaned_res.get(rk, "").strip()):
+                                if len(rv_clean) > len(cleaned_res.get(rk, "")):
+                                    cleaned_res[rk] = rv_clean
+                                    print(f"[TCNL Retry] Phuc hoi: {rk[:40]}")
+                except Exception as re_err:
+                    print(f"[TCNL Retry] Loi: {re_err}")
+
+            # Không bao giờ âm thầm bỏ sót chỉ tiêu còn trống sau khi thử lại
+            for c in batch_criteria:
+                if not cleaned_res.get(c["ten"], "").strip():
+                    cleaned_res[c["ten"]] = f"[CẢNH BÁO: Không trích xuất được SOP cho '{c['ten']}' sau khi thử lại]"
 
             return cleaned_res
         except Exception as e:

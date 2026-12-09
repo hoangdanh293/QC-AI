@@ -1,21 +1,24 @@
 import streamlit as st
 import streamlit.components.v1 as components
+import html
 import json
 import os
+import shutil
+import tempfile
 import time
 import re
 import io
 import csv
 from datetime import datetime
 from core.ai_handler import call_ai_engine
-from core.key_manager import load_model_config
-from core.doc_processor import prepare_file_for_ai
+from core.key_manager import load_model_config, get_default_model_for_task
+from core.doc_processor import prepare_file_for_ai, safe_json_loads as _core_safe_json_loads
 
 _parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _paste_component_dir = os.path.join(_parent_dir, "core", "paste_image_component")
 paste_image = components.declare_component("paste_image_v4", path=_paste_component_dir)
 
-REAGENT_FILE = "reagent_library.json"
+REAGENT_FILE = os.path.join(_parent_dir, "reagent_library.json")
 PAGE_SIZE = 10
 
 LOAI_OPTIONS = [
@@ -118,13 +121,51 @@ def _migrate_record(r: dict) -> dict:
     return r
 
 
+def _safe_st_error(msg: str):
+    try:
+        st.error(msg)
+    except Exception:
+        pass
+
+
+def _backup_corrupt_reagent_file(file_path: str):
+    try:
+        parent_dir = os.path.dirname(os.path.abspath(file_path))
+        base_name = os.path.basename(file_path)
+        with open(file_path, "rb") as src_f:
+            corrupt_bytes = src_f.read()
+        for existing in os.listdir(parent_dir):
+            if existing.startswith(f"{base_name}.corrupt.") and existing.endswith(".bak"):
+                existing_path = os.path.join(parent_dir, existing)
+                try:
+                    with open(existing_path, "rb") as ef:
+                        if ef.read() == corrupt_bytes:
+                            return
+                except OSError:
+                    pass
+        bak_path = f"{file_path}.corrupt.{int(time.time())}.bak"
+        if os.path.exists(bak_path):
+            bak_path = f"{file_path}.corrupt.{time.time_ns()}.bak"
+        shutil.copy2(file_path, bak_path)
+    except Exception:
+        pass
+
+
 def load_reagent_lib() -> dict:
     if os.path.exists(REAGENT_FILE):
         try:
+            file_size = os.path.getsize(REAGENT_FILE)
+        except OSError:
+            file_size = 0
+        try:
             with open(REAGENT_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("reagent_library.json must contain a JSON object")
             result = {}
             for k, v in data.items():
+                if not isinstance(v, dict):
+                    continue
                 v = _migrate_record(v)
                 # Auto-correct loai for known default entries that got wrong default
                 if k in DEFAULT_REAGENTS and v.get("loai") == "Thuốc thử":
@@ -133,15 +174,44 @@ def load_reagent_lib() -> dict:
                         v["loai"] = correct
                 result[k] = v
             return result
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            if file_size > 0:
+                _backup_corrupt_reagent_file(REAGENT_FILE)
+            _safe_st_error(
+                f"❌ Không thể đọc thư viện thuốc thử ({REAGENT_FILE}): {exc}. "
+                "Dữ liệu gốc được giữ nguyên (không ghi đè)."
+            )
+            return {}
     save_reagent_lib(DEFAULT_REAGENTS)
     return dict(DEFAULT_REAGENTS)
 
 
 def save_reagent_lib(data: dict):
-    with open(REAGENT_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
+    target_path = os.path.abspath(REAGENT_FILE)
+    target_dir = os.path.dirname(target_path)
+    os.makedirs(target_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_dir,
+            prefix=".reagent_tmp_",
+            suffix=".json",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            json.dump(data, tmp, ensure_ascii=False, indent=4)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def clean_json_string(text: str) -> str:
@@ -177,13 +247,9 @@ def _repair_json_escapes(text: str) -> str:
     return ''.join(result)
 
 
-def safe_json_loads(text: str):
-    """Parse JSON với fallback tự động sửa invalid escape sequences."""
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        repaired = _repair_json_escapes(text)
-        return json.loads(repaired)
+def safe_json_loads(text: str, expected_type: str = "list", strict_type: bool = False):
+    """Parse JSON an toàn qua core.doc_processor.safe_json_loads."""
+    return _core_safe_json_loads(text, expected_type=expected_type, strict_type=strict_type)
 
 
 def _export_csv(lib_data: dict) -> bytes:
@@ -210,10 +276,11 @@ def _export_csv(lib_data: dict) -> bytes:
 
 def _loai_badge(loai: str) -> str:
     s = LOAI_STYLE.get(loai, LOAI_STYLE["Khác"])
+    esc_loai = html.escape(str(loai or ""), quote=True)
     return (
         f"<span style='display:inline-block;padding:2px 10px;border-radius:20px;"
         f"background:{s['bg']};color:{s['color']};font-size:12px;font-weight:600;"
-        f"border:1px solid {s['color']}44;white-space:nowrap;'>{s['icon']} {loai}</span>"
+        f"border:1px solid {s['color']}44;white-space:nowrap;'>{s['icon']} {esc_loai}</span>"
     )
 
 
@@ -222,17 +289,20 @@ def _dd_badges(duoc_dien_str: str) -> str:
     return "".join(
         f"<span style='display:inline-block;padding:2px 8px;border-radius:6px;"
         f"background:#f5f5f7;color:#1d1d1f;font-size:11px;font-weight:500;"
-        f"margin-right:4px;border:1px solid #d2d2d7;'>{p}</span>"
+        f"margin-right:4px;border:1px solid #d2d2d7;'>{html.escape(str(p), quote=True)}</span>"
         for p in parts
     ) or "<span style='color:#86868b;font-size:12px;'>—</span>"
 
 
 def _stat_card(value, label: str, color: str = "#0071e3") -> str:
+    esc_val = html.escape(str(value), quote=True)
+    esc_label = html.escape(str(label), quote=True)
+    esc_color = html.escape(str(color), quote=True)
     return (
         f"<div style='background:linear-gradient(135deg,#f5f5f7 0%,#ffffff 100%);"
         f"border:1px solid rgba(60,60,67,0.10);border-radius:14px;padding:14px 18px;text-align:center;'>"
-        f"<div style='font-size:32px;font-weight:700;color:{color};line-height:1.1;'>{value}</div>"
-        f"<div style='font-size:12px;color:#86868b;font-weight:500;margin-top:2px;'>{label}</div></div>"
+        f"<div style='font-size:32px;font-weight:700;color:{esc_color};line-height:1.1;'>{esc_val}</div>"
+        f"<div style='font-size:12px;color:#86868b;font-weight:500;margin-top:2px;'>{esc_label}</div></div>"
     )
 
 
@@ -455,18 +525,22 @@ def render_reagent_library():
                         # Header: info bên trái, 2 nút bên phải thẳng hàng
                         col_info, col_actions = st.columns([9, 1])
                         with col_info:
+                            esc_en = html.escape(str(r_info.get('ten_tieng_anh', '—') or '—'), quote=True)
+                            esc_vi = html.escape(str(r_info.get('ten_tieng_viet', '—') or '—'), quote=True)
+                            esc_nguon = html.escape(str(nguon), quote=True)
+                            esc_ngay = html.escape(str(ngay), quote=True) if ngay else ""
                             st.markdown(
                                 f"<div style='margin-bottom:4px;'>"
                                 f"<span style='font-size:17px;font-weight:700;color:#0071e3;'>"
-                                f"{r_info.get('ten_tieng_anh','—')}</span>"
+                                f"{esc_en}</span>"
                                 f"&nbsp;&nbsp;{_loai_badge(loai)}</div>"
                                 f"<div style='font-size:15px;font-weight:500;color:#1d1d1f;margin-bottom:4px;'>"
-                                f"🇻🇳 {r_info.get('ten_tieng_viet','—')}</div>"
+                                f"🇻🇳 {esc_vi}</div>"
                                 f"<div style='font-size:12px;color:#86868b;margin-bottom:2px;'>"
                                 f"📚 {_dd_badges(r_info.get('duoc_dien',''))}</div>"
                                 f"<div style='font-size:11px;color:#aeaeb2;'>"
-                                f"Nguồn: {nguon}"
-                                + (f"&emsp;·&emsp;🕒 {ngay}" if ngay else "") +
+                                f"Nguồn: {esc_nguon}"
+                                + (f"&emsp;·&emsp;🕒 {esc_ngay}" if esc_ngay else "") +
                                 "</div>",
                                 unsafe_allow_html=True,
                             )
@@ -571,28 +645,23 @@ def render_reagent_library():
             with c_ai_btn:
                 if st.button("✨ Dịch ngay", key="btn_ai_suggest_vi", use_container_width=True):
                     if ai_en_input.strip():
-                        _mc = load_model_config()
-                        _providers = list(_mc.keys())
-                        if _providers:
-                            _p = _providers[0]
-                            _models = _mc.get(_p, [])
-                            if _models:
-                                with st.spinner("Đang dịch..."):
-                                    try:
-                                        vi_sug = call_ai_engine(
-                                            system_instruction=(
-                                                "Bạn là chuyên gia dược điển. Dịch tên thuốc thử/dung dịch "
-                                                "từ tiếng Anh sang tiếng Việt theo chuẩn ngành Dược Việt Nam. "
-                                                "Chỉ trả về tên đã dịch, không giải thích thêm."
-                                            ),
-                                            user_content=f'Dịch sang tiếng Việt: "{ai_en_input.strip()}"',
-                                            provider=_p,
-                                            model=_models[0],
-                                        )
-                                        st.session_state["ai_suggested_vi"] = vi_sug.strip()
-                                        st.success(f"✅ Gợi ý: **{vi_sug.strip()}**")
-                                    except Exception as ex:
-                                        st.error(f"Lỗi AI: {ex}")
+                        _p, _m = get_default_model_for_task("fast")
+                        with st.spinner("Đang dịch..."):
+                            try:
+                                vi_sug = call_ai_engine(
+                                    system_instruction=(
+                                        "Bạn là chuyên gia dược điển. Dịch tên thuốc thử/dung dịch "
+                                        "từ tiếng Anh sang tiếng Việt theo chuẩn ngành Dược Việt Nam. "
+                                        "Chỉ trả về tên đã dịch, không giải thích thêm."
+                                    ),
+                                    user_content=f'Dịch sang tiếng Việt: "{ai_en_input.strip()}"',
+                                    provider=_p,
+                                    model=_m,
+                                )
+                                st.session_state["ai_suggested_vi"] = vi_sug.strip()
+                                st.success(f"✅ Gợi ý: **{vi_sug.strip()}**")
+                            except Exception as ex:
+                                st.error(f"Lỗi AI: {ex}")
 
         with st.form("add_reagent_manual_form"):
             add_en = st.text_input("Tên Tiếng Anh *", placeholder="VD: Silver Nitrate Reagent")
@@ -676,11 +745,18 @@ def render_reagent_library():
         # AI provider/model config
         model_config = load_model_config()
         providers = list(model_config.keys())
+        _def_rg_p, _def_rg_m = get_default_model_for_task("extraction")
+        if providers and st.session_state.get("reagent_ai_provider") not in providers:
+            st.session_state["reagent_ai_provider"] = _def_rg_p if _def_rg_p in providers else providers[0]
         cp, cm = st.columns(2)
         with cp:
             p_ai = st.selectbox("Provider", providers, key="reagent_ai_provider")
         with cm:
-            m_ai = st.selectbox("Model", model_config.get(p_ai, []), key="reagent_ai_model")
+            _rg_models = model_config.get(p_ai, [])
+            if _rg_models and st.session_state.get("reagent_ai_model") not in _rg_models:
+                _, _def_m_for_p = get_default_model_for_task("extraction", provider_preference=p_ai)
+                st.session_state["reagent_ai_model"] = _def_m_for_p if _def_m_for_p in _rg_models else _rg_models[0]
+            m_ai = st.selectbox("Model", _rg_models, key="reagent_ai_model")
 
         # Scan button
         if st.button("🚀 Quét & Dịch Bằng AI", type="primary", use_container_width=True):
@@ -741,7 +817,7 @@ def render_reagent_library():
                     # ── Bước 3: Phân tích JSON và hiển thị kết quả ─────────
                     progress_placeholder.info("✅ **Bước 3/3** — Đang phân tích kết quả...")
                     cleaned = clean_json_string(response_text)
-                    extracted = safe_json_loads(cleaned)
+                    extracted = safe_json_loads(cleaned, expected_type="list")
 
                     if not isinstance(extracted, list):
                         progress_placeholder.error("⚠️ AI không trả về JSON array hợp lệ. Thử lại hoặc đổi mô hình.")
@@ -788,13 +864,15 @@ def render_reagent_library():
                 with st.container(border=True):
                     c_hdr, c_chk = st.columns([5, 1])
                     with c_hdr:
+                        esc_item_en = html.escape(str(item.get('ten_tieng_anh', '—') or '—'), quote=True)
+                        esc_item_vi = html.escape(str(item.get('ten_tieng_viet', '—') or '—'), quote=True)
                         st.markdown(
                             f"<div style='margin-bottom:4px;'>"
                             f"<span style='font-size:16px;font-weight:700;color:#0071e3;'>"
-                            f"{item.get('ten_tieng_anh','—')}</span>"
+                            f"{esc_item_en}</span>"
                             f"&nbsp;&nbsp;{_loai_badge(loai)}</div>"
                             f"<div style='font-size:14px;color:#1d1d1f;margin-bottom:4px;'>"
-                            f"🇻🇳 {item.get('ten_tieng_viet','—')}</div>"
+                            f"🇻🇳 {esc_item_vi}</div>"
                             f"<div style='font-size:12px;color:#86868b;'>"
                             f"{_dd_badges(item.get('duoc_dien',''))}</div>",
                             unsafe_allow_html=True,

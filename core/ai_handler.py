@@ -3,29 +3,177 @@ import time
 from google import genai
 from google.genai import types
 import openai
-from core.key_manager import get_active_keys
-
-GOOGLE_MODEL_ALIASES = {
-    "gemini-3.1-pro": "gemini-3.1-pro-preview",
-    "gemini-3.5-pro": "gemini-3.1-pro-preview",
-    "gemini-1.5-pro": "gemini-2.5-pro",
-    "gemini-1.5-flash": "gemini-2.5-flash",
-    "gemini-2.0-flash": "gemini-2.5-flash",
-}
+from core.key_manager import (
+    GOOGLE_MODEL_ALIASES,
+    get_active_keys,
+    get_default_model_for_task,
+    resolve_model_alias,
+)
 
 GOOGLE_FALLBACK_MODELS = [
-    "gemini-2.5-pro",
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemma-4-31b-it",
     "gemma-4-26b-a4b-it",
 ]
 
 
 def _resolve_google_model(model: str) -> str:
     """Map legacy/short Google model names to live API model IDs."""
-    cleaned = (model or "").strip()
-    return GOOGLE_MODEL_ALIASES.get(cleaned, cleaned)
+    return resolve_model_alias(model)
+
+
+def _get_keys_to_try(provider: str, model: str) -> list[str]:
+    """Fetch active keys for (provider, model), falling back to provider-wide active keys."""
+    keys_to_try = get_active_keys(provider, model)
+    if not keys_to_try:
+        from core.key_manager import load_api_keys
+        try:
+            key_data = load_api_keys()
+            keys_to_try = [
+                item["key_string"] for item in key_data.get("keys", [])
+                if item.get("provider") == provider
+                and item.get("is_active") is True
+                and item.get("key_string", "")
+                and item.get("key_string", "") != "[GIẢI MÃ THẤT BẠI]"
+            ]
+        except Exception:
+            pass
+
+    if not keys_to_try:
+        raise Exception(
+            f"Không có API Key nào được kích hoạt cho mô hình '{model}' thuộc nhà cung cấp '{provider}'! Vui lòng vào Cấu hình để cấp phát."
+        )
+
+    shuffled_keys = list(keys_to_try)
+    random.shuffle(shuffled_keys)
+    return shuffled_keys
+
+
+def _classify_google_error(err: Exception) -> str:
+    """
+    Classify a Google API exception:
+    - 'key_rotate': auth/billing/quota/429 -> rotate immediately to next key
+    - 'model_unavailable': 404 not_found / 400 unsupported -> skip remaining keys on this model
+    - 'transient': 500/502/503/504/timeout -> bounded retry on current key, then rotate
+    - 'other': rotate to next key
+    """
+    msg = str(err).lower()
+    if any(tok in msg for tok in (
+        "401", "402", "403", "429", "quota", "resource_exhausted",
+        "rate_limit", "rate limit", "permission_denied", "unauthenticated",
+        "billing", "api key", "api_key", "invalid_api_key",
+    )):
+        return "key_rotate"
+    if any(tok in msg for tok in (
+        "404", "not_found", "not found", "model_not_found",
+        "400", "unsupported", "invalid_argument",
+    )):
+        return "model_unavailable"
+    if any(tok in msg for tok in (
+        "500", "502", "503", "504", "unavailable", "overloaded", "timeout", "timed out",
+    )):
+        return "transient"
+    return "other"
+
+
+def _build_google_client(key: str):
+    retry_options = types.HttpRetryOptions(
+        initial_delay=1.0,
+        attempts=2,
+        http_status_codes=[429, 500, 502, 503, 504],
+    )
+    return genai.Client(
+        api_key=key.strip(),
+        http_options=types.HttpOptions(
+            timeout=120_000,
+            retry_options=retry_options,
+            client_args={"timeout": 120.0},
+        ),
+    )
+
+
+def _build_google_contents_and_config(
+    target_model: str,
+    system_instruction: str,
+    user_content: str,
+    is_json: bool,
+    temperature: float,
+    safety_settings: list,
+    files=None,
+):
+    """Build Google GenAI contents and GenerateContentConfig using target_model (already resolved)."""
+    model_lower = target_model.lower()
+    is_gemma = "gemma" in model_lower
+    is_gemini = "gemini" in model_lower
+    config_args = {
+        "temperature": temperature,
+        "safety_settings": safety_settings,
+    }
+
+    if is_gemma:
+        json_enforce_prefix = ""
+        if is_json:
+            _si_lower = (system_instruction or "").lower()
+            _expects_array = (
+                "json array" in _si_lower
+                or "mang rong: []" in (system_instruction or "")
+                or "mảng rỗng: []" in (system_instruction or "")
+                or "tra ve duy nhat mot json array" in _si_lower
+                or "trả về duy nhất một json array" in _si_lower
+            )
+            if _expects_array:
+                json_enforce_prefix = (
+                    "CRITICAL INSTRUCTION: Your response MUST be ONLY a valid JSON array. "
+                    "Start your response IMMEDIATELY with '[' and end with ']'. "
+                    "No preamble, no explanation, no markdown code blocks.\n\n"
+                )
+            else:
+                json_enforce_prefix = (
+                    "CRITICAL INSTRUCTION: Your response MUST be ONLY a valid JSON object. "
+                    "Start your response IMMEDIATELY with '{' and end with '}'. "
+                    "No preamble, no explanation, no markdown code blocks.\n\n"
+                )
+        gemma_prompt = f"{json_enforce_prefix}{system_instruction}\n\nYêu cầu:\n{user_content}"
+        if files:
+            import base64
+            contents = []
+            for f in files:
+                file_bytes = base64.b64decode(f["data"])
+                contents.append(types.Part.from_bytes(data=file_bytes, mime_type=f["mime_type"]))
+            contents.append(gemma_prompt)
+        else:
+            contents = gemma_prompt
+    else:
+        config_args["system_instruction"] = system_instruction
+        if is_gemini and is_json:
+            config_args["response_mime_type"] = "application/json"
+
+        if files:
+            import base64
+            contents = []
+            for f in files:
+                file_bytes = base64.b64decode(f["data"])
+                contents.append(types.Part.from_bytes(data=file_bytes, mime_type=f["mime_type"]))
+            contents.append(user_content)
+        else:
+            contents = user_content
+
+    return contents, types.GenerateContentConfig(**config_args), is_gemma
+
+
+def _strip_gemma_json_fences(raw_text: str) -> str:
+    stripped = raw_text.strip()
+    if stripped.startswith("```"):
+        lines_resp = stripped.split("\n")
+        if lines_resp[-1].strip() == "```":
+            lines_resp = lines_resp[1:-1]
+        elif lines_resp[0].strip().startswith("```"):
+            lines_resp = lines_resp[1:]
+        return "\n".join(lines_resp).strip()
+    return raw_text
+
 
 def call_ai_engine(system_instruction, user_content, provider, model, google_keys=None, openai_keys=None, is_json=False, temperature=0.0, files=None):
     """
@@ -33,28 +181,7 @@ def call_ai_engine(system_instruction, user_content, provider, model, google_key
     Lưu ý: Tham số google_keys và openai_keys được giữ lại để tương thích ngược với code cũ, 
     hệ thống sẽ tự động sử dụng get_active_keys() để lấy key từ giao diện quản lý.
     """
-    # Lấy danh sách key đang ở trạng thái kích hoạt khớp chính xác với Provider và Model
-    keys_to_try = get_active_keys(provider, model)
-    if not keys_to_try:
-        # Tự động tìm key khác cùng Provider để tránh chặn người dùng khi đổi model
-        from core.key_manager import load_api_keys
-        try:
-            key_data = load_api_keys()
-            keys_to_try = [
-                item["key_string"] for item in key_data.get("keys", [])
-                if item["provider"] == provider
-                and item.get("is_active") is True
-                and item.get("key_string", "")
-                and item.get("key_string", "") != "[GIẢI MÃ THẤT BẠI]"
-            ]
-        except Exception:
-            pass
-            
-    if not keys_to_try:
-        raise Exception(f"Không có API Key nào được kích hoạt cho mô hình '{model}' thuộc nhà cung cấp '{provider}'! Vui lòng vào Cấu hình để cấp phát.")
-    
-    # Xoay tua key ngẫu nhiên để chia đều tải (tránh Rate Limit)
-    random.shuffle(keys_to_try)
+    keys_to_try = _get_keys_to_try(provider, model)
     last_error = None
 
     # ==========================================
@@ -68,191 +195,51 @@ def call_ai_engine(system_instruction, user_content, provider, model, google_key
             types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
             types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
         ]
-        
-        for key in keys_to_try:
-            for attempt in range(3): 
-                try:
-                    retry_options = types.HttpRetryOptions(
-                        initial_delay=1.0,
-                        attempts=2,
-                        http_status_codes=[429, 500, 502, 503, 504]
-                    )
-                    client = genai.Client(
-                        api_key=key.strip(),
-                        http_options=types.HttpOptions(
-                            timeout=120_000,
-                            retry_options=retry_options,
-                            client_args={"timeout": 120.0}
+        errors = []
+        fallbacks = [m for m in GOOGLE_FALLBACK_MODELS if m != resolved_model]
+        models_to_try = [resolved_model] + fallbacks
+
+        for target_model in models_to_try:
+            for key in keys_to_try:
+                max_attempts = 2
+                hit_model_unavailable = False
+                for attempt in range(max_attempts):
+                    try:
+                        client = _build_google_client(key)
+                        contents, config, is_gemma = _build_google_contents_and_config(
+                            target_model=target_model,
+                            system_instruction=system_instruction,
+                            user_content=user_content,
+                            is_json=is_json,
+                            temperature=temperature,
+                            safety_settings=safety_settings,
+                            files=files,
                         )
-                    )
-                    
-                    is_gemma = "gemma" in model.lower()
-                    config_args = {
-                        "temperature": temperature,
-                        "safety_settings": safety_settings
-                    }
-                    
-                    # Đối với Gemma: Tránh lỗi treo API bằng cách đưa system_instruction vào user_content thay vì config
-                    if is_gemma:
-                        # Thêm JSON enforcement instruction khi cần JSON output
-                        json_enforce_prefix = ""
-                        if is_json:
-                            # Tu dong phat hien kieu JSON (Array vs Object) tu noi dung system_instruction
-                            _si_lower = system_instruction.lower()
-                            _expects_array = (
-                                "json array" in _si_lower
-                                or "mang rong: []" in system_instruction
-                                or "mảng rỗng: []" in system_instruction
-                                or "tra ve duy nhat mot json array" in _si_lower
-                                or "trả về duy nhất một json array" in _si_lower
-                            )
-                            if _expects_array:
-                                json_enforce_prefix = (
-                                    "CRITICAL INSTRUCTION: Your response MUST be ONLY a valid JSON array. "
-                                    "Start your response IMMEDIATELY with '[' and end with ']'. "
-                                    "No preamble, no explanation, no markdown code blocks.\n\n"
-                                )
-                            else:
-                                json_enforce_prefix = (
-                                    "CRITICAL INSTRUCTION: Your response MUST be ONLY a valid JSON object. "
-                                    "Start your response IMMEDIATELY with '{' and end with '}'. "
-                                    "No preamble, no explanation, no markdown code blocks.\n\n"
-                                )
-                        gemma_prompt = f"{json_enforce_prefix}{system_instruction}\n\nYêu cầu:\n{user_content}"
-                        if files:
-                            import base64
-                            contents = []
-                            for f in files:
-                                file_bytes = base64.b64decode(f["data"])
-                                contents.append(
-                                    types.Part.from_bytes(
-                                        data=file_bytes,
-                                        mime_type=f["mime_type"]
-                                    )
-                                )
-                            contents.append(gemma_prompt)
-                        else:
-                            contents = gemma_prompt
-                    else:
-                        config_args["system_instruction"] = system_instruction
-                        if "gemini" in model.lower() and is_json:
-                            config_args["response_mime_type"] = "application/json"
-                            
-                        if files:
-                            import base64
-                            contents = []
-                            for f in files:
-                                file_bytes = base64.b64decode(f["data"])
-                                contents.append(
-                                    types.Part.from_bytes(
-                                        data=file_bytes,
-                                        mime_type=f["mime_type"]
-                                    )
-                                )
-                            contents.append(user_content)
-                        else:
-                            contents = user_content
-                        
-                    config = types.GenerateContentConfig(**config_args)
-                    response = client.models.generate_content(model=resolved_model, contents=contents, config=config)
-                    raw_text = response.text if response.text else "{}"
-                    
-                    # Post-process cho Gemma: Strip markdown code fences thường xuất hiện trong response
-                    if is_gemma and is_json and raw_text:
-                        stripped = raw_text.strip()
-                        # Xóa ```json ... ``` hoặc ``` ... ```
-                        if stripped.startswith("```"):
-                            lines_resp = stripped.split("\n")
-                            # Bỏ dòng đầu (```json hoặc ```) và dòng cuối (```)
-                            if lines_resp[-1].strip() == "```":
-                                lines_resp = lines_resp[1:-1]
-                            elif lines_resp[0].strip().startswith("```"):
-                                lines_resp = lines_resp[1:]
-                            raw_text = "\n".join(lines_resp).strip()
-                    return raw_text
-                except Exception as e:
-                    last_error = str(e).lower()
-                    # Nếu gặp lỗi rate limit / quota, ngủ exponential backoff + jitter và thử lại
-                    if "503" in last_error or "429" in last_error or "quota" in last_error or "resource_exhausted" in last_error:
-                        if attempt < 2:
-                            sleep_sec = min(30, (2 ** attempt) + random.uniform(0.5, 2.0))
-                            time.sleep(sleep_sec) 
+                        response = client.models.generate_content(
+                            model=target_model, contents=contents, config=config
+                        )
+                        raw_text = response.text if response.text else "{}"
+                        if is_gemma and is_json and raw_text:
+                            raw_text = _strip_gemma_json_fences(raw_text)
+                        return raw_text
+                    except Exception as e:
+                        err_kind = _classify_google_error(e)
+                        errors.append(f"{target_model}: {e}")
+                        if err_kind == "transient" and attempt < max_attempts - 1:
+                            sleep_sec = min(10, (2 ** attempt) + random.uniform(0.2, 0.8))
+                            time.sleep(sleep_sec)
                             continue
-                    
-                    # Tự động kích hoạt chế độ tự phục hồi bằng các mô hình dự phòng cùng nhà cung cấp
-                    # Danh sách các mô hình dự phòng của Google API (ưu tiên Gemini trước Gemma)
-                    fallbacks = [m for m in GOOGLE_FALLBACK_MODELS if m != resolved_model]
-                    
-                    for fb_model in fallbacks:
-                        try:
-                            fb_is_gemma = "gemma" in fb_model.lower()
-                            
-                            # Xây dựng contents cho model dự phòng (giữ nguyên files nếu có)
-                            fb_contents = []
-                            if files:
-                                import base64
-                                for f in files:
-                                    file_bytes = base64.b64decode(f["data"])
-                                    fb_contents.append(
-                                        types.Part.from_bytes(
-                                            data=file_bytes,
-                                            mime_type=f["mime_type"]
-                                        )
-                                    )
-                            
-                            if fb_is_gemma:
-                                fb_json_prefix = ""
-                                if is_json:
-                                    fb_json_prefix = (
-                                        "CRITICAL INSTRUCTION: Your response MUST be ONLY a valid JSON object. "
-                                        "Start your response IMMEDIATELY with '{' and end with '}'. "
-                                        "No preamble, no explanation, no markdown code blocks.\n\n"
-                                    )
-                                fb_prompt = f"{fb_json_prefix}{system_instruction}\n\nYêu cầu:\n{user_content}"
-                                if files:
-                                    fb_contents.append(fb_prompt)
-                                else:
-                                    fb_contents = fb_prompt
-                                fb_config = types.GenerateContentConfig(
-                                    temperature=temperature,
-                                    safety_settings=safety_settings
-                                )
-                            else:
-                                if files:
-                                    fb_contents.append(user_content)
-                                else:
-                                    fb_contents = user_content
-                                    
-                                fb_config_args = {
-                                    "temperature": temperature,
-                                    "safety_settings": safety_settings,
-                                    "system_instruction": system_instruction
-                                }
-                                if is_json:
-                                    fb_config_args["response_mime_type"] = "application/json"
-                                fb_config = types.GenerateContentConfig(**fb_config_args)
-                            
-                            response = client.models.generate_content(model=fb_model, contents=fb_contents, config=fb_config)
-                            if response.text:
-                                fb_text = response.text
-                                # Post-process cho fallback Gemma: Strip markdown code fences
-                                if fb_is_gemma and is_json:
-                                    fb_stripped = fb_text.strip()
-                                    if fb_stripped.startswith("```"):
-                                        fb_lines = fb_stripped.split("\n")
-                                        if fb_lines[-1].strip() == "```":
-                                            fb_lines = fb_lines[1:-1]
-                                        elif fb_lines[0].strip().startswith("```"):
-                                            fb_lines = fb_lines[1:]
-                                        fb_text = "\n".join(fb_lines).strip()
-                                return fb_text
-                        except Exception as fb_err:
-                            last_error += f" | {fb_model} failed: {str(fb_err)}"
+                        if err_kind == "model_unavailable":
+                            hit_model_unavailable = True
+                        break
+                if hit_model_unavailable:
                     break
+
+        last_error = " | ".join(errors) if errors else "Unknown error"
         raise Exception(f"Google API từ chối toàn bộ truy cập. Lỗi: {last_error}")
 
     # ==========================================
-    # PROVIDER 2: OPENAI (GPT-4o, GPT-3.5...)
+    # PROVIDER 2: OPENAI (GPT-4o, GPT-4o-mini...)
     # ==========================================
     elif provider == "OpenAI":
         for key in keys_to_try:
@@ -313,22 +300,7 @@ def call_ai_engine_stream(system_instruction, user_content, provider, model, goo
     """
     Hàm gọi LLM đa nền tảng có hỗ trợ STREAMING (trả về generator).
     """
-    keys_to_try = get_active_keys(provider, model)
-    if not keys_to_try:
-        from core.key_manager import load_api_keys
-        try:
-            key_data = load_api_keys()
-            keys_to_try = [
-                item["key_string"] for item in key_data.get("keys", [])
-                if item["provider"] == provider and item.get("is_active") is True
-            ]
-        except Exception:
-            pass
-            
-    if not keys_to_try:
-        raise Exception(f"Không có API Key nào được kích hoạt cho mô hình '{model}' thuộc nhà cung cấp '{provider}'! Vui lòng vào Cấu hình để cấp phát.")
-    
-    random.shuffle(keys_to_try)
+    keys_to_try = _get_keys_to_try(provider, model)
     last_error = None
 
     if provider == "Google API":
@@ -339,76 +311,51 @@ def call_ai_engine_stream(system_instruction, user_content, provider, model, goo
             types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
             types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
         ]
-        
-        for key in keys_to_try:
-            for attempt in range(3): 
-                try:
-                    retry_options = types.HttpRetryOptions(
-                        initial_delay=1.0,
-                        attempts=2,
-                        http_status_codes=[429, 500, 502, 503, 504]
-                    )
-                    client = genai.Client(
-                        api_key=key.strip(),
-                        http_options=types.HttpOptions(
-                            timeout=120_000,
-                            retry_options=retry_options,
-                            client_args={"timeout": 120.0}
+        errors = []
+        fallbacks = [m for m in GOOGLE_FALLBACK_MODELS if m != resolved_model]
+        models_to_try = [resolved_model] + fallbacks
+
+        for target_model in models_to_try:
+            for key in keys_to_try:
+                max_attempts = 2
+                hit_model_unavailable = False
+                for attempt in range(max_attempts):
+                    yielded_any = False
+                    try:
+                        client = _build_google_client(key)
+                        contents, config, _ = _build_google_contents_and_config(
+                            target_model=target_model,
+                            system_instruction=system_instruction,
+                            user_content=user_content,
+                            is_json=False,
+                            temperature=temperature,
+                            safety_settings=safety_settings,
+                            files=None,
                         )
-                    )
-                    is_gemma = "gemma" in model.lower()
-                    config_args = {
-                        "temperature": temperature,
-                        "safety_settings": safety_settings
-                    }
-                    
-                    if is_gemma:
-                        contents = f"{system_instruction}\n\nYêu cầu:\n{user_content}"
-                    else:
-                        config_args["system_instruction"] = system_instruction
-                        contents = user_content
-                        
-                    config = types.GenerateContentConfig(**config_args)
-                    response_stream = client.models.generate_content_stream(model=resolved_model, contents=contents, config=config)
-                    for chunk in response_stream:
-                        if chunk.text:
-                            yield chunk.text
-                    return
-                except Exception as e:
-                    last_error = str(e).lower()
-                    if "503" in last_error or "429" in last_error or "quota" in last_error or "resource_exhausted" in last_error:
-                        if attempt < 2:
-                            time.sleep(2) 
+                        response_stream = client.models.generate_content_stream(
+                            model=target_model, contents=contents, config=config
+                        )
+                        for chunk in response_stream:
+                            if chunk.text:
+                                yielded_any = True
+                                yield chunk.text
+                        return
+                    except Exception as e:
+                        if yielded_any:
+                            raise
+                        err_kind = _classify_google_error(e)
+                        errors.append(f"{target_model}: {e}")
+                        if err_kind == "transient" and attempt < max_attempts - 1:
+                            sleep_sec = min(10, (2 ** attempt) + random.uniform(0.2, 0.8))
+                            time.sleep(sleep_sec)
                             continue
-                    
-                    # Fallback logic for streaming
-                    fallbacks = [m for m in GOOGLE_FALLBACK_MODELS if m != resolved_model]
-                    
-                    for fb_model in fallbacks:
-                        try:
-                            fb_is_gemma = "gemma" in fb_model.lower()
-                            if fb_is_gemma:
-                                fb_contents = f"{system_instruction}\n\nYêu cầu:\n{user_content}"
-                                fb_config = types.GenerateContentConfig(
-                                    temperature=temperature,
-                                    safety_settings=safety_settings
-                                )
-                            else:
-                                fb_contents = user_content
-                                fb_config = types.GenerateContentConfig(
-                                    temperature=temperature,
-                                    safety_settings=safety_settings,
-                                    system_instruction=system_instruction
-                                )
-                            
-                            fb_response_stream = client.models.generate_content_stream(model=fb_model, contents=fb_contents, config=fb_config)
-                            for chunk in fb_response_stream:
-                                if chunk.text:
-                                    yield chunk.text
-                            return
-                        except Exception as fb_err:
-                            last_error += f" | {fb_model} failed: {str(fb_err)}"
+                        if err_kind == "model_unavailable":
+                            hit_model_unavailable = True
+                        break
+                if hit_model_unavailable:
                     break
+
+        last_error = " | ".join(errors) if errors else "Unknown error"
         raise Exception(f"Google API từ chối toàn bộ truy cập. Lỗi: {last_error}")
 
     elif provider == "OpenAI":
@@ -439,7 +386,6 @@ def call_ai_engine_stream(system_instruction, user_content, provider, model, goo
     
     else:
         raise Exception(f"Nhà cung cấp {provider} chưa được hỗ trợ!")
-
 
 
 def clean_translation_prefix(text):

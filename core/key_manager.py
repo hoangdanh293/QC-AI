@@ -9,27 +9,76 @@ import uuid
 from cryptography.fernet import Fernet
 from core.crypto_utils import encrypt_value, decrypt_value, is_encrypted
 
-API_KEY_FILE    = "api_key.json"
-MODEL_CONFIG_FILE = "model_config.json"
+_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+API_KEY_FILE = os.path.join(_BASE_DIR, "api_key.json")
+MODEL_CONFIG_FILE = os.path.join(_BASE_DIR, "model_config.json")
 
 DEFAULT_MODELS = {
     "Google API": [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
         "gemini-3.8-flash",
-        "gemini-3.7-flash",
         "gemini-3.6-flash",
-        "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
         "gemini-3.1-pro-preview",
-        "gemini-3.1-pro",
         "gemini-3.1-flash-lite",
-        "gemini-2.5-pro",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
         "gemma-4-31b-it",
-        "gemma-4-26b-a4b-it"
+        "gemma-4-26b-a4b-it",
     ],
-    "OpenAI":     ["gpt-4o", "gpt-4-turbo", "gpt-3.5-turbo"]
+    "OpenAI": ["gpt-4o", "gpt-4o-mini"],
 }
+
+GOOGLE_MODEL_ALIASES = {
+    "gemini-3.1-pro": "gemini-3.1-pro-preview",
+    "gemini-3.5-pro": "gemini-4-neon",
+    "gemini-3.7-flash": "gemini-3.8-flash",
+    "gemini-3.5-flash": "gemini-3.8-flash",
+    "gemini-1.5-pro": "gemini-4-neon",
+    "gemini-1.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.0-flash": "gemini-3.8-flash",
+    "gemini-2.5-pro": "gemini-4-neon",
+    "gemini-2.5-flash": "gemini-3.8-flash",
+    "gemini-2.5-flash-lite": "gemini-3.5-flash-lite",
+}
+
+_TASK_TIER_PREFERENCES = {
+    "reasoning": {
+        "Google API": [
+            "gemini-4-neon",
+            "gemini-3.1-pro-preview",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+        ],
+        "OpenAI": ["gpt-4o", "gpt-4o-mini"],
+    },
+    "extraction": {
+        "Google API": [
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
+            "gemini-3.6-flash",
+            "gemma-4-31b-it",
+        ],
+        "OpenAI": ["gpt-4o", "gpt-4o-mini"],
+    },
+    "fast": {
+        "Google API": [
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.8-flash",
+            "gemma-4-26b-a4b-it",
+            "gemma-4-31b-it",
+        ],
+        "OpenAI": ["gpt-4o-mini", "gpt-4o"],
+    },
+}
+
+
+def resolve_model_alias(model: str | None) -> str:
+    """Resolve legacy/short Google model names to canonical live API model IDs."""
+    cleaned = (model or "").strip()
+    return GOOGLE_MODEL_ALIASES.get(cleaned, cleaned)
 
 # ── Session DEK singleton (set once when user logs in) ──
 _session_dek: bytes | None = None
@@ -147,20 +196,113 @@ def save_api_keys(data: dict, fernet: Fernet | None = None):
 def get_active_keys(provider: str, model: str, fernet: Fernet | None = None) -> list[str]:
     """
     Return a list of decrypted, active key strings matching provider + model.
-    Works with the session DEK if set; otherwise attempts plaintext fallback.
+    Resolves both requested model and stored key model through resolve_model_alias()
+    so legacy model IDs (e.g. gemini-3.7-flash, gemini-3.1-pro) remain compatible.
     """
     f = fernet or _get_fernet()
     data = load_api_keys(fernet=f)
+    target_model = resolve_model_alias(model)
 
     active = []
     for item in data.get("keys", []):
+        item_model = resolve_model_alias(item.get("model"))
         if (item.get("provider") == provider
-                and item.get("model") == model
+                and item_model == target_model
                 and item.get("is_active") is True):
             ks = item.get("key_string", "")
             if ks and ks != "[GIẢI MÃ THẤT BẠI]" and not is_encrypted(ks):
                 active.append(ks)
     return active
+
+
+def get_default_model_for_task(
+    task_tier: str,
+    provider_preference: str | None = None,
+) -> tuple[str, str]:
+    """
+    Resolve (provider, canonical_model) for a task tier ('reasoning', 'extraction', 'fast')
+    using configured model_config.json and active api_key.json entries.
+    Unknown task_tier values safely default to 'extraction'.
+    """
+    tier_key = (task_tier or "").strip().lower()
+    if tier_key not in _TASK_TIER_PREFERENCES:
+        tier_key = "extraction"
+    tier_prefs = _TASK_TIER_PREFERENCES[tier_key]
+
+    try:
+        raw_config = load_model_config()
+        if not isinstance(raw_config, dict):
+            raw_config = {}
+    except Exception:
+        raw_config = {}
+
+    normalized_config: dict[str, list[str]] = {}
+    for prov in ("Google API", "OpenAI"):
+        raw_list = raw_config.get(prov)
+        if not isinstance(raw_list, list) or not raw_list:
+            raw_list = DEFAULT_MODELS.get(prov, [])
+        seen: set[str] = set()
+        deduped: list[str] = []
+        for m in raw_list:
+            canon = resolve_model_alias(m)
+            if canon and canon not in seen:
+                seen.add(canon)
+                deduped.append(canon)
+        normalized_config[prov] = deduped or list(DEFAULT_MODELS.get(prov, []))
+
+    try:
+        key_data = load_api_keys()
+        if not isinstance(key_data, dict):
+            key_data = {}
+    except Exception:
+        key_data = {}
+
+    active_model_keys: set[tuple[str, str]] = set()
+    active_providers: set[str] = set()
+    for item in key_data.get("keys", []):
+        if item.get("is_active") is not True:
+            continue
+        ks = item.get("key_string", "")
+        if not ks or ks == "[GIẢI MÃ THẤT BẠI]" or is_encrypted(ks):
+            continue
+        prov = item.get("provider")
+        canon_model = resolve_model_alias(item.get("model"))
+        if prov:
+            active_providers.add(prov)
+            if canon_model:
+                active_model_keys.add((prov, canon_model))
+
+    pref = (provider_preference or "").strip() or None
+    if pref in ("Google API", "OpenAI"):
+        chosen_provider = pref
+    elif "Google API" in active_providers or not active_providers:
+        chosen_provider = "Google API"
+    else:
+        chosen_provider = "OpenAI"
+
+    def _pick_for_provider(prov: str) -> tuple[str, str]:
+        config_models = normalized_config.get(prov, [])
+        config_set = set(config_models)
+        candidates = tier_prefs.get(prov, [])
+        # 4a: First tier candidate in model_config with a model-specific (or alias-matched) active key
+        for candidate in candidates:
+            if candidate in config_set and (prov, candidate) in active_model_keys:
+                return (prov, candidate)
+        # First tier candidate present in model_config (used by 4b & 4c)
+        first_in_config = next((c for c in candidates if c in config_set), None)
+        if not first_in_config:
+            first_in_config = config_models[0] if config_models else candidates[0]
+        return (prov, first_in_config)
+
+    if chosen_provider in active_providers or pref is not None:
+        return _pick_for_provider(chosen_provider)
+
+    other_provider = "OpenAI" if chosen_provider == "Google API" else "Google API"
+    if other_provider in active_providers:
+        return _pick_for_provider(other_provider)
+
+    # 4c: No active keys anywhere
+    return _pick_for_provider(chosen_provider)
 
 
 def migrate_keys_to_static_dek(user_dek: bytes):

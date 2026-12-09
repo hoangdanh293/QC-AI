@@ -1,9 +1,11 @@
+import html
 import json
 import os
 import re
 import streamlit as st
 import streamlit.components.v1 as components
 from core.ai_handler import call_ai_engine_stream, clean_translation_prefix
+from core.key_manager import get_default_model_for_task
 
 # ─── Đường dẫn thư viện ───────────────────────────────────────────────────────
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -657,9 +659,10 @@ def render_floating_assistant():
                     st.markdown(msg["content"])
                     # Nguồn DB
                     if msg.get("source"):
+                        esc_src = html.escape(str(msg["source"]), quote=True)
                         st.markdown(
                             f'<p style="font-size:10.5px;color:#0055c4;margin-top:2px;font-weight:600;">'
-                            f'📚 Nguồn: {msg["source"]}</p>',
+                            f'📚 Nguồn: {esc_src}</p>',
                             unsafe_allow_html=True,
                         )
 
@@ -717,11 +720,12 @@ def render_floating_assistant():
                     cleaned_response = "❌ Lỗi không xác định."
                     try:
                         resp_placeholder = st.empty()
+                        _ast_p, _ast_m = get_default_model_for_task("fast")
                         stream_gen = call_ai_engine_stream(
                             system_instruction=system_prompt,
                             user_content=user_content,
-                            provider="Google API",
-                            model="gemma-4-31b-it",
+                            provider=_ast_p,
+                            model=_ast_m,
                             temperature=0.1,
                         )
                         full_response = resp_placeholder.write_stream(stream_gen)
@@ -731,9 +735,10 @@ def render_floating_assistant():
 
                         # Nguồn DB (nếu có)
                         if source_label:
+                            esc_source_label = html.escape(str(source_label), quote=True)
                             st.markdown(
                                 f'<p style="font-size:10.5px;color:#0055c4;margin-top:2px;font-weight:600;">'
-                                f'{source_label}</p>',
+                                f'{esc_source_label}</p>',
                                 unsafe_allow_html=True,
                             )
 

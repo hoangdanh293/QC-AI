@@ -5,12 +5,27 @@ from docxtpl import DocxTemplate, RichText
 from docx.oxml.ns import qn
 
 def add_formatted_text(rt, text, italic=False):
-    segments = re.split(r'(<sub>.*?</sub>|<sup>.*?</sup>|<b>.*?</b>|<strong>.*?</strong>|<i>.*?</i>|<em>.*?</em>|<u>.*?</u>)', text, flags=re.IGNORECASE)
+    segments = re.split(r'(<red>.*?</red>|<sub>.*?</sub>|<sup>.*?</sup>|<b>.*?</b>|<strong>.*?</strong>|<i>.*?</i>|<em>.*?</em>|<u>.*?</u>)', text, flags=re.IGNORECASE)
     for seg in segments:
         if not seg:
             continue
         seg_lower = seg.lower()
-        if seg_lower.startswith("<sup>") and seg_lower.endswith("</sup>"):
+        if seg_lower.startswith("<red>") and seg_lower.endswith("</red>"):
+            val = seg[5:-6]
+            # Hỗ trợ tag con bên trong <red> ví dụ <b>...</b>
+            sub_segments = re.split(r'(<b>.*?</b>|<strong>.*?</strong>|<i>.*?</i>|<em>.*?</em>)', val, flags=re.IGNORECASE)
+            for sub_s in sub_segments:
+                if not sub_s: continue
+                sub_l = sub_s.lower()
+                if sub_l.startswith("<b>") and sub_l.endswith("</b>"):
+                    rt.add(sub_s[3:-4], font='Times New Roman', size=26, bold=True, color='#D32F2F', italic=italic)
+                elif sub_l.startswith("<strong>") and sub_l.endswith("</strong>"):
+                    rt.add(sub_s[8:-9], font='Times New Roman', size=26, bold=True, color='#D32F2F', italic=italic)
+                elif sub_l.startswith("<i>") and sub_l.endswith("</i>"):
+                    rt.add(sub_s[3:-4], font='Times New Roman', size=26, italic=True, color='#D32F2F')
+                else:
+                    rt.add(sub_s, font='Times New Roman', size=26, color='#D32F2F', italic=italic)
+        elif seg_lower.startswith("<sup>") and seg_lower.endswith("</sup>"):
             val = seg[5:-6]
             rt.add(val, font='Times New Roman', size=26, superscript=True, italic=italic)
         elif seg_lower.startswith("<sub>") and seg_lower.endswith("</sub>"):
@@ -33,6 +48,192 @@ def add_formatted_text(rt, text, italic=False):
             rt.add(val, font='Times New Roman', size=26, underline=True, italic=italic)
         else:
             rt.add(seg, font='Times New Roman', size=26, italic=italic)
+
+
+def smart_format_hskn_text(text):
+    """
+    Bộ phân tích ngữ nghĩa và phân cấp thông minh chuyên biệt cho Hồ Sơ Kiểm Nghiệm (HSKN)
+    tuân thủ nghiêm ngặt theo chuẩn tài liệu mẫu của người dùng:
+    - In đậm tiêu đề chuyên luận và các mục lớn
+    - Định nghĩa dung dịch (Pha động:, Dung dịch A:, Dung dịch thử:, Dung dịch đối chiếu:...) in đậm nhãn, viết liền mạch, KHÔNG gắn dấu ✓
+    - Chỉ gắn dấu ✓ ở 5 nhóm danh mục chuẩn: Điều kiện sắc ký, Tính thích hợp hệ thống, Tính toán % tạp, Giới hạn tạp, Giới hạn nhiễm khuẩn
+    - Dòng kết quả chốt cuối cùng không gắn ✓
+    - Cặp checkbox Đúng ☐ / Không đúng ☐ được căn giữa đều đặn, không lặp
+    - Chuẩn hóa chỉ số dưới hóa học, biến số toán học, đơn vị đo lường
+    """
+    if not text or str(text).strip() in ["XOA_HANG", "XOA_DONG", "GR_XOA", "DT_XOA", ""]:
+        return text
+
+    t_raw = str(text).replace("\r\n", "\n").replace("\\n", "\n")
+    lines = t_raw.split("\n")
+
+    # 1. Các nhóm CHA bắt buộc bật chế độ Danh sách con có bullet ✓
+    PARENT_LIST_HEADERS = [
+        r'^(Điều kiện sắc ký|Chromatographic conditions)\s*:?',
+        r'^(Tính thích hợp của hệ thống|Tính thích hợp hệ thống|Độ thích hợp hệ thống|Tính phù hợp của hệ thống|Độ phù hợp của hệ thống|System suitability)(\s*[\(\[].*?[\)\]])?\s*:?',
+        r'^(Tính toán % tạp|Tính toán hàm lượng phần trăm|Tính toán hàm lượng|Cách tính hàm lượng phần trăm|Cách tính hàm lượng|Cách tính|Calculation)\s*:?',
+        r'^(Giới hạn|Yêu cầu giới hạn|Limits|Acceptance criteria)\s*:?',
+        r'^(Giới hạn nhiễm khuẩn|Yêu cầu nhiễm khuẩn|Microbial limits)\s*:?',
+    ]
+
+    # 2. Các mục KHÔNG BAO GIỜ được đánh bullet ✓ (In đậm tiêu đề, viết liền mạch)
+    NON_BULLET_PREFIXES = [
+        r'^(Thành phần pha động|Pha động|Mobile phase)\s*:',
+        r'^(Dung môi pha mẫu|Dung môi|Solvent|Diluent)(\s*[\(\[].*?[\)\]])?\s*:',
+        r'^(Dung dịch [A-Z0-9]+)\s*:',
+        r'^(Chuẩn bị mẫu|Chuẩn bị dung dịch|Sample preparation)\s*:?',
+        r'^(Dung dịch thử)(\s*[\(\[].*?[\)\]])?\s*:',
+        r'^(Dung dịch đối chiếu|Dung dịch chuẩn|Dung dịch chuẩn đối chiếu)(\s*[\(\[].*?[\)\]])?\s*:',
+        r'^(Mẫu thử|Mẫu chuẩn|Thuốc thử|Chất chỉ thị)\s*:',
+        r'^(Phương pháp|Tiến hành|Cách tiến hành|Procedure)\s*:',
+        r'^(Định danh tạp chất|Nhận diện tạp chất|Nhận dạng tạp chất|Identification of impurities)\s*:',
+        r'^(Thời gian lưu tương đối|Relative retention time)(\s*[\(\[].*?[\)\]])?\s*:',
+        r'^(Đánh giá kết quả|Evaluation)\s*:',
+        r'^(Yêu cầu kỹ thuật|Yêu cầu)\s*:',
+    ]
+
+    formatted_lines = []
+    in_list_mode = False
+
+    for line in lines:
+        raw = line.strip()
+        if not raw:
+            formatted_lines.append('')
+            continue
+
+        clean_raw = re.sub(r'^[✓\-\*\•\+\s]+', '', raw).strip()
+
+        # Checkbox Đúng / Không đúng
+        if 'Đúng' in raw and 'Không đúng' in raw and '☐' in raw:
+            clean_cb = re.sub(r'^[✓\-\*\•\+\s]+', '', raw).strip()
+            formatted_lines.append(f'          {clean_cb}')
+            continue
+
+        # Lưu ý / Chú ý -> chữ đỏ
+        if re.match(r'^(Lưu ý|Chú ý|Ghi chú|Note|Warning)\s*:', clean_raw, re.IGNORECASE):
+            content = re.sub(r'^(Lưu ý|Chú ý|Ghi chú|Note|Warning)\s*:\s*', '', clean_raw, flags=re.IGNORECASE)
+            content = content.replace('**', '').replace('<b>', '').replace('</b>', '').strip()
+            formatted_lines.append(f'<red><b>Lưu ý:</b> {content}</red>')
+            continue
+
+        # Kết quả
+        if re.match(r'^Kết quả\s*:?', clean_raw, re.IGNORECASE):
+            formatted_lines.append('<b>Kết quả</b>')
+            in_list_mode = False
+            continue
+
+        # Tiêu đề chuyên luận / Mục lớn A., B.
+        if re.match(r'^(Theo chuyên luận|Theo DĐVN|Theo USP|Theo BP|Theo EP|Theo tiêu chuẩn|A\.\s*Điều kiện|B\.\s*Nội dung)', clean_raw, re.IGNORECASE):
+            clean_hdr = clean_raw.replace('**', '').replace('<b>', '').replace('</b>', '').strip()
+            formatted_lines.append(f'<b>{clean_hdr}</b>')
+            in_list_mode = False
+            continue
+
+        # Kiểm tra nhóm cha bật chế độ Danh sách con (dùng clean_raw)
+        is_parent_header = False
+        for ph_pat in PARENT_LIST_HEADERS:
+            m = re.match(ph_pat, clean_raw, re.IGNORECASE)
+            if m:
+                is_parent_header = True
+                in_list_mode = True
+                clean_title = clean_raw.replace('**', '').replace('<b>', '').replace('</b>', '').strip()
+                if not clean_title.endswith(':'):
+                    clean_title += ':'
+                formatted_lines.append(f'<b>{clean_title}</b>')
+                break
+        if is_parent_header:
+            continue
+
+        # Kiểm tra các mục KHÔNG ĐÁNH BULLET (Pha động, Dung dịch thử...)
+        is_non_bullet = False
+        for nb_pat in NON_BULLET_PREFIXES:
+            m = re.match(nb_pat, clean_raw, re.IGNORECASE)
+            if m:
+                is_non_bullet = True
+                in_list_mode = False
+                prefix = m.group(0).replace('**', '').replace('<b>', '').replace('</b>', '').strip()
+                body = clean_raw[len(prefix):].strip().replace('**', '').replace('<b>', '').replace('</b>', '').strip()
+                if body:
+                    formatted_lines.append(f'<b>{prefix}</b> {body}')
+                else:
+                    formatted_lines.append(f'<b>{prefix}</b>')
+                break
+        if is_non_bullet:
+            continue
+
+        # Nếu đang ở trong chế độ Danh sách con -> Gắn ✓
+        if in_list_mode:
+            clean_item = clean_raw.replace('**', '').replace('<b>', '').replace('</b>', '').strip()
+            formatted_lines.append(f'✓  {clean_item}')
+            continue
+
+        # Dòng thông thường ngoài danh sách
+        formatted_lines.append(clean_raw)
+
+    t = '\n'.join(formatted_lines)
+
+    # 4. Chuẩn hóa chỉ số dưới cho công thức hóa học phổ biến
+    chem_subscripts = {
+        r'\bC6H6N2O\b': 'C<sub>6</sub>H<sub>6</sub>N<sub>2</sub>O',
+        r'\bH2SO4\b': 'H<sub>2</sub>SO<sub>4</sub>',
+        r'\bK2Cr2O7\b': 'K<sub>2</sub>Cr<sub>2</sub>O<sub>7</sub>',
+        r'\bNa2S2O3\b': 'Na<sub>2</sub>S<sub>2</sub>O<sub>3</sub>',
+        r'\bKH2PO4\b': 'KH<sub>2</sub>PO<sub>4</sub>',
+        r'\bK2HPO4\b': 'K<sub>2</sub>HPO<sub>4</sub>',
+        r'\bH3PO4\b': 'H<sub>3</sub>PO<sub>4</sub>',
+        r'\bNa2CO3\b': 'Na<sub>2</sub>CO<sub>3</sub>',
+        r'\bNaHCO3\b': 'NaHCO<sub>3</sub>',
+        r'\bBaCl2\b': 'BaCl<sub>2</sub>',
+        r'\bAgNO3\b': 'AgNO<sub>3</sub>',
+        r'\bH2O\b': 'H<sub>2</sub>O',
+        r'\bCO2\b': 'CO<sub>2</sub>',
+        r'\bNH4OH\b': 'NH<sub>4</sub>OH',
+        r'\bCH3COOH\b': 'CH<sub>3</sub>COOH',
+        r'\bCH3OH\b': 'CH<sub>3</sub>OH',
+        r'\bC2H5OH\b': 'C<sub>2</sub>H<sub>5</sub>OH',
+    }
+    for pat, rep in chem_subscripts.items():
+        t = re.sub(pat, rep, t)
+
+    # 5. Chuẩn hóa biến số và chỉ số toán học / hóa lý
+    var_subscripts = {
+        r'\bM_b\b': 'M<sub>b</sub>',
+        r'\bM_bi\b': 'M<sub>bi</sub>',
+        r'\bM_cp\b': 'M<sub>cp</sub>',
+        r'\bM_ss\b': 'M<sub>ss</sub>',
+        r'\bM_sn\b': 'M<sub>sn</sub>',
+        r'\bM_T\b': 'M<sub>T</sub>',
+        r'\bM_S\b': 'M<sub>S</sub>',
+        r'\bR_s\b': 'R<sub>s</sub>',
+        r'\bR_u\b': 'R<sub>u</sub>',
+        r'\bR_T\b': 'R<sub>T</sub>',
+        r'\bR_S\b': 'R<sub>S</sub>',
+        r'\bV_T\b': 'V<sub>T</sub>',
+        r'\bV_S\b': 'V<sub>S</sub>',
+        r'\bHL_s\b': 'HL<sub>s</sub>',
+        r'\bHL_S\b': 'HL<sub>S</sub>',
+        r'\bH_ẩm\b': 'H<sub>ẩm</sub>',
+        r'\bHẩm\b': 'H<sub>ẩm</sub>',
+        r'\bA_245\b': 'A<sub>245</sub>',
+        r'\bA_262\b': 'A<sub>262</sub>',
+        r'\bA_254\b': 'A<sub>254</sub>',
+        r'\bA245\b': 'A<sub>245</sub>',
+        r'\bA262\b': 'A<sub>262</sub>',
+        r'\bA254\b': 'A<sub>254</sub>',
+    }
+    for pat, rep in var_subscripts.items():
+        t = re.sub(pat, rep, t)
+
+    # 6. Chuẩn hóa đơn vị đo lường & ký tự toán học
+    t = re.sub(r'\bcm-1\b', 'cm<sup>-1</sup>', t)
+    t = re.sub(r'\b(?:ug/ml|µg/ml|ug/mL)\b', 'µg/mL', t, flags=re.IGNORECASE)
+    t = re.sub(r'\b(?:ul|µl)\b', 'µL', t)
+    t = re.sub(r'\b(?:oC|°C)\b', '°C', t)
+    t = re.sub(r'<=\s*', '≤ ', t)
+    t = re.sub(r'>=\s*', '≥ ', t)
+    t = re.sub(r'~=\s*', '≈ ', t)
+
+    return t
 
 def convert_to_bilingual_richtext(text):
     rt = RichText()
@@ -59,14 +260,15 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
     # Cập nhật thông tin hành chính
     json_data.update(admin_data)
     
-    # Format lại ngắt dòng và chống lỗi XML
+    # Format lại ngắt dòng, áp dụng chuẩn Typography hóa dược và chống lỗi XML
     for k, v in json_data.items():
         if isinstance(v, str):
+            v_formatted = smart_format_hskn_text(v)
             if bilingual:
-                json_data[k] = convert_to_bilingual_richtext(v)
+                json_data[k] = convert_to_bilingual_richtext(v_formatted)
             else:
                 rt = RichText()
-                normalized_text = str(v).replace("\\n", "\n").replace("\uf0fc", "✓")
+                normalized_text = str(v_formatted).replace("\\n", "\n").replace("\uf0fc", "✓")
                 lines = normalized_text.split("\n")
                 for i, line in enumerate(lines):
                     if i > 0:
@@ -176,19 +378,36 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                             if _t.text and _DT_XOA in _t.text:
                                 _t.text = _t.text.replace(_DT_XOA, "")
                     _to_delete.append(_tr_el)
-                    # Xóa luôn row NGAY SAU (row checkbox "Đúng/Không đúng")
+                    # Xóa luôn row NGAY SAU chỉ khi nó THUẦN TÚY là hàng checkbox độc lập
+                    # (không chứa nested <w:tbl> trong <w:tc>, không chứa DT_XOA, chỉ có nhãn checkbox)
                     if _ri + 1 < len(_tbl_rows):
                         _next_tr = _tbl_rows[_ri + 1]
-                        # Kiểm tra row sau là row checkbox (không phải row heading khác)
-                        _next_texts = "".join(
-                            _t.text for _tc in _next_tr.findall('w:tc', namespaces)
-                            for _t in _tc.findall(f'.//{_t_tag}') if _t.text
+                        _next_tcs = _next_tr.findall('w:tc', namespaces)
+                        _next_has_nested_tbl = any(
+                            _child.tag == _tbl_tag
+                            for _tc in _next_tcs
+                            for _child in _tc
                         )
-                        # Row checkbox chứa "Đúng" / "Không đúng" và không có DT_XOA
+                        _next_direct_texts = []
+                        for _tc in _next_tcs:
+                            for _child in _tc:
+                                if _child.tag != _tbl_tag:
+                                    for _t in _child.iter(_t_tag):
+                                        if _t.text:
+                                            _next_direct_texts.append(_t.text)
+                        _next_texts = "".join(_next_direct_texts)
+                        _has_checkbox_token = (
+                            "Đúng" in _next_texts
+                            or "đúng" in _next_texts.lower()
+                            or "Không đúng" in _next_texts
+                        )
+                        _residual = re.sub(r'(?i)không\s*đúng|đúng', '', _next_texts)
+                        _residual = re.sub(r'[\s☐☑□✓\W_]+', '', _residual)
                         _is_checkbox_row = (
-                            ("Đúng" in _next_texts or "đúng" in _next_texts)
+                            not _next_has_nested_tbl
                             and _DT_XOA not in _next_texts
-                            and f'{{{_ns_w}}}tbl' not in [c.tag for c in _next_tr]
+                            and _has_checkbox_token
+                            and _residual == ""
                         )
                         if _is_checkbox_row and _next_tr not in _to_delete:
                             _to_delete.append(_next_tr)
@@ -360,18 +579,35 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
         pass
 
     # ----------------------------------------------------
-    # BƯỚC 5: Thiết lập phông chữ Times New Roman và giãn chữ (Scale 75%) toàn bộ văn bản
-    # Dùng XML XPath trực tiếp để áp dụng hàng loạt — nhanh hơn lặp từng run
+    # BƯỚC 5: Thiết lập phông chữ Times New Roman, giãn chữ (Scale 75%) và chuẩn hóa XML Schema
+    # Đảm bảo thứ tự các thẻ con trong w:rPr tuân thủ nghiêm ngặt chuẩn ECMA-376 để Word mở 100% không lỗi
     # ----------------------------------------------------
+    RPR_CHILD_ORDER = [
+        'rStyle', 'rFonts', 'b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps', 'strike', 'dstrike',
+        'outline', 'shadow', 'emboss', 'imprint', 'noProof', 'snapToGrid', 'vanish', 'color',
+        'spacing', 'w', 'kern', 'position', 'sz', 'szCs', 'highlight', 'u', 'effect',
+        'bdr', 'shd', 'fitText', 'vertAlign', 'rtl', 'cs', 'em', 'lang', 'eastAsianLayout',
+        'specVanish', 'oMath'
+    ]
+    _order_map = {tag: i for i, tag in enumerate(RPR_CHILD_ORDER)}
+
+    def sort_rpr_elements(rPr):
+        children = list(rPr)
+        def get_order_key(child):
+            local_tag = child.tag.split('}')[-1]
+            return _order_map.get(local_tag, 999)
+        children.sort(key=get_order_key)
+        for c in list(rPr):
+            rPr.remove(c)
+        for c in children:
+            rPr.append(c)
+
     try:
         body = final_doc.element.body
-        
-        # Lấy tất cả w:r (run) trong toàn bộ document bằng XPath một lần duy nhất
         all_runs = body.findall('.//w:r', namespaces)
         
         for r_el in all_runs:
             try:
-                # Lấy hoặc tạo w:rPr
                 rPr = r_el.find(qn('w:rPr'))
                 if rPr is None:
                     rPr = docx.oxml.OxmlElement('w:rPr')
@@ -381,7 +617,7 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                 rFonts = rPr.find(qn('w:rFonts'))
                 if rFonts is None:
                     rFonts = docx.oxml.OxmlElement('w:rFonts')
-                    rPr.insert(0, rFonts)
+                    rPr.append(rFonts)
                 rFonts.set(qn('w:ascii'), 'Times New Roman')
                 rFonts.set(qn('w:hAnsi'), 'Times New Roman')
                 rFonts.set(qn('w:eastAsia'), 'Times New Roman')
@@ -393,6 +629,9 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                     w_el = docx.oxml.OxmlElement('w:w')
                     rPr.append(w_el)
                 w_el.set(qn('w:val'), '75')
+
+                # Chuẩn hóa thứ tự các thẻ con theo ECMA-376
+                sort_rpr_elements(rPr)
             except Exception:
                 pass
         
@@ -410,7 +649,7 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                             rFonts = rPr.find(qn('w:rFonts'))
                             if rFonts is None:
                                 rFonts = docx.oxml.OxmlElement('w:rFonts')
-                                rPr.insert(0, rFonts)
+                                rPr.append(rFonts)
                             rFonts.set(qn('w:ascii'), 'Times New Roman')
                             rFonts.set(qn('w:hAnsi'), 'Times New Roman')
                             rFonts.set(qn('w:eastAsia'), 'Times New Roman')
@@ -420,8 +659,26 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                                 w_el = docx.oxml.OxmlElement('w:w')
                                 rPr.append(w_el)
                             w_el.set(qn('w:val'), '75')
+
+                            # Chuẩn hóa thứ tự các thẻ con theo ECMA-376
+                            sort_rpr_elements(rPr)
                         except Exception:
                             pass
+    except Exception:
+        pass
+
+    # ----------------------------------------------------
+    # BƯỚC 6: Xóa triệt để các thiết lập khóa / bảo vệ tài liệu (Document Protection)
+    # Đảm bảo file Word xuất ra luôn luôn mở ở chế độ Chỉnh sửa tự do (Full Editing Mode), không bị Read-Only
+    # ----------------------------------------------------
+    try:
+        settings_el = final_doc.settings.element
+        for prot in settings_el.findall(docx.oxml.ns.qn('w:documentProtection')):
+            settings_el.remove(prot)
+        for prot in settings_el.findall(docx.oxml.ns.qn('w:writeProtection')):
+            settings_el.remove(prot)
+        for prot in settings_el.findall(docx.oxml.ns.qn('w:readMode')):
+            settings_el.remove(prot)
     except Exception:
         pass
 

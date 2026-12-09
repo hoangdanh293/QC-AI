@@ -536,9 +536,14 @@ def upload_file(
     return uploaded
 
 
-def delete_file(service, file_id: str):
-    """Xóa file (chuyển vào thùng rác)."""
-    _execute_with_retry(service, lambda: service.files().delete(fileId=file_id))
+def delete_file(service, file_id: str, permanent: bool = False):
+    """Xóa file (mặc định chuyển vào thùng rác; chỉ xóa vĩnh viễn khi permanent=True)."""
+    if permanent:
+        return _execute_with_retry(service, lambda: service.files().delete(fileId=file_id))
+    return _execute_with_retry(
+        service,
+        lambda: service.files().update(fileId=file_id, body={"trashed": True}),
+    )
 
 
 # ══════════════════════════════════════════════════════════
