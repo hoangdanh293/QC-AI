@@ -6,14 +6,18 @@ and Public repositories without requiring Git to be installed on client machines
 from __future__ import annotations
 
 import datetime
+import email.utils
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import xml.etree.ElementTree as ET
 import zipfile
 from typing import Callable
 
@@ -26,6 +30,8 @@ BRANCH = "main"
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION_FILE = "app_version.json"
 GITHUB_TOKEN_FILE = "github_token.json"
+UPDATER_CACHE_FILE = "updater_cache.json"
+DEFAULT_CHECK_CACHE_TTL = 120
 
 # Files that must NEVER overwrite existing local machine files
 PROTECTED_EXACT = {
@@ -34,6 +40,7 @@ PROTECTED_EXACT = {
     "drive_config.json",
     "github_token.json",
     "app_version.json",
+    "updater_cache.json",
     "personal_style.json",
     "ui_cache.dat",
     "render_state.dat",
@@ -42,6 +49,23 @@ PROTECTED_EXACT = {
     "shutdown.txt",
     "desktop.ini",
 }
+
+# Local secret / OAuth / cache files that must NEVER be seeded from an incoming archive even if missing locally
+SECRET_NEVER_COPY_EXACT = {
+    "api_key.json",
+    "drive_token.json",
+    "drive_config.json",
+    "github_token.json",
+    "updater_cache.json",
+}
+
+_SECRET_FILENAME_PREFIXES = (
+    "client_secret",
+    "service_account",
+    "credentials",
+    "drive_token",
+    "drive_config",
+)
 
 # Prefixes/directories that should not be synced or overwritten from GitHub
 IGNORED_DIR_PREFIXES = (
@@ -88,9 +112,68 @@ def _file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
+def _atomic_write_json(path: str, data: object, indent: int = 2) -> None:
+    """Atomically write JSON data via temp file in same directory + fsync + os.replace."""
+    abs_target = os.path.abspath(path)
+    parent = os.path.dirname(abs_target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent or ".",
+            prefix=".tmp_",
+            suffix=".json",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(data, f, ensure_ascii=False, indent=indent)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, abs_target)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 # ══════════════════════════════════════════════════════════════════════
-#  GitHub Token Management (for Private Repositories)
+#  Updater Cache & GitHub Token Management
 # ══════════════════════════════════════════════════════════════════════
+
+def _load_updater_cache(base_dir: str = BASE_DIR) -> dict:
+    path = os.path.join(base_dir, UPDATER_CACHE_FILE)
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_updater_cache(cache: dict, base_dir: str = BASE_DIR) -> None:
+    path = os.path.join(base_dir, UPDATER_CACHE_FILE)
+    try:
+        _atomic_write_json(path, cache, indent=2)
+    except OSError:
+        pass
+
+
+def _invalidate_updater_cache(base_dir: str = BASE_DIR) -> None:
+    path = os.path.join(base_dir, UPDATER_CACHE_FILE)
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
 
 def load_github_token(base_dir: str = BASE_DIR) -> str:
     env_tok = os.environ.get("QC_AI_GITHUB_TOKEN", "").strip()
@@ -113,8 +196,8 @@ def save_github_token(token: str, base_dir: str = BASE_DIR) -> None:
     if not cleaned:
         clear_github_token(base_dir=base_dir)
         return
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump({"token": cleaned}, f, ensure_ascii=False, indent=2)
+    _atomic_write_json(path, {"token": cleaned}, indent=2)
+    _invalidate_updater_cache(base_dir=base_dir)
 
 
 def clear_github_token(base_dir: str = BASE_DIR) -> None:
@@ -124,15 +207,18 @@ def clear_github_token(base_dir: str = BASE_DIR) -> None:
             os.remove(path)
         except OSError:
             pass
+    _invalidate_updater_cache(base_dir=base_dir)
 
 
-def _build_headers(token: str = "") -> dict[str, str]:
+def _build_headers(token: str = "", etag: str = "") -> dict[str, str]:
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "QC-AI-CPC1HN-Updater",
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if etag:
+        headers["If-None-Match"] = etag
     return headers
 
 
@@ -147,51 +233,78 @@ def _no_window_flags() -> int:
     return 0
 
 
-def _read_git_head_sha(base_dir: str) -> str:
-    """Read current git commit SHA directly from .git files without spawning git.exe."""
+def _read_git_head_info(base_dir: str) -> tuple[str, float]:
+    """Read current git commit SHA and latest ref mtime directly from .git files without spawning git.exe."""
     git_dir = os.path.join(base_dir, ".git")
     head_path = os.path.join(git_dir, "HEAD")
     if not os.path.isfile(head_path):
-        return ""
+        return "", 0.0
     try:
+        mtimes = [os.path.getmtime(head_path)]
         with open(head_path, "r", encoding="utf-8") as f:
             head = f.read().strip()
         if head.startswith("ref: "):
             ref = head[5:].strip()
             ref_path = os.path.join(git_dir, *ref.split("/"))
-            if os.path.isfile(ref_path):
-                with open(ref_path, "r", encoding="utf-8") as rf:
-                    return rf.read().strip()
             packed_path = os.path.join(git_dir, "packed-refs")
+            if os.path.isfile(ref_path):
+                mtimes.append(os.path.getmtime(ref_path))
+                if os.path.isfile(packed_path):
+                    mtimes.append(os.path.getmtime(packed_path))
+                with open(ref_path, "r", encoding="utf-8") as rf:
+                    return rf.read().strip(), max(mtimes)
             if os.path.isfile(packed_path):
+                mtimes.append(os.path.getmtime(packed_path))
                 with open(packed_path, "r", encoding="utf-8") as pf:
                     for line in pf:
                         if not line.startswith("#") and not line.startswith("^"):
                             parts = line.strip().split(" ", 1)
                             if len(parts) == 2 and parts[1] == ref:
-                                return parts[0]
-            return ""
-        return head
+                                return parts[0], max(mtimes)
+            return "", max(mtimes)
+        return head, max(mtimes)
     except Exception:
-        return ""
+        return "", 0.0
+
+
+def _read_git_head_sha(base_dir: str) -> str:
+    """Read current git commit SHA directly from .git files without spawning git.exe."""
+    sha, _ = _read_git_head_info(base_dir)
+    return sha
 
 
 def get_local_version(base_dir: str = BASE_DIR) -> dict:
     path = os.path.join(base_dir, VERSION_FILE)
-    if os.path.exists(path):
+    app_ver: dict | None = None
+    app_ver_mtime = 0.0
+    if os.path.isfile(path):
         try:
+            app_ver_mtime = os.path.getmtime(path)
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                return data
+                app_ver = data
         except Exception:
-            pass
+            app_ver = None
 
-    # Fallback: read directly from .git files (zero subprocesses, no console flash)
-    sha = _read_git_head_sha(base_dir)
-    if sha:
+    app_ver_sha = str((app_ver or {}).get("commit_sha", "")).strip()
+
+    # Read directly from .git files (zero subprocesses, no console flash)
+    git_sha, git_mtime = _read_git_head_info(base_dir)
+    if git_sha and (not app_ver_sha or (git_mtime > app_ver_mtime and git_sha != app_ver_sha)):
         return {
-            "commit_sha": sha,
+            "commit_sha": git_sha,
+            "commit_message": "Đang chạy từ mã nguồn Git",
+            "commit_date": "",
+            "updated_at": "",
+        }
+
+    if isinstance(app_ver, dict):
+        return app_ver
+
+    if git_sha:
+        return {
+            "commit_sha": git_sha,
             "commit_message": "Đang chạy từ mã nguồn Git",
             "commit_date": "",
             "updated_at": "",
@@ -207,8 +320,7 @@ def get_local_version(base_dir: str = BASE_DIR) -> dict:
 
 def _save_local_version(info: dict, base_dir: str = BASE_DIR) -> None:
     path = os.path.join(base_dir, VERSION_FILE)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(info, f, ensure_ascii=False, indent=2)
+    _atomic_write_json(path, info, indent=2)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -231,8 +343,7 @@ def smart_merge_dict_json(local_path: str, incoming_path: str) -> tuple[bool, in
         return False, 0
 
     if not os.path.exists(local_path):
-        os.makedirs(os.path.dirname(local_path), exist_ok=True)
-        shutil.copy2(incoming_path, local_path)
+        _atomic_write_json(local_path, incoming, indent=4)
         return True, len(incoming)
 
     try:
@@ -251,8 +362,7 @@ def smart_merge_dict_json(local_path: str, incoming_path: str) -> tuple[bool, in
             added += 1
 
     if added > 0:
-        with open(local_path, "w", encoding="utf-8") as f:
-            json.dump(local, f, ensure_ascii=False, indent=4)
+        _atomic_write_json(local_path, local, indent=4)
         return True, added
     return False, 0
 
@@ -272,8 +382,7 @@ def smart_merge_model_config(local_path: str, incoming_path: str) -> tuple[bool,
         return False, 0
 
     if not os.path.exists(local_path):
-        os.makedirs(os.path.dirname(local_path), exist_ok=True)
-        shutil.copy2(incoming_path, local_path)
+        _atomic_write_json(local_path, incoming, indent=4)
         return True, sum(len(v) for v in incoming.values() if isinstance(v, list))
 
     try:
@@ -301,8 +410,7 @@ def smart_merge_model_config(local_path: str, incoming_path: str) -> tuple[bool,
                     added += 1
 
     if added > 0:
-        with open(local_path, "w", encoding="utf-8") as f:
-            json.dump(local, f, ensure_ascii=False, indent=4)
+        _atomic_write_json(local_path, local, indent=4)
         return True, added
     return False, 0
 
@@ -311,93 +419,487 @@ def smart_merge_model_config(local_path: str, incoming_path: str) -> tuple[bool,
 #  Check & Apply Update from GitHub
 # ══════════════════════════════════════════════════════════════════════
 
-def check_for_updates(base_dir: str = BASE_DIR, timeout: int = 8) -> dict:
+_SHA40_RE = re.compile(r"([0-9a-fA-F]{40})")
+
+
+def _get_resp_headers(resp) -> dict[str, str]:
+    raw = getattr(resp, "headers", None) or {}
+    if not hasattr(raw, "items"):
+        return {}
+    return {str(k).lower(): str(v) for k, v in raw.items()}
+
+
+def _get_resp_text(resp) -> str:
+    txt = getattr(resp, "text", "")
+    if txt is None:
+        return ""
+    return txt if isinstance(txt, str) else str(txt)
+
+
+def _is_rate_limited_response(status_code: int, headers: dict[str, str], text: str) -> bool:
+    if status_code == 429:
+        return True
+    if status_code == 403:
+        if headers.get("x-ratelimit-remaining", "").strip() == "0":
+            return True
+        if "retry-after" in headers and str(headers.get("retry-after", "")).strip():
+            return True
+        low = text.lower()
+        if "rate limit" in low or "abuse detection" in low:
+            return True
+    return False
+
+
+def _extract_retry_after_seconds(headers: dict[str, str], now: float | None = None) -> int:
+    cur_now = time.time() if now is None else now
+    retry_raw = headers.get("retry-after", "").strip()
+    if retry_raw:
+        try:
+            return max(1, int(float(retry_raw)))
+        except ValueError:
+            try:
+                dt = email.utils.parsedate_to_datetime(retry_raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                return max(1, int(dt.timestamp() - cur_now))
+            except Exception:
+                pass
+
+    reset_raw = headers.get("x-ratelimit-reset", "").strip()
+    if reset_raw:
+        try:
+            reset_ts = float(reset_raw)
+            return max(1, int(reset_ts - cur_now))
+        except ValueError:
+            pass
+    return 60
+
+
+def _format_wait_duration(seconds: int) -> str:
+    secs = max(1, int(seconds))
+    if secs < 60:
+        return f"{secs} giây"
+    mins, rem = divmod(secs, 60)
+    if rem == 0:
+        return f"{mins} phút"
+    return f"{mins} phút {rem} giây"
+
+
+def _format_rate_limit_error(wait_s: int, status_code: int = 429, has_token: bool = False) -> str:
+    wait_txt = _format_wait_duration(wait_s)
+    if has_token:
+        return (
+            f"GitHub API đang giới hạn lượt truy cập (HTTP {status_code}). "
+            f"Vui lòng thử lại sau {wait_txt} hoặc kiểm tra GitHub Token đang cấu hình."
+        )
+    return (
+        f"GitHub API đang giới hạn lượt truy cập theo IP (HTTP {status_code}). "
+        f"Vui lòng thử lại sau {wait_txt} hoặc nhập GitHub Personal Access Token "
+        f"(tăng hạn mức từ 60 lên 5.000 lượt/giờ) trong mục 'Cấu hình GitHub Token'."
+    )
+
+
+def _make_check_result(
+    *,
+    ok: bool,
+    has_update: bool = False,
+    local_sha: str = "",
+    remote_sha: str = "",
+    remote_short_sha: str = "",
+    commit_message: str = "",
+    commit_date: str = "",
+    author: str = "",
+    needs_token: bool = False,
+    error: str | None = None,
+    source: str = "",
+    cached: bool = False,
+    rate_limited: bool = False,
+    retry_after_seconds: int = 0,
+) -> dict:
+    return {
+        "ok": ok,
+        "has_update": has_update,
+        "local_sha": local_sha,
+        "remote_sha": remote_sha,
+        "remote_short_sha": remote_short_sha,
+        "commit_message": commit_message,
+        "commit_date": commit_date,
+        "author": author,
+        "needs_token": needs_token,
+        "error": error,
+        "source": source,
+        "cached": cached,
+        "rate_limited": rate_limited,
+        "retry_after_seconds": retry_after_seconds,
+    }
+
+
+def _xml_local_tag(elem: ET.Element) -> str:
+    tag = elem.tag
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _fetch_from_github_atom(timeout: int = 8) -> dict | None:
+    """Fallback without api.github.com quota: fetch latest commit from public Atom feed."""
+    atom_url = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/commits/{BRANCH}.atom"
+    headers = {
+        "User-Agent": "QC-AI-CPC1HN-Updater",
+        "Accept": "application/atom+xml, application/xml, text/xml",
+    }
+    try:
+        resp = requests.get(atom_url, headers=headers, timeout=timeout)
+    except requests.RequestException:
+        return None
+
+    if getattr(resp, "status_code", 0) != 200:
+        return None
+
+    xml_text = _get_resp_text(resp)
+    if not xml_text.strip():
+        return None
+
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+
+    first_entry = None
+    for child in root:
+        if _xml_local_tag(child) == "entry":
+            first_entry = child
+            break
+    if first_entry is None:
+        return None
+
+    remote_sha = ""
+    commit_message = ""
+    commit_date = ""
+    author = ""
+
+    for elem in first_entry:
+        tag = _xml_local_tag(elem)
+        if tag == "id" and not remote_sha:
+            m = _SHA40_RE.search(elem.text or "")
+            if m:
+                remote_sha = m.group(1)
+        elif tag == "link" and not remote_sha:
+            href = elem.attrib.get("href", "")
+            m = _SHA40_RE.search(href)
+            if m:
+                remote_sha = m.group(1)
+        elif tag == "title":
+            lines = [ln.strip() for ln in (elem.text or "").splitlines() if ln.strip()]
+            commit_message = lines[0] if lines else ""
+        elif tag == "updated":
+            commit_date = (elem.text or "").strip()
+        elif tag == "author":
+            for sub in elem:
+                if _xml_local_tag(sub) == "name":
+                    author = (sub.text or "").strip()
+                    break
+
+    if not remote_sha:
+        return None
+
+    return {
+        "remote_sha": remote_sha,
+        "remote_short_sha": remote_sha[:7],
+        "commit_message": commit_message,
+        "commit_date": commit_date,
+        "author": author,
+    }
+
+
+def _fetch_from_git_ls_remote(timeout: int = 8) -> dict | None:
+    """Secondary fallback without api.github.com: query remote branch head via git ls-remote."""
+    repo_url = f"https://github.com/{REPO_OWNER}/{REPO_NAME}.git"
+    ref_name = f"refs/heads/{BRANCH}"
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        proc = subprocess.run(
+            ["git", "ls-remote", repo_url, ref_name],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            creationflags=_no_window_flags(),
+            env=env,
+        )
+    except Exception:
+        return None
+
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+
+    stdout = getattr(proc, "stdout", "") or ""
+    for line in stdout.splitlines():
+        m = re.match(r"^\s*([0-9a-fA-F]{40})\s+", line)
+        if m:
+            sha = m.group(1)
+            return {
+                "remote_sha": sha,
+                "remote_short_sha": sha[:7],
+                "commit_message": "",
+                "commit_date": "",
+                "author": "",
+            }
+    return None
+
+
+def _try_non_api_fallbacks(timeout: int = 8) -> tuple[dict | None, str]:
+    atom_data = _fetch_from_github_atom(timeout=timeout)
+    if atom_data:
+        return atom_data, "github_atom"
+    git_data = _fetch_from_git_ls_remote(timeout=timeout)
+    if git_data:
+        return git_data, "git_ls_remote"
+    return None, ""
+
+
+def check_for_updates(
+    base_dir: str = BASE_DIR,
+    timeout: int = 8,
+    force: bool = False,
+    cache_ttl: int = DEFAULT_CHECK_CACHE_TTL,
+) -> dict:
     """Check latest commit on GitHub main branch against local version."""
     local_info = get_local_version(base_dir=base_dir)
     local_sha = local_info.get("commit_sha", "")
     token = load_github_token(base_dir=base_dir)
+    cache = _load_updater_cache(base_dir=base_dir)
+    now = time.time()
 
+    # 1. Short-term local cache hit (recomputes has_update against fresh local_sha)
+    if not force and cache_ttl > 0 and cache.get("remote_sha"):
+        try:
+            last_checked = float(cache.get("last_checked_at") or 0.0)
+        except (TypeError, ValueError):
+            last_checked = 0.0
+        if last_checked > 0 and (now - last_checked) < cache_ttl:
+            r_sha = str(cache.get("remote_sha", "")).strip()
+            return _make_check_result(
+                ok=True,
+                has_update=bool(r_sha and r_sha != local_sha),
+                local_sha=local_sha,
+                remote_sha=r_sha,
+                remote_short_sha=str(cache.get("remote_short_sha") or r_sha[:7]),
+                commit_message=str(cache.get("commit_message", "")),
+                commit_date=str(cache.get("commit_date", "")),
+                author=str(cache.get("author", "")),
+                source="cache",
+                cached=True,
+            )
+
+    # 2. Rate-limit cooldown active -> skip api.github.com and use non-API fallbacks
+    try:
+        rate_limited_until = float(cache.get("rate_limited_until") or 0.0)
+    except (TypeError, ValueError):
+        rate_limited_until = 0.0
+
+    if not force and rate_limited_until > now:
+        wait_remaining = max(1, int(rate_limited_until - now))
+        fb_data, fb_source = _try_non_api_fallbacks(timeout=timeout)
+        if fb_data:
+            r_sha = fb_data["remote_sha"]
+            updated_cache = dict(cache)
+            updated_cache.update(
+                {
+                    "last_checked_at": time.time(),
+                    "remote_sha": r_sha,
+                    "remote_short_sha": fb_data["remote_short_sha"],
+                    "commit_message": fb_data["commit_message"],
+                    "commit_date": fb_data["commit_date"],
+                    "author": fb_data["author"],
+                    "source": fb_source,
+                    "rate_limited_until": rate_limited_until,
+                }
+            )
+            _save_updater_cache(updated_cache, base_dir=base_dir)
+            return _make_check_result(
+                ok=True,
+                has_update=bool(r_sha and r_sha != local_sha),
+                local_sha=local_sha,
+                remote_sha=r_sha,
+                remote_short_sha=fb_data["remote_short_sha"],
+                commit_message=fb_data["commit_message"],
+                commit_date=fb_data["commit_date"],
+                author=fb_data["author"],
+                source=fb_source,
+            )
+        return _make_check_result(
+            ok=False,
+            local_sha=local_sha,
+            needs_token=True,
+            error=_format_rate_limit_error(wait_remaining, status_code=429, has_token=bool(token)),
+            rate_limited=True,
+            retry_after_seconds=wait_remaining,
+        )
+
+    # 3. Call GitHub REST API with conditional ETag if available
+    etag = str(cache.get("etag", "")).strip() if cache.get("remote_sha") else ""
     url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/commits/{BRANCH}"
     try:
-        resp = requests.get(url, headers=_build_headers(token), timeout=timeout)
+        resp = requests.get(url, headers=_build_headers(token, etag=etag), timeout=timeout)
     except requests.RequestException as exc:
-        return {
-            "ok": False,
-            "has_update": False,
-            "local_sha": local_sha,
-            "remote_sha": "",
-            "remote_short_sha": "",
-            "commit_message": "",
-            "commit_date": "",
-            "author": "",
-            "needs_token": False,
-            "error": f"Không thể kết nối GitHub: {exc}",
-        }
+        return _make_check_result(
+            ok=False,
+            local_sha=local_sha,
+            error=f"Không thể kết nối GitHub: {exc}",
+        )
 
-    if resp.status_code in (401, 403, 404):
+    status_code = getattr(resp, "status_code", 0)
+    headers = _get_resp_headers(resp)
+    body_text = _get_resp_text(resp)
+
+    if status_code == 304 and cache.get("remote_sha"):
+        r_sha = str(cache.get("remote_sha", "")).strip()
+        updated_cache = dict(cache)
+        updated_cache["last_checked_at"] = time.time()
+        updated_cache["rate_limited_until"] = 0.0
+        _save_updater_cache(updated_cache, base_dir=base_dir)
+        return _make_check_result(
+            ok=True,
+            has_update=bool(r_sha and r_sha != local_sha),
+            local_sha=local_sha,
+            remote_sha=r_sha,
+            remote_short_sha=str(cache.get("remote_short_sha") or r_sha[:7]),
+            commit_message=str(cache.get("commit_message", "")),
+            commit_date=str(cache.get("commit_date", "")),
+            author=str(cache.get("author", "")),
+            source="github_api_304",
+        )
+
+    if _is_rate_limited_response(status_code, headers, body_text):
+        wait_s = _extract_retry_after_seconds(headers, now=now)
+        cooldown_until = time.time() + max(wait_s, 60)
+        fb_data, fb_source = _try_non_api_fallbacks(timeout=timeout)
+        if fb_data:
+            r_sha = fb_data["remote_sha"]
+            updated_cache = dict(cache)
+            updated_cache.update(
+                {
+                    "last_checked_at": time.time(),
+                    "remote_sha": r_sha,
+                    "remote_short_sha": fb_data["remote_short_sha"],
+                    "commit_message": fb_data["commit_message"],
+                    "commit_date": fb_data["commit_date"],
+                    "author": fb_data["author"],
+                    "source": fb_source,
+                    "rate_limited_until": cooldown_until,
+                }
+            )
+            _save_updater_cache(updated_cache, base_dir=base_dir)
+            return _make_check_result(
+                ok=True,
+                has_update=bool(r_sha and r_sha != local_sha),
+                local_sha=local_sha,
+                remote_sha=r_sha,
+                remote_short_sha=fb_data["remote_short_sha"],
+                commit_message=fb_data["commit_message"],
+                commit_date=fb_data["commit_date"],
+                author=fb_data["author"],
+                source=fb_source,
+            )
+
+        updated_cache = dict(cache)
+        updated_cache["rate_limited_until"] = cooldown_until
+        _save_updater_cache(updated_cache, base_dir=base_dir)
+        return _make_check_result(
+            ok=False,
+            local_sha=local_sha,
+            needs_token=True,
+            error=_format_rate_limit_error(wait_s, status_code=status_code, has_token=bool(token)),
+            rate_limited=True,
+            retry_after_seconds=wait_s,
+        )
+
+    if status_code in (401, 403, 404):
         if not token:
             msg = (
                 "Không truy cập được repository (Repo đang ở chế độ Private). "
                 "Vui lòng nhập GitHub Personal Access Token hoặc chuyển Repo sang Public."
             )
         else:
-            msg = f"GitHub Token không hợp lệ hoặc không có quyền đọc repo (HTTP {resp.status_code})."
-        return {
-            "ok": False,
-            "has_update": False,
-            "local_sha": local_sha,
-            "remote_sha": "",
-            "remote_short_sha": "",
-            "commit_message": "",
-            "commit_date": "",
-            "author": "",
-            "needs_token": True,
-            "error": msg,
-        }
+            msg = f"GitHub Token không hợp lệ hoặc không có quyền đọc repo (HTTP {status_code})."
+        return _make_check_result(
+            ok=False,
+            local_sha=local_sha,
+            needs_token=True,
+            error=msg,
+        )
 
-    if resp.status_code != 200:
-        return {
-            "ok": False,
-            "has_update": False,
-            "local_sha": local_sha,
-            "remote_sha": "",
-            "remote_short_sha": "",
-            "commit_message": "",
-            "commit_date": "",
-            "author": "",
-            "needs_token": False,
-            "error": f"GitHub API trả về lỗi HTTP {resp.status_code}.",
-        }
+    if status_code != 200:
+        return _make_check_result(
+            ok=False,
+            local_sha=local_sha,
+            error=f"GitHub API trả về lỗi HTTP {status_code}.",
+        )
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except Exception as exc:
+        return _make_check_result(
+            ok=False,
+            local_sha=local_sha,
+            error=f"Phản hồi GitHub API không hợp lệ: {exc}",
+        )
+
     remote_sha = data.get("sha", "")
     commit_obj = data.get("commit", {})
-    commit_msg = (commit_obj.get("message") or "").splitlines()[0]
+    msg_lines = (commit_obj.get("message") or "").splitlines()
+    commit_msg = msg_lines[0] if msg_lines else ""
     commit_date = (commit_obj.get("committer") or {}).get("date", "")
     author = (commit_obj.get("author") or {}).get("name", "")
 
-    has_update = bool(remote_sha and remote_sha != local_sha)
-    return {
-        "ok": True,
-        "has_update": has_update,
-        "local_sha": local_sha,
+    new_cache = {
+        "etag": headers.get("etag", ""),
+        "last_checked_at": time.time(),
         "remote_sha": remote_sha,
         "remote_short_sha": remote_sha[:7],
         "commit_message": commit_msg,
         "commit_date": commit_date,
         "author": author,
-        "needs_token": False,
-        "error": None,
+        "source": "github_api",
+        "rate_limited_until": 0.0,
     }
+    _save_updater_cache(new_cache, base_dir=base_dir)
+
+    has_update = bool(remote_sha and remote_sha != local_sha)
+    return _make_check_result(
+        ok=True,
+        has_update=has_update,
+        local_sha=local_sha,
+        remote_sha=remote_sha,
+        remote_short_sha=remote_sha[:7],
+        commit_message=commit_msg,
+        commit_date=commit_date,
+        author=author,
+        source="github_api",
+    )
+
+
+def _matches_secret_filename(base_name: str) -> bool:
+    lower = base_name.lower()
+    if not lower.endswith(".json"):
+        return False
+    return any(lower.startswith(prefix) for prefix in _SECRET_FILENAME_PREFIXES)
 
 
 def _is_protected_file(rel_norm: str) -> bool:
     if rel_norm in PROTECTED_EXACT:
         return True
-    base_name = os.path.basename(rel_norm)
-    if base_name.startswith("client_secret_") and base_name.endswith(".json"):
+    if rel_norm.startswith("drive/"):
         return True
-    return False
+    return _matches_secret_filename(os.path.basename(rel_norm))
+
+
+def _is_never_copy_secret(rel_norm: str) -> bool:
+    if rel_norm in SECRET_NEVER_COPY_EXACT:
+        return True
+    if rel_norm.startswith("drive/"):
+        return True
+    return _matches_secret_filename(os.path.basename(rel_norm))
 
 
 def _is_ignored_path(rel_norm: str) -> bool:
@@ -406,6 +908,26 @@ def _is_ignored_path(rel_norm: str) -> bool:
     if "/__pycache__/" in f"/{rel_norm}" or rel_norm.endswith(".pyc"):
         return True
     return False
+
+
+def _is_safe_archive_member(raw_name: str, tmp_abs: str) -> bool:
+    if not raw_name:
+        return False
+    norm = raw_name.replace("\\", "/")
+    if norm.startswith("/"):
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+    if ":" in parts[0]:
+        return False
+    if any(p == ".." for p in parts):
+        return False
+    target_abs = os.path.abspath(os.path.join(tmp_abs, *parts))
+    try:
+        return os.path.commonpath([tmp_abs, target_abs]) == tmp_abs
+    except ValueError:
+        return False
 
 
 def apply_update_from_archive_bytes(
@@ -417,8 +939,9 @@ def apply_update_from_archive_bytes(
 ) -> dict:
     """
     Extract a GitHub repository zip archive and apply updates safely:
+    - Validate archive paths against zip-slip traversal
     - Overwrite source code and templates
-    - Preserve protected local configs/keys
+    - Preserve protected local configs/keys and never seed missing secrets
     - Smart-merge JSON dictionary libraries and model_config.json
     - Re-install requirements.txt if changed
     """
@@ -434,12 +957,41 @@ def apply_update_from_archive_bytes(
     merged_new_keys = 0
     skipped_protected = 0
     deps_installed = False
+    deps_warning = ""
 
     tmp_dir = tempfile.mkdtemp(prefix="qc_ai_upd_")
     try:
         _log("Đang giải nén gói cập nhật...")
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-            zf.extractall(tmp_dir)
+        tmp_abs = os.path.abspath(tmp_dir)
+        base_abs = os.path.abspath(base_dir)
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                for member in zf.infolist():
+                    if not _is_safe_archive_member(member.filename or "", tmp_abs):
+                        return {
+                            "ok": False,
+                            "message": f"Gói cập nhật chứa đường dẫn không hợp lệ (zip-slip): {member.filename}",
+                            "updated_files": 0,
+                            "merged_files": 0,
+                            "merged_new_keys": 0,
+                            "skipped_protected": 0,
+                            "deps_installed": False,
+                            "deps_warning": "",
+                            "remote_sha": remote_info.get("remote_sha", ""),
+                        }
+                zf.extractall(tmp_dir)
+        except zipfile.BadZipFile:
+            return {
+                "ok": False,
+                "message": "Gói cập nhật không phải tệp ZIP hợp lệ.",
+                "updated_files": 0,
+                "merged_files": 0,
+                "merged_new_keys": 0,
+                "skipped_protected": 0,
+                "deps_installed": False,
+                "deps_warning": "",
+                "remote_sha": remote_info.get("remote_sha", ""),
+            }
 
         entries = [os.path.join(tmp_dir, d) for d in os.listdir(tmp_dir)]
         roots = [d for d in entries if os.path.isdir(d)]
@@ -456,9 +1008,39 @@ def apply_update_from_archive_bytes(
                     continue
 
                 dest_file = _abs_path(base_dir, rel_norm)
+                dest_abs = os.path.abspath(dest_file)
+                try:
+                    if os.path.commonpath([base_abs, dest_abs]) != base_abs:
+                        return {
+                            "ok": False,
+                            "message": f"Đường dẫn đích nằm ngoài thư mục ứng dụng: {rel_norm}",
+                            "updated_files": updated_files,
+                            "merged_files": merged_files,
+                            "merged_new_keys": merged_new_keys,
+                            "skipped_protected": skipped_protected,
+                            "deps_installed": False,
+                            "deps_warning": "",
+                            "remote_sha": remote_info.get("remote_sha", ""),
+                        }
+                except ValueError:
+                    return {
+                        "ok": False,
+                        "message": f"Đường dẫn đích không hợp lệ: {rel_norm}",
+                        "updated_files": updated_files,
+                        "merged_files": merged_files,
+                        "merged_new_keys": merged_new_keys,
+                        "skipped_protected": skipped_protected,
+                        "deps_installed": False,
+                        "deps_warning": "",
+                        "remote_sha": remote_info.get("remote_sha", ""),
+                    }
 
                 if _is_protected_file(rel_norm):
-                    if os.path.exists(dest_file) or rel_norm in RUNTIME_SKIP_IF_MISSING:
+                    if (
+                        os.path.exists(dest_file)
+                        or rel_norm in RUNTIME_SKIP_IF_MISSING
+                        or _is_never_copy_secret(rel_norm)
+                    ):
                         skipped_protected += 1
                         continue
                     os.makedirs(os.path.dirname(dest_file), exist_ok=True)
@@ -487,14 +1069,21 @@ def apply_update_from_archive_bytes(
         new_req_hash = _file_sha256(req_path)
         if install_deps and os.path.exists(req_path) and new_req_hash != old_req_hash:
             _log("Phát hiện thư viện mới, đang cài đặt packages...")
-            subprocess.run(
+            proc = subprocess.run(
                 [sys.executable, "-m", "pip", "install", "-r", req_path],
                 check=False,
                 capture_output=True,
                 text=True,
                 creationflags=_no_window_flags(),
             )
-            deps_installed = True
+            deps_installed = proc.returncode == 0
+            if proc.returncode != 0:
+                err_tail = (getattr(proc, "stderr", "") or "").strip().splitlines()
+                detail = f" ({err_tail[-1]})" if err_tail else ""
+                deps_warning = (
+                    f"Cài đặt thư viện từ requirements.txt gặp lỗi (mã {proc.returncode}){detail}. "
+                    "Vui lòng chạy `pip install -r requirements.txt` thủ công nếu cần."
+                )
 
         version_payload = {
             "commit_sha": remote_info.get("remote_sha", ""),
@@ -513,6 +1102,7 @@ def apply_update_from_archive_bytes(
             "merged_new_keys": merged_new_keys,
             "skipped_protected": skipped_protected,
             "deps_installed": deps_installed,
+            "deps_warning": deps_warning,
             "remote_sha": remote_info.get("remote_sha", ""),
         }
     finally:
@@ -540,9 +1130,28 @@ def apply_update(
         progress_cb("Đang tải mã nguồn mới từ GitHub...")
 
     token = load_github_token(base_dir=base_dir)
-    zip_url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/zipball/{BRANCH}"
+    direct_zip_url = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/archive/refs/heads/{BRANCH}.zip"
+    api_zip_url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/zipball/{BRANCH}"
+
+    resp = None
     try:
-        resp = requests.get(zip_url, headers=_build_headers(token), timeout=timeout)
+        if token:
+            resp = requests.get(api_zip_url, headers=_build_headers(token), timeout=timeout)
+            r_status = getattr(resp, "status_code", 0)
+            r_headers = _get_resp_headers(resp)
+            r_text = _get_resp_text(resp)
+            if _is_rate_limited_response(r_status, r_headers, r_text):
+                resp = requests.get(
+                    direct_zip_url,
+                    headers={"User-Agent": "QC-AI-CPC1HN-Updater"},
+                    timeout=timeout,
+                )
+        else:
+            resp = requests.get(
+                direct_zip_url,
+                headers={"User-Agent": "QC-AI-CPC1HN-Updater"},
+                timeout=timeout,
+            )
     except requests.RequestException as exc:
         return {
             "ok": False,
@@ -550,15 +1159,35 @@ def apply_update(
             "needs_token": False,
         }
 
-    if resp.status_code != 200:
+    status_code = getattr(resp, "status_code", 0)
+    if status_code != 200:
+        r_headers = _get_resp_headers(resp)
+        r_text = _get_resp_text(resp)
+        if _is_rate_limited_response(status_code, r_headers, r_text):
+            wait_s = _extract_retry_after_seconds(r_headers)
+            return {
+                "ok": False,
+                "message": _format_rate_limit_error(wait_s, status_code=status_code, has_token=bool(token)),
+                "needs_token": True,
+                "rate_limited": True,
+                "retry_after_seconds": wait_s,
+            }
         return {
             "ok": False,
-            "message": f"Không thể tải gói cập nhật (HTTP {resp.status_code}).",
-            "needs_token": resp.status_code in (401, 403, 404),
+            "message": f"Không thể tải gói cập nhật (HTTP {status_code}).",
+            "needs_token": status_code in (401, 403, 404),
+        }
+
+    content = getattr(resp, "content", b"") or b""
+    if not zipfile.is_zipfile(io.BytesIO(content)):
+        return {
+            "ok": False,
+            "message": "Gói tải về từ GitHub không phải tệp ZIP hợp lệ.",
+            "needs_token": False,
         }
 
     return apply_update_from_archive_bytes(
-        zip_bytes=resp.content,
+        zip_bytes=content,
         remote_info=remote_info,
         base_dir=base_dir,
         install_deps=install_deps,
@@ -580,8 +1209,9 @@ def _cli_main() -> int:
         print(f"[LOI] {info.get('error')}")
         return 1
 
-    print(f"Phien ban hien tai : {info.get('local_sha')[:7] or 'Chua co'}")
-    print(f"Phien ban GitHub   : {info.get('remote_short_sha')} - {info.get('commit_message')}")
+    print(f"Phien ban hien tai : {(info.get('local_sha') or '')[:7] or 'Chua co'}")
+    msg_part = f" - {info.get('commit_message')}" if info.get("commit_message") else ""
+    print(f"Phien ban GitHub   : {info.get('remote_short_sha')}{msg_part}")
 
     if not info.get("has_update"):
         print("He thong dang o phien ban moi nhat!")
@@ -591,6 +1221,9 @@ def _cli_main() -> int:
     if not res.get("ok"):
         print(f"[LOI] {res.get('message')}")
         return 1
+
+    if res.get("deps_warning"):
+        print(f"[CANH BAO] {res.get('deps_warning')}")
 
     print(
         f"[HOAN TAT] Da cap nhat {res['updated_files']} file, "

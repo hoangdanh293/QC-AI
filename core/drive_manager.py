@@ -14,7 +14,10 @@ import os
 import io
 import json
 import mimetypes
+import shutil
+import socket
 import ssl
+import tempfile
 import time
 import traceback
 from http import client as http_client
@@ -28,8 +31,8 @@ CONFIG_FILE = os.path.join(_BASE_DIR, "drive_config.json")
 
 _DEFAULT_CONFIG = {
     "auth_type": "oauth",           # "oauth" hoặc "service_account"
-    "credentials_file": "",         # Đường dẫn tuyệt đối tới credentials.json / service_account.json
-    "token_file": os.path.join(_BASE_DIR, "drive_token.json"),
+    "credentials_file": "",         # Đường dẫn tương đối (VD: drive/client_secret_xxx.json)
+    "token_file": "drive/drive_token.json",
     "root_folder_id": "",           # ID folder gốc trên Drive
     "root_folder_name": "QC Hồ Sơ Kiểm Nghiệm",
     "scopes": [
@@ -41,30 +44,289 @@ SCOPES = ["https://www.googleapis.com/auth/drive"]
 
 
 # ══════════════════════════════════════════════════════════
+#  Path & Atomic I/O Helpers
+# ══════════════════════════════════════════════════════════
+
+def _is_within_dir(path_abs: str, base_abs: str) -> bool:
+    try:
+        return os.path.commonpath([
+            os.path.normcase(os.path.abspath(base_abs)),
+            os.path.normcase(os.path.abspath(path_abs)),
+        ]) == os.path.normcase(os.path.abspath(base_abs))
+    except ValueError:
+        return False
+
+
+def _looks_like_windows_drive_path(path_str: str) -> bool:
+    return len(path_str) >= 2 and path_str[0].isalpha() and path_str[1] == ":"
+
+
+def resolve_drive_path(
+    path_value: str,
+    base_dir: str = _BASE_DIR,
+    default_rel_dir: str = "drive",
+) -> str:
+    """Resolve a Drive credential/token path relative to base_dir, recovering from stale foreign paths."""
+    raw = str(path_value or "").strip()
+    if not raw:
+        return ""
+
+    base_abs = os.path.abspath(base_dir)
+    if not os.path.isabs(raw) and not _looks_like_windows_drive_path(raw):
+        return os.path.abspath(os.path.join(base_abs, raw))
+
+    abs_val = os.path.abspath(raw)
+    if os.path.exists(abs_val):
+        return abs_val
+    if _is_within_dir(abs_val, base_abs):
+        return abs_val
+
+    # Stale foreign absolute path (e.g., D:\QC_AI_Win\client_secret.json on a C:\ install)
+    basename = os.path.basename(raw.replace("\\", "/"))
+    if not basename:
+        return abs_val
+
+    if default_rel_dir:
+        cand_rel = os.path.abspath(os.path.join(base_abs, default_rel_dir, basename))
+        if os.path.exists(cand_rel):
+            return cand_rel
+    else:
+        cand_rel = ""
+
+    cand_root = os.path.abspath(os.path.join(base_abs, basename))
+    if os.path.exists(cand_root):
+        return cand_root
+
+    return cand_rel or cand_root
+
+
+def to_relative_drive_path(path_value: str, base_dir: str = _BASE_DIR) -> str:
+    """Convert path_value under base_dir to a forward-slash relative path; otherwise return cleaned string."""
+    raw = str(path_value or "").strip()
+    if not raw:
+        return ""
+
+    base_abs = os.path.abspath(base_dir)
+    if not os.path.isabs(raw) and not _looks_like_windows_drive_path(raw):
+        candidate_abs = os.path.abspath(os.path.join(base_abs, raw))
+    else:
+        candidate_abs = os.path.abspath(raw)
+
+    if _is_within_dir(candidate_abs, base_abs):
+        rel = os.path.relpath(candidate_abs, base_abs).replace("\\", "/")
+        return rel
+    return raw
+
+
+def _get_config_file(base_dir: str = _BASE_DIR) -> str:
+    if os.path.normcase(os.path.abspath(base_dir)) == os.path.normcase(os.path.abspath(_BASE_DIR)):
+        return CONFIG_FILE
+    return os.path.join(os.path.abspath(base_dir), "drive_config.json")
+
+
+def _atomic_write_bytes(file_path: str, data: bytes) -> None:
+    target = os.path.abspath(file_path)
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(target)}.tmp_",
+        dir=parent or ".",
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_text(file_path: str, content: str) -> None:
+    _atomic_write_bytes(file_path, content.encode("utf-8"))
+
+
+def _safe_remove_file(file_path: str) -> None:
+    if not file_path:
+        return
+    try:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+    except OSError:
+        pass
+
+
+def _backup_corrupt_file(file_path: str) -> None:
+    try:
+        parent_dir = os.path.dirname(os.path.abspath(file_path))
+        base_name = os.path.basename(file_path)
+        with open(file_path, "rb") as src_f:
+            corrupt_bytes = src_f.read()
+        for existing in os.listdir(parent_dir):
+            if existing.startswith(f"{base_name}.corrupt.") and existing.endswith(".bak"):
+                existing_path = os.path.join(parent_dir, existing)
+                try:
+                    with open(existing_path, "rb") as ef:
+                        if ef.read() == corrupt_bytes:
+                            return
+                except OSError:
+                    pass
+        bak_path = f"{file_path}.corrupt.{int(time.time())}.bak"
+        if os.path.exists(bak_path):
+            bak_path = f"{file_path}.corrupt.{time.time_ns()}.bak"
+        shutil.copy2(file_path, bak_path)
+    except Exception:
+        pass
+
+
+def _default_token_rel_path(base_dir: str = _BASE_DIR) -> str:
+    drive_token = os.path.join(os.path.abspath(base_dir), "drive", "drive_token.json")
+    legacy_token = os.path.join(os.path.abspath(base_dir), "drive_token.json")
+    if not os.path.exists(drive_token) and os.path.exists(legacy_token):
+        return "drive_token.json"
+    return "drive/drive_token.json"
+
+
+# ══════════════════════════════════════════════════════════
 #  Config I/O
 # ══════════════════════════════════════════════════════════
 
-def load_drive_config() -> dict:
+def load_drive_config(base_dir: str = _BASE_DIR) -> dict:
     """Tải cấu hình Drive. Tạo mới nếu chưa tồn tại."""
-    if not os.path.exists(CONFIG_FILE):
-        save_drive_config(_DEFAULT_CONFIG.copy())
-        return _DEFAULT_CONFIG.copy()
+    cfg_path = _get_config_file(base_dir)
+    defaults = dict(_DEFAULT_CONFIG)
+    defaults["scopes"] = list(_DEFAULT_CONFIG["scopes"])
+    defaults["token_file"] = _default_token_rel_path(base_dir)
+
+    if not os.path.exists(cfg_path):
+        save_drive_config(defaults, base_dir=base_dir)
+        return defaults
     try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
-        # Merge defaults cho các key mới
-        for k, v in _DEFAULT_CONFIG.items():
+        if not isinstance(cfg, dict):
+            raise ValueError("drive_config.json must contain a JSON object")
+        for k, v in defaults.items():
             if k not in cfg:
-                cfg[k] = v
+                cfg[k] = list(v) if isinstance(v, list) else v
+        if not str(cfg.get("token_file") or "").strip():
+            cfg["token_file"] = defaults["token_file"]
         return cfg
     except Exception:
-        return _DEFAULT_CONFIG.copy()
+        _backup_corrupt_file(cfg_path)
+        return defaults
 
 
-def save_drive_config(cfg: dict):
-    """Lưu cấu hình Drive xuống file."""
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+def save_drive_config(cfg: dict, base_dir: str = _BASE_DIR) -> None:
+    """Lưu cấu hình Drive xuống file một cách atomic với đường dẫn tương đối."""
+    cfg_path = _get_config_file(base_dir)
+    out = dict(cfg or {})
+    if "credentials_file" in out and out["credentials_file"]:
+        out["credentials_file"] = to_relative_drive_path(out["credentials_file"], base_dir=base_dir)
+    if "token_file" in out and out["token_file"]:
+        out["token_file"] = to_relative_drive_path(out["token_file"], base_dir=base_dir)
+    _atomic_write_text(cfg_path, json.dumps(out, ensure_ascii=False, indent=2))
+
+
+# ══════════════════════════════════════════════════════════
+#  Credential Upload Validation & Persistence
+# ══════════════════════════════════════════════════════════
+
+def validate_drive_credentials_bytes(
+    raw_bytes: bytes,
+    auth_type: str = "oauth",
+) -> tuple[bool, str, dict]:
+    """Validate uploaded OAuth 2.0 or Service Account JSON bytes."""
+    if not raw_bytes:
+        return False, "File credentials trống.", {}
+    try:
+        data = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False, "File không phải JSON hợp lệ (UTF-8).", {}
+
+    if not isinstance(data, dict):
+        return False, "Cấu trúc file JSON credentials phải là một object.", {}
+
+    if auth_type == "service_account":
+        if ("installed" in data or "web" in data) and data.get("type") != "service_account":
+            return (
+                False,
+                "Đây là file OAuth 2.0 Client ID, không phải Service Account JSON.",
+                {},
+            )
+        if (
+            data.get("type") == "service_account"
+            and isinstance(data.get("client_email"), str)
+            and data.get("client_email", "").strip()
+            and isinstance(data.get("private_key"), str)
+            and data.get("private_key", "").strip()
+        ):
+            return True, "File Service Account JSON hợp lệ.", data
+        return (
+            False,
+            "File Service Account JSON không hợp lệ (thiếu type='service_account', client_email hoặc private_key).",
+            {},
+        )
+
+    # Default: OAuth 2.0 ("installed" or "web")
+    if data.get("type") == "service_account":
+        return (
+            False,
+            "Đây là file Service Account JSON, không phải OAuth 2.0 credentials (cần khóa 'installed' hoặc 'web').",
+            {},
+        )
+    for key in ("installed", "web"):
+        section = data.get(key)
+        if (
+            isinstance(section, dict)
+            and isinstance(section.get("client_id"), str)
+            and section.get("client_id", "").strip()
+        ):
+            return True, "File OAuth 2.0 credentials JSON hợp lệ.", data
+
+    return (
+        False,
+        "File OAuth 2.0 credentials không hợp lệ (thiếu khóa 'installed' hoặc 'web' chứa 'client_id').",
+        {},
+    )
+
+
+def save_uploaded_credentials(
+    file_name: str,
+    raw_bytes: bytes,
+    auth_type: str = "oauth",
+    base_dir: str = _BASE_DIR,
+) -> tuple[bool, str, str]:
+    """Validate and save uploaded credentials JSON atomically under <base_dir>/drive/<safe_name>."""
+    ok, msg, _ = validate_drive_credentials_bytes(raw_bytes, auth_type=auth_type)
+    if not ok:
+        return False, msg, ""
+
+    raw_name = str(file_name or "").replace("\\", "/").strip()
+    safe_name = os.path.basename(raw_name).strip()
+    if (
+        not safe_name
+        or safe_name in (".", "..")
+        or ".." in safe_name
+        or not safe_name.lower().endswith(".json")
+        or len(safe_name) <= 5
+    ):
+        return False, "Tên file credentials không hợp lệ (phải là tên file .json hợp lệ).", ""
+
+    drive_dir = os.path.abspath(os.path.join(base_dir, "drive"))
+    dest_path = os.path.abspath(os.path.join(drive_dir, safe_name))
+    if os.path.dirname(dest_path) != drive_dir:
+        return False, "Đường dẫn lưu credentials không hợp lệ.", ""
+
+    _atomic_write_bytes(dest_path, raw_bytes)
+    rel_path = f"drive/{safe_name}"
+    return True, f"Đã lưu file credentials vào {rel_path}", rel_path
 
 
 # ══════════════════════════════════════════════════════════
@@ -81,7 +343,12 @@ def _check_google_libs() -> bool:
         return False
 
 
-def authenticate_drive(cfg: dict = None):
+def authenticate_drive(
+    cfg: dict = None,
+    allow_interactive: bool = True,
+    oauth_timeout: int = 120,
+    base_dir: str = _BASE_DIR,
+):
     """
     Xác thực và trả về Google Drive service object.
 
@@ -89,17 +356,12 @@ def authenticate_drive(cfg: dict = None):
     ----------
     cfg : dict, optional
         Cấu hình drive (load từ load_drive_config() nếu None).
-
-    Returns
-    -------
-    service : googleapiclient.discovery.Resource
-        Drive API service object, hoặc None nếu lỗi.
-
-    Raises
-    ------
-    ImportError  – Thư viện Google chưa được cài đặt.
-    FileNotFoundError – File credentials không tồn tại.
-    Exception    – Lỗi xác thực khác.
+    allow_interactive : bool, default True
+        Cho phép mở trình duyệt OAuth local server nếu chưa có token hợp lệ.
+    oauth_timeout : int, default 120
+        Thời gian chờ tối đa (giây) cho flow.run_local_server().
+    base_dir : str, default _BASE_DIR
+        Thư mục gốc để resolve đường dẫn tương đối.
     """
     if not _check_google_libs():
         raise ImportError(
@@ -110,11 +372,12 @@ def authenticate_drive(cfg: dict = None):
     from googleapiclient.discovery import build
 
     if cfg is None:
-        cfg = load_drive_config()
+        cfg = load_drive_config(base_dir=base_dir)
 
-    auth_type   = cfg.get("auth_type", "oauth")
-    creds_file  = cfg.get("credentials_file", "")
-    token_file  = cfg.get("token_file", os.path.join(_BASE_DIR, "drive_token.json"))
+    auth_type = cfg.get("auth_type", "oauth")
+    creds_file = resolve_drive_path(cfg.get("credentials_file", ""), base_dir=base_dir)
+    raw_token_file = cfg.get("token_file") or _default_token_rel_path(base_dir)
+    token_file = resolve_drive_path(raw_token_file, base_dir=base_dir)
 
     if not creds_file or not os.path.exists(creds_file):
         raise FileNotFoundError(
@@ -136,30 +399,69 @@ def authenticate_drive(cfg: dict = None):
         from google.oauth2.credentials import Credentials
         from google_auth_oauthlib.flow import InstalledAppFlow
         from google.auth.transport.requests import Request
+        from google.auth.exceptions import RefreshError
 
         # Thử load token đã lưu
-        if os.path.exists(token_file):
+        if token_file and os.path.exists(token_file):
             try:
                 creds = Credentials.from_authorized_user_file(token_file, SCOPES)
             except Exception:
+                _safe_remove_file(token_file)
                 creds = None
 
-        # Nếu token hết hạn hoặc chưa có
+        # Nếu token hết hạn hoặc chưa có / không hợp lệ
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token:
                 try:
                     creds.refresh(Request())
-                except Exception:
+                except RefreshError:
+                    _safe_remove_file(token_file)
+                    creds = None
+                except Exception as exc:
+                    if _is_transient_connection_error(exc):
+                        raise ConnectionError(
+                            f"Lỗi kết nối mạng tạm thời khi làm mới phiên Google Drive: {exc}"
+                        ) from exc
+                    _safe_remove_file(token_file)
                     creds = None
 
-            if not creds:
-                flow = InstalledAppFlow.from_client_secrets_file(creds_file, SCOPES)
-                # Chạy luồng xác thực local (mở browser)
-                creds = flow.run_local_server(port=0)
+            if not creds or not creds.valid:
+                creds = None
+                _safe_remove_file(token_file)
+                if not allow_interactive:
+                    raise RuntimeError(
+                        "Phiên đăng nhập Google Drive chưa có hoặc đã hết hạn/bị thu hồi. "
+                        "Vui lòng vào tab Cài Đặt Drive để đăng nhập lại."
+                    )
 
-            # Lưu token để dùng lần sau
-            with open(token_file, "w") as f:
-                f.write(creds.to_json())
+                flow = InstalledAppFlow.from_client_secrets_file(creds_file, SCOPES)
+                try:
+                    creds = flow.run_local_server(
+                        port=0,
+                        timeout_seconds=oauth_timeout,
+                        open_browser=True,
+                    )
+                except TimeoutError as exc:
+                    raise TimeoutError(
+                        f"Quá thời gian chờ đăng nhập Google ({oauth_timeout} giây) hoặc trình duyệt đã bị đóng."
+                    ) from exc
+                except Exception as exc:
+                    if _is_transient_connection_error(exc) or "timeout" in str(exc).lower() or "timed out" in str(exc).lower():
+                        raise TimeoutError(
+                            f"Quá thời gian chờ đăng nhập Google ({oauth_timeout} giây) hoặc trình duyệt đã bị đóng."
+                        ) from exc
+                    raise RuntimeError(
+                        f"Đăng nhập Google OAuth thất bại hoặc bị hủy: {exc}"
+                    ) from exc
+
+                if not creds or not getattr(creds, "valid", True):
+                    raise TimeoutError(
+                        f"Không nhận được xác thực Google hợp lệ trong {oauth_timeout} giây."
+                    )
+
+            # Lưu token atomically để dùng lần sau
+            if token_file:
+                _atomic_write_text(token_file, creds.to_json())
 
     try:
         import httplib2
@@ -171,6 +473,65 @@ def authenticate_drive(cfg: dict = None):
     return service
 
 
+def clear_folder_parents_cache() -> None:
+    """Xóa bộ nhớ đệm quan hệ folder cha-con."""
+    _FOLDER_PARENTS_CACHE.clear()
+
+
+def disconnect_drive(
+    cfg: dict | None = None,
+    clear_token: bool = True,
+    base_dir: str = _BASE_DIR,
+) -> bool:
+    """Ngắt kết nối Google Drive trên thiết bị hiện tại và xóa cache/token cục bộ."""
+    clear_folder_parents_cache()
+    if clear_token:
+        if cfg is None:
+            cfg = load_drive_config(base_dir=base_dir)
+        raw_token = (cfg or {}).get("token_file") or _default_token_rel_path(base_dir)
+        token_path = resolve_drive_path(raw_token, base_dir=base_dir)
+        _safe_remove_file(token_path)
+    return True
+
+
+def get_connected_account_info(
+    service,
+    cfg: dict | None = None,
+    base_dir: str = _BASE_DIR,
+) -> dict:
+    """Lấy thông tin thiết bị và tài khoản Google đang kết nối (an toàn, không làm gãy kết nối)."""
+    auth_type = cfg.get("auth_type", "oauth") if isinstance(cfg, dict) else "oauth"
+    info = {
+        "device_name": socket.gethostname() or "unknown-device",
+        "auth_type": auth_type,
+        "email": "",
+        "display_name": "",
+    }
+    if service is not None:
+        try:
+            about = _execute_with_retry(
+                service,
+                lambda: service.about().get(fields="user(displayName,emailAddress)"),
+            )
+            user = about.get("user", {}) if isinstance(about, dict) else {}
+            info["email"] = str(user.get("emailAddress") or "")
+            info["display_name"] = str(user.get("displayName") or "")
+        except Exception:
+            pass
+
+    if not info["email"] and auth_type == "service_account" and isinstance(cfg, dict):
+        creds_path = resolve_drive_path(cfg.get("credentials_file", ""), base_dir=base_dir)
+        if creds_path and os.path.exists(creds_path):
+            try:
+                with open(creds_path, "r", encoding="utf-8") as f:
+                    sa_data = json.load(f)
+                info["email"] = str(sa_data.get("client_email") or "")
+            except Exception:
+                pass
+
+    return info
+
+
 # ══════════════════════════════════════════════════════════
 #  Connection Resilience & Retry Helpers
 # ══════════════════════════════════════════════════════════
@@ -178,6 +539,7 @@ def authenticate_drive(cfg: dict = None):
 def _is_transient_connection_error(exc: Exception) -> bool:
     """Return True if exc is a stale-socket / transient network error (e.g. WinError 10054)."""
     transient_types = (
+        ConnectionError,
         ConnectionResetError,
         ConnectionAbortedError,
         BrokenPipeError,
@@ -188,6 +550,10 @@ def _is_transient_connection_error(exc: Exception) -> bool:
     if isinstance(exc, transient_types):
         return True
     if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054, 10060):
+        return True
+
+    type_name = type(exc).__name__.lower()
+    if "transporterror" in type_name or "connectionerror" in type_name:
         return True
 
     msg = str(exc).lower()
@@ -201,6 +567,10 @@ def _is_transient_connection_error(exc: Exception) -> bool:
         "broken pipe",
         "eof occurred",
         "timed out",
+        "max retries exceeded",
+        "name resolution",
+        "network is unreachable",
+        "connection aborted",
     )
     return any(kw in msg for kw in keywords)
 
@@ -322,6 +692,10 @@ def get_folder_path(service, folder_id: str) -> list[dict]:
 #  File Operations
 # ══════════════════════════════════════════════════════════
 
+def _escape_drive_query_literal(value: str) -> str:
+    return str(value).replace("\\", "\\\\").replace("'", "\\'")
+
+
 def list_files(service, folder_id: str, name_query: str = "") -> list[dict]:
     """
     Liệt kê files (không bao gồm folder) trong folder_id.
@@ -335,7 +709,7 @@ def list_files(service, folder_id: str, name_query: str = "") -> list[dict]:
         "trashed = false"
     ]
     if name_query:
-        safe_q = name_query.replace("'", "\\'")
+        safe_q = _escape_drive_query_literal(name_query)
         conditions.append(f"name contains '{safe_q}'")
 
     query = " and ".join(conditions)
@@ -364,13 +738,24 @@ def list_files(service, folder_id: str, name_query: str = "") -> list[dict]:
 
 _FOLDER_PARENTS_CACHE = {}  # folder_id -> list of parent folder_ids
 
-def _is_descendant(service, folder_id: str, target_root_id: str) -> bool:
+def _is_descendant(
+    service,
+    folder_id: str,
+    target_root_id: str,
+    visited: set[str] | None = None,
+) -> bool:
     """Kiểm tra đệ quy xem folder_id có nằm trong target_root_id hay không."""
     if not folder_id or not target_root_id:
         return False
     if folder_id == target_root_id:
         return True
-    
+
+    if visited is None:
+        visited = set()
+    if folder_id in visited:
+        return False
+    visited.add(folder_id)
+
     # Kiểm tra trong cache trước
     if folder_id in _FOLDER_PARENTS_CACHE:
         parents = _FOLDER_PARENTS_CACHE[folder_id]
@@ -385,11 +770,11 @@ def _is_descendant(service, folder_id: str, target_root_id: str) -> bool:
         except Exception:
             parents = []
             _FOLDER_PARENTS_CACHE[folder_id] = parents
-            
+
     for p in parents:
-        if p == target_root_id or _is_descendant(service, p, target_root_id):
+        if p == target_root_id or _is_descendant(service, p, target_root_id, visited=visited):
             return True
-            
+
     return False
 
 
@@ -411,10 +796,12 @@ def search_files_global(
     conditions = ["trashed = false",
                   "mimeType != 'application/vnd.google-apps.folder'"]
 
-    search_term = name_query or bfo_query
-    if search_term:
-        safe_q = search_term.replace("'", "\\'")
+    if name_query:
+        safe_q = _escape_drive_query_literal(name_query)
         conditions.append(f"name contains '{safe_q}'")
+    if bfo_query:
+        safe_bfo = _escape_drive_query_literal(bfo_query)
+        conditions.append(f"name contains '{safe_bfo}'")
 
     query = " and ".join(conditions)
     results = []

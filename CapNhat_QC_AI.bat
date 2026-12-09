@@ -15,5 +15,14 @@ if %errorlevel% neq 0 (
 )
 
 python -m core.updater
+if %errorlevel% neq 0 (
+    echo.
+    echo [THAT BAI] Qua trinh cap nhat gap loi. Vui long kiem tra thong bao o tren.
+    pause
+    exit /b 1
+)
+
 echo.
+echo [THANH CONG] Hoan tat kiem tra/cap nhat QC AI CPC1HN!
 pause
+exit /b 0

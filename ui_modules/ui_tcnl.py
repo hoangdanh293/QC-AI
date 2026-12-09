@@ -2205,16 +2205,10 @@ def render_tcnl():
             from core.key_manager import get_active_keys
             test_keys = get_active_keys(p2, m2)
             if not test_keys:
-                if st.session_state.get("api_dek") is None:
-                    st.error(
-                        "🔒 Hệ thống đang khóa API Key.\n\n"
-                        "Vui lòng vào tab **🔐 Quản Lý API Keys & Cấu hình** bên thanh trái để đăng nhập và mở khóa trước khi sử dụng!"
-                    )
-                else:
-                    st.error(
-                        f"❌ Không có API Key nào đang kích hoạt cho model **{m2}** (Provider: **{p2}**).\n\n"
-                        f"Vui lòng vào **🔐 Quản Lý API Keys & Cấu hình** để thêm và kích hoạt API key."
-                    )
+                st.error(
+                    f"❌ Không có API Key nào đang kích hoạt cho model **{m2}** (Provider: **{p2}**).\n\n"
+                    f"Vui lòng vào **🔑 Quản Lý API Keys & Cấu hình** bên thanh trái để thêm và kích hoạt API key."
+                )
                 st.stop()
 
             draw_progress(ph_progress, 10, "Đang chuẩn bị và mã hóa tài liệu...")

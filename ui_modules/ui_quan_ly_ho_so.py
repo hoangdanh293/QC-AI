@@ -11,17 +11,20 @@ Chức năng:
   • In             – In file qua webViewLink (Google Docs viewer) trên browser
 """
 
+import hashlib
 import html
 import os
 import io
 import json
+import socket
 import traceback
 import streamlit as st
 import streamlit.components.v1 as components
 
 from core.drive_manager import (
     load_drive_config, save_drive_config,
-    authenticate_drive,
+    authenticate_drive, disconnect_drive, get_connected_account_info,
+    validate_drive_credentials_bytes, save_uploaded_credentials,
     list_folders, list_files, search_files_global,
     create_folder, upload_file, download_file,
     get_folder_path, get_file_metadata,
@@ -163,6 +166,7 @@ def _init_state():
     defaults = {
         "drive_service":        None,
         "drive_connected":      False,
+        "drive_account_info":   None,
         "drive_current_folder": None,   # {id, name}
         "drive_folder_path":    [],     # [{id, name}, ...]
         "drive_selected_file":  None,   # {id, name, mimeType, ...}
@@ -185,75 +189,20 @@ def _require_connected():
         return False
     return True
 
-def _verify_drive_password(password_input: str) -> bool:
-    """Kiểm tra mật khẩu nhập vào có trùng khớp với mật khẩu Master của hệ thống hoặc mật khẩu riêng của Drive không."""
-    import bcrypt
-    import json
-    import os
-    
-    password_input = password_input.strip()
-    if not password_input:
-        return False
-        
-    # 1. Kiểm tra Mật khẩu Master của hệ thống (trong ui_cache.dat)
-    if os.path.exists("ui_cache.dat"):
-        try:
-            with open("ui_cache.dat", "r", encoding="utf-8") as f:
-                sec = json.load(f)
-            ph = sec.get("ph")
-            if ph and bcrypt.checkpw(password_input.encode('utf-8'), ph.encode('utf-8')):
-                return True
-        except Exception:
-            pass
-            
-    # 2. Kiểm tra Mật khẩu riêng cho Drive (trong drive_config.json)
-    cfg = load_drive_config()
-    drive_hash = cfg.get("drive_password_hash")
-    if drive_hash:
-        try:
-            if bcrypt.checkpw(password_input.encode('utf-8'), drive_hash.encode('utf-8')):
-                return True
-        except Exception:
-            pass
-            
-    return False
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Tab: Cài Đặt Drive
 # ─────────────────────────────────────────────────────────────────────────────
 def _render_settings_tab():
     st.markdown(_CSS, unsafe_allow_html=True)
-    
-    # ── Kiểm tra bảo mật truy cập ──────────────────────────────────────────
-    is_system_unlocked = st.session_state.get("api_dek") is not None
-    if is_system_unlocked:
-        st.session_state.drive_authorized = True
-        
-    if not st.session_state.get("drive_authorized", False):
-        st.markdown("<div style='max-width:560px;margin:40px auto;'>", unsafe_allow_html=True)
-        st.markdown("<h3 style='text-align: center;'>🔐 Khóa Cấu Hình Google Drive</h3>", unsafe_allow_html=True)
-        st.markdown("<p style='text-align: center; color: #86868b;'>Vui lòng nhập mật khẩu Master hoặc mật khẩu riêng của Drive để tiếp tục.</p>", unsafe_allow_html=True)
-        
-        with st.form("drive_unlock_form"):
-            password_input = st.text_input("Mật khẩu truy cập", type="password", placeholder="Nhập mật khẩu của bạn...")
-            submit = st.form_submit_button("🔓 Mở Khóa", use_container_width=True, type="primary")
-            
-            if submit:
-                if _verify_drive_password(password_input):
-                    st.session_state.drive_authorized = True
-                    st.success("🔓 Mở khóa thành công!")
-                    import time
-                    time.sleep(0.5)
-                    st.rerun()
-                else:
-                    st.error("❌ Mật khẩu không chính xác.")
-        st.markdown("</div>", unsafe_allow_html=True)
-        return
 
     cfg = load_drive_config()
 
     st.markdown("### ⚙️ Cài Đặt Kết Nối Google Drive")
+    st.caption(
+        f"💻 Thiết bị hiện tại: **{socket.gethostname()}** — "
+        "Thông tin đăng nhập Google OAuth được lưu cục bộ riêng cho từng máy, không đồng bộ lên Git."
+    )
 
     # ── Hướng dẫn ──────────────────────────────────────────────────────────
     with st.expander("📘 Hướng dẫn lấy Credentials (nhấn để mở)", expanded=False):
@@ -306,29 +255,46 @@ Vào <b>APIs & Services → Credentials → Create Credentials → Service Accou
 
     with col2:
         creds_label = "credentials.json (OAuth)" if cfg["auth_type"] == "oauth" else "service_account.json"
-        creds_file_input = st.text_input(
-            f"Đường dẫn file {creds_label}",
-            value=cfg.get("credentials_file", ""),
-            placeholder="VD: D:/QC_AI_Win/credentials.json",
-            key="drive_creds_path"
-        )
-        cfg["credentials_file"] = creds_file_input.strip()
 
-        # Upload file credentials thay thế nhập tay
+        # Upload file credentials thay thế nhập tay (xác thực JSON + SHA-256 hash guard)
         uploaded_creds = st.file_uploader(
-            f"Hoặc tải lên file {creds_label}",
+            f"Tải lên file {creds_label}",
             type=["json"],
             key="drive_creds_upload"
         )
-        if uploaded_creds is not None:
-            save_path = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                uploaded_creds.name
-            )
-            with open(save_path, "wb") as f:
-                f.write(uploaded_creds.getvalue())
-            cfg["credentials_file"] = save_path
-            st.success(f"✅ Đã lưu: {save_path}")
+        if uploaded_creds is None:
+            st.session_state.pop("_drive_creds_upload_sha256", None)
+        else:
+            raw_bytes = uploaded_creds.getvalue()
+            upload_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if st.session_state.get("_drive_creds_upload_sha256") != upload_sha:
+                ok_val, val_msg, _ = validate_drive_credentials_bytes(
+                    raw_bytes, auth_type=cfg["auth_type"]
+                )
+                if not ok_val:
+                    st.error(f"❌ {val_msg}")
+                else:
+                    ok_save, save_msg, rel_path = save_uploaded_credentials(
+                        uploaded_creds.name,
+                        raw_bytes,
+                        auth_type=cfg["auth_type"],
+                    )
+                    if ok_save:
+                        st.session_state["_drive_creds_upload_sha256"] = upload_sha
+                        cfg["credentials_file"] = rel_path
+                        st.session_state["drive_creds_path"] = rel_path
+                        save_drive_config(cfg)
+                        st.success(f"✅ {save_msg}")
+                    else:
+                        st.error(f"❌ {save_msg}")
+
+        creds_file_input = st.text_input(
+            f"Đường dẫn file {creds_label}",
+            value=cfg.get("credentials_file", ""),
+            placeholder="VD: drive/client_secret_....json",
+            key="drive_creds_path"
+        )
+        cfg["credentials_file"] = creds_file_input.strip()
 
     st.divider()
 
@@ -372,11 +338,12 @@ Vào <b>APIs & Services → Credentials → Create Credentials → Service Accou
     with col_s2:
         if st.button("🔗 Kết Nối Drive", use_container_width=True, key="drive_connect_btn", type="primary"):
             save_drive_config(cfg)
-            with st.spinner("Đang kết nối Google Drive…"):
+            with st.spinner("Đang kết nối Google Drive (vui lòng hoàn tất đăng nhập trên trình duyệt nếu được yêu cầu)…"):
                 try:
                     svc = authenticate_drive(cfg)
                     st.session_state.drive_service   = svc
                     st.session_state.drive_connected = True
+                    st.session_state.drive_account_info = get_connected_account_info(svc, cfg)
                     # Reset về folder gốc
                     root_id_clean = cfg.get("root_folder_id", "").strip()
                     if root_id_clean:
@@ -393,15 +360,35 @@ Vào <b>APIs & Services → Credentials → Create Credentials → Service Accou
                     st.error(f"❌ Thiếu thư viện: {e}\n\nChạy **CaiDat_ThuVien.bat** để cài đặt.")
                 except FileNotFoundError as e:
                     st.error(f"❌ {e}")
+                except TimeoutError as e:
+                    st.warning(f"⏱️ {e}")
                 except Exception as e:
                     st.error(f"❌ Lỗi kết nối: {e}")
                     st.code(traceback.format_exc(), language="text")
 
     with col_s3:
         if st.session_state.drive_connected:
+            acct = st.session_state.get("drive_account_info") or {}
+            esc_dev = html.escape(str(acct.get("device_name") or socket.gethostname()), quote=True)
+            esc_email = html.escape(str(acct.get("email") or ""), quote=True)
+            esc_name = html.escape(str(acct.get("display_name") or ""), quote=True)
+            acct_detail = ""
+            if esc_name and esc_email:
+                acct_detail = f"{esc_name} ({esc_email})"
+            elif esc_email:
+                acct_detail = esc_email
+            elif esc_name:
+                acct_detail = esc_name
+            extra_html = (
+                f"<div style='font-size:12px;color:#4b5563;margin-top:4px'>"
+                f"💻 <b>{esc_dev}</b>"
+                + (f" &nbsp;•&nbsp; 👤 {acct_detail}" if acct_detail else "")
+                + "</div>"
+            )
             st.markdown(
-                "<div style='padding:10px 0'>"
+                "<div style='padding:8px 0'>"
                 "<span class='drive-badge drive-badge-green'>🟢 Đã kết nối Drive</span>"
+                f"{extra_html}"
                 "</div>",
                 unsafe_allow_html=True
             )
@@ -413,39 +400,21 @@ Vào <b>APIs & Services → Credentials → Create Credentials → Service Accou
                 unsafe_allow_html=True
             )
 
-    # Ngắt kết nối
+    # Ngắt kết nối & đổi tài khoản trên thiết bị hiện tại
     if st.session_state.drive_connected:
         st.divider()
-        if st.button("🔌 Ngắt Kết Nối", key="drive_disconnect"):
+        if st.button("🔌 Ngắt Kết Nối & Đổi Tài Khoản", key="drive_disconnect"):
+            disconnect_drive(cfg, clear_token=True)
             st.session_state.drive_service   = None
             st.session_state.drive_connected = False
+            st.session_state.drive_account_info = None
             st.session_state.drive_current_folder = None
             st.session_state.drive_folder_path    = []
             st.session_state.drive_selected_file  = None
+            for k in list(st.session_state.keys()):
+                if k.startswith("_drive_cache_"):
+                    del st.session_state[k]
             st.rerun()
-
-    # ── Đổi mật khẩu riêng của Drive ──────────────────────────────────────────
-    st.divider()
-    st.markdown("### 🔐 Quản Lý Mật Khẩu Riêng Cho Drive")
-    st.caption("Thiết lập mật khẩu riêng để truy cập cấu hình Drive mà không cần mở khóa API Keys của hệ thống.")
-    
-    with st.expander("🔑 Thay đổi / Thiết lập mật khẩu riêng"):
-        with st.form("set_drive_password_form"):
-            new_pw = st.text_input("Mật khẩu riêng mới", type="password", placeholder="Tối thiểu 6 ký tự")
-            confirm_pw = st.text_input("Xác nhận mật khẩu riêng mới", type="password", placeholder="Nhập lại mật khẩu")
-            btn_set = st.form_submit_button("💾 Lưu Mật Khẩu Riêng", type="primary")
-            
-            if btn_set:
-                if len(new_pw) < 6:
-                    st.error("❌ Mật khẩu phải có độ dài tối thiểu 6 ký tự.")
-                elif new_pw != confirm_pw:
-                    st.error("❌ Hai mật khẩu không khớp.")
-                else:
-                    import bcrypt
-                    pw_hash = bcrypt.hashpw(new_pw.encode('utf-8'), bcrypt.gensalt(rounds=12)).decode('utf-8')
-                    cfg["drive_password_hash"] = pw_hash
-                    save_drive_config(cfg)
-                    st.success("✅ Đã cập nhật mật khẩu riêng cho Drive thành công!")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

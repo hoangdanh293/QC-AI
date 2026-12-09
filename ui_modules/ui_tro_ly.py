@@ -745,7 +745,7 @@ def render_floating_assistant():
                     except Exception as e:
                         cleaned_response = (
                             f"❌ **Lỗi kết nối AI**: `{str(e)}`\n\n"
-                            f"Vui lòng kiểm tra API Key trong mục **🔐 Quản Lý API Keys & Cấu hình**."
+                            f"Vui lòng kiểm tra API Key trong mục **🔑 Quản Lý API Keys & Cấu hình**."
                         )
                         st.markdown(cleaned_response)
 

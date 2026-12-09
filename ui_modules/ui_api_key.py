@@ -16,8 +16,17 @@ from core.key_manager import (
 from core.ui_theme import render_kpi_card
 
 
+_SOURCE_LABELS = {
+    "github_api": "GitHub API",
+    "github_api_304": "GitHub API (304 — không tốn hạn mức)",
+    "github_atom": "GitHub Atom Feed (dự phòng khi API giới hạn)",
+    "git_ls_remote": "Git ls-remote (dự phòng khi API giới hạn)",
+    "cache": "Bộ nhớ đệm cục bộ",
+}
+
+
 def _render_update_tab() -> None:
-    """Render GitHub auto-update & private-repo token configuration."""
+    """Render GitHub auto-update & optional PAT configuration."""
     st.markdown("#### 🚀 Cập Nhật Phiên Bản Từ GitHub")
     local_ver = updater.get_local_version()
     local_sha = local_ver.get("commit_sha", "")
@@ -43,7 +52,7 @@ def _render_update_tab() -> None:
     with c_info2:
         st.info(
             "**Quy tắc an toàn khi cập nhật:**\n"
-            "- Tự động giữ nguyên `api_key.json`, `drive_token.json` và dữ liệu riêng.\n"
+            "- Tự động giữ nguyên `api_key.json`, `drive_token.json`, `drive/` và dữ liệu riêng.\n"
             "- Thêm dữ liệu mới vào thư viện JSON, giữ nguyên mục cũ."
         )
 
@@ -61,41 +70,56 @@ def _render_update_tab() -> None:
 
     chk = st.session_state.get("upd_check_result")
     if chk:
+        source_code = chk.get("source") or ""
+        source_label = _SOURCE_LABELS.get(source_code, source_code)
         if not chk.get("ok"):
-            st.error(f"❌ {chk.get('error')}")
-        elif not chk.get("has_update"):
-            st.success(
-                f"✅ Hệ thống đang ở phiên bản mới nhất (`{chk.get('remote_short_sha')}` — {chk.get('commit_message')})."
-            )
+            if chk.get("rate_limited"):
+                st.warning(f"⏳ {chk.get('error')}")
+            else:
+                st.error(f"❌ {chk.get('error')}")
         else:
-            st.warning(
-                f"🆕 **Có phiên bản mới trên GitHub!**\n\n"
-                f"- **Commit mới:** `{chk.get('remote_short_sha')}` — {chk.get('commit_message')}\n"
-                f"- **Tác giả:** {chk.get('author') or '—'} | **Thời gian:** {chk.get('commit_date') or '—'}"
-            )
-            if st.button("⬇️ Tải & Cập nhật ngay", type="primary", use_container_width=True, key="btn_apply_upd_tab"):
-                status_box = st.empty()
-                res = updater.apply_update(
-                    remote_info=chk,
-                    progress_cb=lambda msg: status_box.info(f"⏳ {msg}"),
+            if source_label:
+                badge_cls = "qc-badge-amber" if source_code in ("github_atom", "git_ls_remote") else "qc-badge-neutral"
+                st.markdown(
+                    f"<span class='qc-badge {badge_cls}'>Nguồn kiểm tra: {html.escape(source_label)}</span>",
+                    unsafe_allow_html=True,
                 )
-                if res.get("ok"):
-                    st.session_state.pop("upd_check_result", None)
-                    deps_note = " | Đã cài đặt thư viện mới" if res.get("deps_installed") else ""
-                    st.success(
-                        f"✅ {res['message']} "
-                        f"(Cập nhật {res['updated_files']} file mã nguồn, "
-                        f"hợp nhất {res['merged_new_keys']} mục thư viện mới, "
-                        f"giữ nguyên {res['skipped_protected']} file cấu hình máy{deps_note}). "
-                        f"Đang khởi động lại..."
+            msg_display = chk.get("commit_message") or "—"
+            if not chk.get("has_update"):
+                st.success(
+                    f"✅ Hệ thống đang ở phiên bản mới nhất (`{chk.get('remote_short_sha')}` — {msg_display})."
+                )
+            else:
+                st.warning(
+                    f"🆕 **Có phiên bản mới trên GitHub!**\n\n"
+                    f"- **Commit mới:** `{chk.get('remote_short_sha')}` — {msg_display}\n"
+                    f"- **Tác giả:** {chk.get('author') or '—'} | **Thời gian:** {chk.get('commit_date') or '—'}"
+                )
+                if st.button("⬇️ Tải & Cập nhật ngay", type="primary", use_container_width=True, key="btn_apply_upd_tab"):
+                    status_box = st.empty()
+                    res = updater.apply_update(
+                        remote_info=chk,
+                        progress_cb=lambda msg: status_box.info(f"⏳ {msg}"),
                     )
-                    updater.trigger_restart()
-                    st.stop()
-                else:
-                    st.error(f"❌ {res.get('message')}")
+                    if res.get("ok"):
+                        st.session_state.pop("upd_check_result", None)
+                        deps_note = " | Đã cài đặt thư viện mới" if res.get("deps_installed") else ""
+                        st.success(
+                            f"✅ {res['message']} "
+                            f"(Cập nhật {res['updated_files']} file mã nguồn, "
+                            f"hợp nhất {res['merged_new_keys']} mục thư viện mới, "
+                            f"giữ nguyên {res['skipped_protected']} file cấu hình máy{deps_note}). "
+                            f"Đang khởi động lại..."
+                        )
+                        if res.get("deps_warning"):
+                            st.warning(f"⚠️ {res['deps_warning']}")
+                        updater.trigger_restart()
+                        st.stop()
+                    else:
+                        st.error(f"❌ {res.get('message')}")
 
     st.divider()
-    with st.expander("🔑 Cấu hình GitHub Token (Chỉ cần nếu Repository đang đặt Private)", expanded=False):
+    with st.expander("🔑 Cấu hình GitHub Token (Tùy chọn — Private Repo & Tăng hạn mức 5.000 lượt/giờ)", expanded=False):
         has_token = bool(updater.load_github_token())
         badge = (
             "<span class='qc-badge qc-badge-green'>🟢 Đã cấu hình Token cục bộ</span>"
@@ -104,8 +128,10 @@ def _render_update_tab() -> None:
         )
         st.markdown(badge, unsafe_allow_html=True)
         st.caption(
-            "Nếu repository `hoangdanh293/QC-AI` ở chế độ **Private**, mỗi máy chỉ cần nhập 1 lần "
-            "GitHub Personal Access Token (quyền `Contents: Read-only`). Token được lưu riêng tại `github_token.json` trên máy này."
+            "Token giúp truy cập repository **Private** hoặc nâng hạn mức gọi GitHub API từ "
+            "**60 lên 5.000 lượt/giờ** khi dùng chung IP văn phòng (tránh lỗi `HTTP 429`). "
+            "Mỗi máy chỉ cần nhập 1 lần GitHub Personal Access Token (quyền `Contents: Read-only`). "
+            "Token được lưu cục bộ tại `github_token.json` trên máy này."
         )
         with st.form("github_token_form"):
             tok_input = st.text_input(

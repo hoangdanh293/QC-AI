@@ -67,16 +67,23 @@ with st.sidebar:
     sb_upd = st.session_state.get("sidebar_upd_info")
     if sb_upd:
         if not sb_upd.get("ok"):
-            st.error(sb_upd.get("error"))
+            if sb_upd.get("rate_limited"):
+                st.warning(sb_upd.get("error"))
+            else:
+                st.error(sb_upd.get("error"))
         elif not sb_upd.get("has_update"):
-            st.success(f"Đã là bản mới nhất ({sb_upd.get('remote_short_sha')})")
+            src_note = " (qua kênh dự phòng)" if sb_upd.get("source") in ("github_atom", "git_ls_remote") else ""
+            st.success(f"Đã là bản mới nhất ({sb_upd.get('remote_short_sha')}){src_note}")
         else:
-            st.info(f"🆕 Bản mới: `{sb_upd.get('remote_short_sha')}` — {sb_upd.get('commit_message')}")
+            msg_part = f" — {sb_upd.get('commit_message')}" if sb_upd.get("commit_message") else ""
+            st.info(f"🆕 Bản mới: `{sb_upd.get('remote_short_sha')}`{msg_part}")
             if st.button("⬇️ Cập nhật ngay", type="primary", use_container_width=True, key="sb_apply_upd"):
                 with st.spinner("Đang tải và cập nhật..."):
                     res = updater.apply_update(remote_info=sb_upd)
                 if res.get("ok"):
                     st.session_state.pop("sidebar_upd_info", None)
+                    if res.get("deps_warning"):
+                        st.warning(res["deps_warning"])
                     st.success("Cập nhật xong! Đang nạp lại...")
                     updater.trigger_restart()
                     st.stop()
@@ -88,7 +95,7 @@ with st.sidebar:
         if st.button("🔄 Nạp lại", type="secondary", help="Khởi động lại dịch vụ Streamlit", use_container_width=True):
             updater.trigger_restart()
             st.info("Đang nạp lại...")
-            st.rerun()
+            st.stop()
 
     with col_shutdown:
         if st.button("🔴 Tắt", type="secondary", help="Đóng hoàn toàn dịch vụ chạy ngầm", use_container_width=True):

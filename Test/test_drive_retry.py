@@ -54,6 +54,55 @@ class TestDriveRetry(unittest.TestCase):
         folders = drive_manager.list_folders(mock_service, "root")
         self.assertEqual(folders, [{"id": "d1", "name": "FolderA"}])
 
+    def test_is_descendant_handles_cyclic_parents_without_recursion_error(self):
+        drive_manager.clear_folder_parents_cache()
+        mock_service = MagicMock()
+
+        parent_map = {
+            "f1": {"parents": ["f2"]},
+            "f2": {"parents": ["f1"]},
+            "child_ok": {"parents": ["mid_ok"]},
+            "mid_ok": {"parents": ["root_target"]},
+        }
+
+        def fake_get(fileId="", fields=""):
+            req = MagicMock()
+            req.execute.return_value = parent_map.get(fileId, {"parents": []})
+            return req
+
+        mock_service.files.return_value.get.side_effect = fake_get
+
+        self.assertFalse(drive_manager._is_descendant(mock_service, "f1", "root_target"))
+        self.assertTrue(drive_manager._is_descendant(mock_service, "child_ok", "root_target"))
+        drive_manager.clear_folder_parents_cache()
+
+    def test_search_files_global_and_list_files_escape_backslash_quote_and_combine_queries(self):
+        mock_service = MagicMock()
+        captured_queries = []
+
+        def fake_list(**kwargs):
+            captured_queries.append(kwargs.get("q", ""))
+            req = MagicMock()
+            req.execute.return_value = {"files": []}
+            return req
+
+        mock_service.files.return_value.list.side_effect = fake_list
+
+        drive_manager.search_files_global(
+            mock_service,
+            "root",
+            name_query=r"O'Brien\Batch",
+            bfo_query="BFO'01",
+        )
+        self.assertEqual(len(captured_queries), 1)
+        q_search = captured_queries[0]
+        self.assertIn(r"name contains 'O\'Brien\\Batch'", q_search)
+        self.assertIn(r"name contains 'BFO\'01'", q_search)
+
+        drive_manager.list_files(mock_service, "folder1", name_query=r"a\b'c")
+        self.assertEqual(len(captured_queries), 2)
+        self.assertIn(r"name contains 'a\\b\'c'", captured_queries[1])
+
 
 if __name__ == "__main__":
     unittest.main()
