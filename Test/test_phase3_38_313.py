@@ -1000,9 +1000,13 @@ class TestPhase313ProactiveUpdateNotification(unittest.TestCase):
         def run_banner_app():
             import streamlit as st
             from unittest.mock import patch
-            import main
 
             upd_payload = st.session_state["_test_upd_payload"]
+            with patch(
+                "core.updater.get_update_status_nonblocking",
+                return_value={"ok": True, "has_update": False},
+            ):
+                import main
             with patch("main.updater.get_update_status_nonblocking", return_value=upd_payload):
                 main._render_global_update_banner()
 

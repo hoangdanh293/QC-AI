@@ -1,28 +1,77 @@
 import html
+import importlib
 import os
+import sys
 import streamlit as st
 
-# NHẬP KHẨU GIAO DIỆN & THEME
-from core.ai_runtime_status import get_runtime_snapshot
-from core.ui_theme import (
-    inject_theme,
-    render_realtime_ai_monitor_html,
-    render_update_reload_html,
-)
-from core import updater
-from core.version import APP_VERSION
-from ui_modules import (
-    ui_ho_so,
-    ui_thu_vien,
-    ui_chi_tieu,
-    ui_api_key,
-    ui_tcnl,
-    ui_sop_library,
-    ui_tro_ly,
-    ui_phong_cach,
-    ui_reagent,
-    ui_quan_ly_ho_so,
-)
+
+def _reload_stale_app_modules() -> None:
+    """Reload already-imported core/ui modules when Streamlit hot-reloads main.py after disk updates."""
+    ordered = (
+        "core.version",
+        "core.storage",
+        "core.crypto_utils",
+        "core.key_manager",
+        "core.model_routing",
+        "core.token_tracker",
+        "core.ai_runtime_status",
+        "core.ai_handler",
+        "core.updater",
+        "core.ui_theme",
+    )
+    for mod_name in ordered:
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            importlib.reload(mod)
+    for mod_name in list(sys.modules):
+        if mod_name.startswith("ui_modules.") and sys.modules.get(mod_name) is not None:
+            importlib.reload(sys.modules[mod_name])
+
+
+# NHẬP KHẨU GIAO DIỆN & THEME (tự nạp lại module cũ nếu Streamlit hot-reload sau cập nhật)
+try:
+    from core.ai_runtime_status import get_runtime_snapshot
+    from core.ui_theme import (
+        inject_theme,
+        render_realtime_ai_monitor_html,
+        render_update_reload_html,
+    )
+    from core import updater
+    from core.version import APP_VERSION
+    from ui_modules import (
+        ui_ho_so,
+        ui_thu_vien,
+        ui_chi_tieu,
+        ui_api_key,
+        ui_tcnl,
+        ui_sop_library,
+        ui_tro_ly,
+        ui_phong_cach,
+        ui_reagent,
+        ui_quan_ly_ho_so,
+    )
+except ImportError:
+    _reload_stale_app_modules()
+    from core.ai_runtime_status import get_runtime_snapshot
+    from core.ui_theme import (
+        inject_theme,
+        render_realtime_ai_monitor_html,
+        render_update_reload_html,
+    )
+    from core import updater
+    from core.version import APP_VERSION
+    from ui_modules import (
+        ui_ho_so,
+        ui_thu_vien,
+        ui_chi_tieu,
+        ui_api_key,
+        ui_tcnl,
+        ui_sop_library,
+        ui_tro_ly,
+        ui_phong_cach,
+        ui_reagent,
+        ui_quan_ly_ho_so,
+    )
 
 # Cấu hình chung cho toàn bộ app
 st.set_page_config(page_title="QC AI CPC1HN", layout="wide", page_icon="logo.ico")
