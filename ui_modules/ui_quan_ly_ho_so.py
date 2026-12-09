@@ -21,6 +21,7 @@ import traceback
 import streamlit as st
 import streamlit.components.v1 as components
 
+from core.cache_utils import clean_print_cache, get_safe_cache_path
 from core.drive_manager import (
     load_drive_config, save_drive_config,
     authenticate_drive, disconnect_drive, get_connected_account_info,
@@ -479,62 +480,6 @@ def _render_breadcrumb():
 # ─────────────────────────────────────────────────────────────────────────────
 #  Component: Print Panel
 # ─────────────────────────────────────────────────────────────────────────────
-def clean_print_cache(max_files: int = 30):
-    """Giới hạn số lượng file trong cache ở mức max_files, xóa những file cũ nhất (không bị khóa)."""
-    import os
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    cache_dir = os.path.join(base_dir, "cache_print")
-    if not os.path.exists(cache_dir):
-        return
-
-    try:
-        files = []
-        for item in os.listdir(cache_dir):
-            path = os.path.join(cache_dir, item)
-            if os.path.isfile(path):
-                files.append((path, os.path.getmtime(path)))
-        
-        # Sắp xếp theo thời gian sửa đổi tăng dần (cũ nhất trước)
-        files.sort(key=lambda x: x[1])
-        
-        # Nếu vượt quá hoặc bằng số lượng cho phép, xóa bớt các file cũ nhất để tạo chỗ cho file mới
-        if len(files) >= max_files:
-            to_delete_count = len(files) - (max_files - 1)
-            deleted_count = 0
-            for path, _ in files:
-                if deleted_count >= to_delete_count:
-                    break
-                try:
-                    os.remove(path)
-                    deleted_count += 1
-                except Exception:
-                    # File đang bị khóa bởi Word/PDF reader, bỏ qua
-                    pass
-    except Exception:
-        pass
-
-
-def get_safe_cache_path(cache_dir: str, file_name: str) -> str:
-    """Tạo đường dẫn file an toàn trong cache. Nếu file bị khóa, tự động thêm hậu tố (1), (2)..."""
-    import os
-    base, ext = os.path.splitext(file_name)
-    temp_path = os.path.join(cache_dir, file_name)
-    
-    counter = 1
-    while True:
-        if not os.path.exists(temp_path):
-            return temp_path
-        try:
-            # Thử mở file ở chế độ đọc/ghi để kiểm tra xem có bị khóa không
-            with open(temp_path, "r+b"):
-                pass
-            return temp_path
-        except IOError:
-            # File bị khóa, đổi tên với hậu tố (counter)
-            temp_path = os.path.join(cache_dir, f"{base} ({counter}){ext}")
-            counter += 1
-
-
 def _render_print_panel(file_meta: dict, prefix: str = "browser"):
     """Panel in ấn qua browser và máy in cục bộ."""
     file_name = file_meta.get("name", "")

@@ -86,22 +86,38 @@ class Test01GitHygieneAndJunkCleanup(unittest.TestCase):
             )
 
     def test_deleted_oauth_and_junk_files_absent_while_api_key_preserved(self):
-        deleted_paths = [
-            "client_secret_324591409873-fo6rn3ung1t6skf4qu7nbe3dbc3b2jiu.apps.googleusercontent.com.json",
-            os.path.join(
-                "drive",
-                "client_secret_324591409873-fo6rn3ung1t6skf4qu7nbe3dbc3b2jiu.apps.googleusercontent.com.json",
-            ),
-            "drive_token.json",
+        # Transient junk artifacts must remain absent from disk.
+        # Local Per-Device OAuth files (client_secret_*.json, drive/client_secret_*.json, drive_token.json)
+        # are permitted on workstation disk per 0.13 as long as git ls-files tracks 0 of them.
+        junk_paths = [
             os.path.join("core", "__pycache__", "auth_manager.cpython-314.pyc"),
             "~$mplate_Form_KNNL.docx",
             "cache_print - Shortcut.lnk",
         ]
-        for rel in deleted_paths:
+        for rel in junk_paths:
             self.assertFalse(
                 os.path.exists(os.path.join(ROOT_DIR, rel)),
-                f"Deleted OAuth/junk file still exists on disk: {rel}",
+                f"Deleted junk file still exists on disk: {rel}",
             )
+
+        proc = subprocess.run(
+            ["git", "ls-files"],
+            cwd=ROOT_DIR,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        tracked = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        oauth_tracked = [
+            p for p in tracked
+            if re.search(r"client_secret|drive_token", p, re.IGNORECASE)
+        ]
+        self.assertEqual(
+            oauth_tracked,
+            [],
+            f"Per-Device OAuth files must never be tracked by Git: {oauth_tracked}",
+        )
 
         self.assertTrue(
             os.path.exists(os.path.join(ROOT_DIR, "api_key.json")),
@@ -322,9 +338,16 @@ class Test06ReagentLibrarySafety(unittest.TestCase):
 
             self.assertEqual(len(replace_calls), 1)
             self.assertEqual(os.path.abspath(replace_calls[0][1]), os.path.abspath(target_path))
-            self.assertIn(".reagent_tmp_", os.path.basename(replace_calls[0][0]))
+            tmp_base = os.path.basename(replace_calls[0][0])
+            self.assertTrue(
+                tmp_base.startswith(".reagent_library.json.tmp_") or tmp_base.startswith(".reagent_tmp_"),
+                f"Unexpected atomic temp filename: {tmp_base}",
+            )
             self.assertIn("r1", loaded)
-            leftover_tmp = [f for f in os.listdir(tmpdir) if f.startswith(".reagent_tmp_")]
+            leftover_tmp = [
+                f for f in os.listdir(tmpdir)
+                if f.startswith(".reagent_library.json.tmp_") or f.startswith(".reagent_tmp_")
+            ]
             self.assertEqual(leftover_tmp, [])
 
 

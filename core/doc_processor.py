@@ -3,6 +3,10 @@ import json
 import base64
 import concurrent.futures
 import re
+import threading
+import unicodedata
+from collections import OrderedDict
+from datetime import datetime
 from difflib import SequenceMatcher
 from core.ai_handler import call_ai_engine, clean_translation_prefix
 
@@ -10,9 +14,12 @@ from core.ai_handler import call_ai_engine, clean_translation_prefix
 # MODULE-LEVEL CACHE — E1: Tránh đọc lại file JSON nặng nhiều lần
 # trong mỗi lần xử lý hồ sơ (hàng chục worker thread gọi đồng thời)
 # =====================================================================
+_CACHE_LOCK = threading.RLock()
+_CACHE_GEN = 0
+_STYLE_EXAMPLES_MAXSIZE = 64
 _DYNAMIC_METHOD_CACHE = None   # Cache cho get_dynamic_method_instructions()
 _PERSONAL_STYLE_CACHE = None   # Cache cho get_personal_style_instructions()
-_STYLE_EXAMPLES_CACHE = {}     # Cache cho get_relevant_style_examples() — key=frozenset(criteria_ids)
+_STYLE_EXAMPLES_CACHE = OrderedDict()  # LRU Cache cho get_relevant_style_examples()
 
 def invalidate_instruction_cache():
     """
@@ -23,10 +30,12 @@ def invalidate_instruction_cache():
       - method_library.json   (tab Thư viện)
     Để đảm bảo lần xử lý tiếp theo dùng dữ liệu mới nhất.
     """
-    global _DYNAMIC_METHOD_CACHE, _PERSONAL_STYLE_CACHE, _STYLE_EXAMPLES_CACHE
-    _DYNAMIC_METHOD_CACHE = None
-    _PERSONAL_STYLE_CACHE = None
-    _STYLE_EXAMPLES_CACHE = {}
+    global _DYNAMIC_METHOD_CACHE, _PERSONAL_STYLE_CACHE, _CACHE_GEN
+    with _CACHE_LOCK:
+        _CACHE_GEN += 1
+        _DYNAMIC_METHOD_CACHE = None
+        _PERSONAL_STYLE_CACHE = None
+        _STYLE_EXAMPLES_CACHE.clear()
     print("[CACHE] Instruction cache invalidated.")
 
 
@@ -42,8 +51,10 @@ def get_personal_style_instructions():
     [E1] Kết quả được cache module-level: chỉ đọc file 1 lần duy nhất mỗi phiên.
     """
     global _PERSONAL_STYLE_CACHE
-    if _PERSONAL_STYLE_CACHE is not None:
-        return _PERSONAL_STYLE_CACHE
+    with _CACHE_LOCK:
+        if _PERSONAL_STYLE_CACHE is not None:
+            return _PERSONAL_STYLE_CACHE
+        gen = _CACHE_GEN
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     style_path = os.path.join(base_dir, "personal_style.json")
     
@@ -170,7 +181,9 @@ def get_personal_style_instructions():
         lines.append("")
     
     result = "\n".join(lines)
-    _PERSONAL_STYLE_CACHE = result  # [E1] Lưu vào cache
+    with _CACHE_LOCK:
+        if _CACHE_GEN == gen:
+            _PERSONAL_STYLE_CACHE = result  # [E1] Lưu vào cache
     return result
 
 
@@ -212,8 +225,8 @@ def match_criteria_id_by_name(name, criteria_master):
         "độ trong và mức độ nhuộm màu": "cam_quan_dung_dich",
         "độ trong": "cam_quan_dung_dich",
         "clarity of solution": "cam_quan_dung_dich",
-        "ph": "ph",
-        "ph dung dịch": "ph",
+        "ph": "do_pH",
+        "ph dung dịch": "do_pH",
         "giới hạn acid - kiềm": "acid_kiem",
         "giới hạn acid-kiềm": "acid_kiem",
         "acid hoặc kiềm": "acid_kiem",
@@ -382,6 +395,18 @@ def match_criteria_id_by_name(name, criteria_master):
 
     return None
 
+def _parse_ngay_tao(val):
+    if not val:
+        return datetime.min
+    s = str(val).strip()
+    for fmt in ("%d/%m/%Y %H:%M", "%d/%m/%Y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return datetime.min
+
+
 def get_relevant_style_examples(target_criteria_ids=None, max_examples=5):
     """
     Lấy các hồ sơ mẫu từ style_examples_library.json để AI học phong cách.
@@ -391,11 +416,12 @@ def get_relevant_style_examples(target_criteria_ids=None, max_examples=5):
     [E1] Kết quả được cache module-level theo (criteria_ids, max_examples): tránh đọc lại JSON 370KB
     nhiều lần khi hàng chục worker thread gọi đồng thời.
     """
-    global _STYLE_EXAMPLES_CACHE
-    # Tạo cache key từ criteria_ids và max_examples
     cache_key = (frozenset(target_criteria_ids) if target_criteria_ids else None, max_examples)
-    if cache_key in _STYLE_EXAMPLES_CACHE:
-        return _STYLE_EXAMPLES_CACHE[cache_key]
+    with _CACHE_LOCK:
+        if cache_key in _STYLE_EXAMPLES_CACHE:
+            _STYLE_EXAMPLES_CACHE.move_to_end(cache_key)
+            return _STYLE_EXAMPLES_CACHE[cache_key]
+        gen = _CACHE_GEN
 
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     lib_path = os.path.join(base_dir, "style_examples_library.json")
@@ -411,12 +437,10 @@ def get_relevant_style_examples(target_criteria_ids=None, max_examples=5):
     
     try:
         if not os.path.exists(lib_path):
-            _STYLE_EXAMPLES_CACHE[cache_key] = ""
             return ""
         with open(lib_path, 'r', encoding='utf-8') as f:
             lib_data = json.load(f)
     except Exception:
-        _STYLE_EXAMPLES_CACHE[cache_key] = ""
         return ""
     
     # Lọc bỏ key _meta
@@ -428,10 +452,10 @@ def get_relevant_style_examples(target_criteria_ids=None, max_examples=5):
     sorted_entries = sorted(
         entries.items(),
         key=lambda x: (
-            0 if x[1].get("la_mau_vang", False) else 1,
-            x[1].get("ngay_tao", "")
+            1 if x[1].get("la_mau_vang", False) else 0,
+            _parse_ngay_tao(x[1].get("ngay_tao", ""))
         ),
-        reverse=False
+        reverse=True
     )
     # Chỉ lấy tối đa max_examples hồ sơ để tránh tràn prompt
     selected = sorted_entries[:max_examples]
@@ -516,7 +540,12 @@ def get_relevant_style_examples(target_criteria_ids=None, max_examples=5):
         lines.append("")
     
     result_str = "\n".join(lines)
-    _STYLE_EXAMPLES_CACHE[cache_key] = result_str  # [E1] Lưu vào cache
+    with _CACHE_LOCK:
+        if _CACHE_GEN == gen:
+            _STYLE_EXAMPLES_CACHE[cache_key] = result_str  # [E1] Lưu vào cache
+            _STYLE_EXAMPLES_CACHE.move_to_end(cache_key)
+            while len(_STYLE_EXAMPLES_CACHE) > _STYLE_EXAMPLES_MAXSIZE:
+                _STYLE_EXAMPLES_CACHE.popitem(last=False)
     return result_str
 
 
@@ -527,14 +556,17 @@ def get_dynamic_method_instructions():
     [E1] Kết quả được cache module-level: chỉ đọc file 1 lần duy nhất mỗi phiên.
     """
     global _DYNAMIC_METHOD_CACHE
-    if _DYNAMIC_METHOD_CACHE is not None:
-        return _DYNAMIC_METHOD_CACHE
+    with _CACHE_LOCK:
+        if _DYNAMIC_METHOD_CACHE is not None:
+            return _DYNAMIC_METHOD_CACHE
+        gen = _CACHE_GEN
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     criteria_path = os.path.join(base_dir, "criteria_master.json")
     method_path = os.path.join(base_dir, "method_library.json")
     
     criteria_master = {}
     method_library = {}
+    read_ok = True
     
     try:
         if os.path.exists(criteria_path):
@@ -544,6 +576,7 @@ def get_dynamic_method_instructions():
             with open(method_path, 'r', encoding='utf-8') as f:
                 method_library = json.load(f)
     except Exception as e:
+        read_ok = False
         print(f"Lỗi nạp criteria_master/method_library: {e}")
         
     dynamic_methods_desc = []
@@ -640,8 +673,11 @@ Hãy áp dụng nghiêm ngặt các khái niệm, từ khóa đồng nghĩa, c�
 
 {dynamic_definitions_str}
 """
-    _DYNAMIC_METHOD_CACHE = (training_instructions, criteria_master, method_library)  # [E1]
-    return _DYNAMIC_METHOD_CACHE
+    if read_ok:
+        with _CACHE_LOCK:
+            if _CACHE_GEN == gen:
+                _DYNAMIC_METHOD_CACHE = (training_instructions, criteria_master, method_library)  # [E1]
+    return (training_instructions, criteria_master, method_library)
 
 def _normalize_name(name):
     if not name: return ""
@@ -1789,14 +1825,10 @@ def prepare_file_for_ai(uploaded_files):
                         return "".join(parts).strip()
 
                     full_text = []
-                    # Đọc đoạn văn bản thường (ngoài bảng)
-                    for para in doc.paragraphs:
-                        p_txt = get_element_rich_text(para._p, para)
-                        if p_txt:
-                            full_text.append(p_txt)
-                    
                     seen_cells = set()
-                    for table in doc.tables:
+
+                    def extract_table_lines(table):
+                        tbl_lines = []
                         for row in table.rows:
                             row_text = []
                             for cell in row.cells:
@@ -1804,25 +1836,113 @@ def prepare_file_for_ai(uploaded_files):
                                 if tc_el in seen_cells:
                                     continue
                                 seen_cells.add(tc_el)
-                                
-                                cell_paras_text = []
+
+                                cell_parts = []
                                 for p in cell.paragraphs:
                                     p_txt = get_element_rich_text(p._p, p)
                                     if p_txt:
-                                        cell_paras_text.append(p_txt)
-                                if cell_paras_text:
-                                    row_text.append(" ".join(cell_paras_text))
+                                        cell_parts.append(p_txt)
+                                for nested_tbl in cell.tables:
+                                    nested_lines = extract_table_lines(nested_tbl)
+                                    if nested_lines:
+                                        cell_parts.extend(nested_lines)
+                                if cell_parts:
+                                    row_text.append(" ".join(cell_parts))
                             if row_text:
-                                full_text.append(" | ".join(row_text))
-                    
+                                tbl_lines.append(" | ".join(row_text))
+                        return tbl_lines
+
+                    def extract_header_footer_lines(hf_obj):
+                        hf_lines = []
+                        if hf_obj is None:
+                            return hf_lines
+                        for p in hf_obj.paragraphs:
+                            p_txt = get_element_rich_text(p._p, p)
+                            if p_txt:
+                                hf_lines.append(p_txt)
+                        for tbl in hf_obj.tables:
+                            hf_lines.extend(extract_table_lines(tbl))
+                        return hf_lines
+
+                    seen_hf_blocks = set()
+                    footer_blocks = []
+                    for section in doc.sections:
+                        h_lines = extract_header_footer_lines(section.header)
+                        if h_lines:
+                            h_key = ("header", "\n".join(h_lines))
+                            if h_key not in seen_hf_blocks:
+                                seen_hf_blocks.add(h_key)
+                                full_text.extend(h_lines)
+                        f_lines = extract_header_footer_lines(section.footer)
+                        if f_lines:
+                            f_key = ("footer", "\n".join(f_lines))
+                            if f_key not in seen_hf_blocks:
+                                seen_hf_blocks.add(f_key)
+                                footer_blocks.extend(f_lines)
+
+                    # Đọc đoạn văn bản thường (ngoài bảng)
+                    for para in doc.paragraphs:
+                        p_txt = get_element_rich_text(para._p, para)
+                        if p_txt:
+                            full_text.append(p_txt)
+
+                    for table in doc.tables:
+                        full_text.extend(extract_table_lines(table))
+
+                    if footer_blocks:
+                        full_text.extend(footer_blocks)
+
+                    # Trích xuất ảnh nhúng trong tài liệu Word (.docx)
+                    embedded_images = []
+                    _SUPPORTED_IMG_MIMES = {
+                        "image/png": "image/png",
+                        "image/jpeg": "image/jpeg",
+                        "image/jpg": "image/jpeg",
+                        "image/webp": "image/webp",
+                        "image/gif": "image/gif",
+                    }
+                    seen_img_parts = set()
+
+                    def _collect_part_images(part_obj):
+                        if part_obj is None or not hasattr(part_obj, "related_parts"):
+                            return
+                        for rel_id, rel_part in part_obj.related_parts.items():
+                            ct = str(getattr(rel_part, "content_type", "") or "").lower().strip()
+                            norm_ct = _SUPPORTED_IMG_MIMES.get(ct)
+                            if not norm_ct:
+                                continue
+                            part_key = str(getattr(rel_part, "partname", "") or rel_id)
+                            if part_key in seen_img_parts:
+                                continue
+                            blob = getattr(rel_part, "blob", b"")
+                            if not blob:
+                                continue
+                            seen_img_parts.add(part_key)
+                            img_label = os.path.basename(part_key) or str(rel_id)
+                            embedded_images.append({
+                                "file_name": f"{file.name}::{img_label}",
+                                "mime_type": norm_ct,
+                                "data": base64.b64encode(blob).decode("utf-8"),
+                            })
+
+                    _collect_part_images(doc.part)
+                    for section in doc.sections:
+                        for hf_obj in (section.header, section.footer):
+                            if hf_obj is not None and hasattr(hf_obj, "part"):
+                                _collect_part_images(hf_obj.part)
+
                     docx_text = "\n".join(full_text)
                     file_bytes = docx_text.encode('utf-8')
 
                     mime_type = "text/plain"
                 except Exception as docx_err:
-                    print(f"Lỗi đọc nội dung file Word {file.name}: {str(docx_err)}")
-                    mime_type = "text/plain"
-            elif fname.endswith(('.png', '.jpg', '.jpeg')): mime_type = f"image/{fname.split('.')[-1]}"
+                    raise ValueError(
+                        f"Không thể đọc file Word '{file.name}' (tệp có thể bị hỏng hoặc không đúng định dạng .docx): {docx_err}"
+                    ) from docx_err
+            elif fname.endswith('.png'): mime_type = "image/png"
+            elif fname.endswith(('.jpg', '.jpeg')): mime_type = "image/jpeg"
+            elif fname.endswith('.webp'): mime_type = "image/webp"
+            elif fname.endswith('.gif'): mime_type = "image/gif"
             else: mime_type = "text/plain"
             
             file_list.append({
@@ -1830,6 +1950,10 @@ def prepare_file_for_ai(uploaded_files):
                 "mime_type": mime_type,
                 "data": base64.b64encode(file_bytes).decode('utf-8')
             })
+            if fname.endswith('.docx'):
+                file_list.extend(embedded_images)
+        except ValueError:
+            raise
         except Exception as e:
             print(f"Lỗi chuẩn bị file {file.name}: {str(e)}")
             
@@ -2533,153 +2657,6 @@ def clean_bilingual_slashes_to_vietnamese(text: str) -> str:
     return "\n".join(cleaned_lines)
 
 
-# =====================================================================
-# TCNL MỚI: QUÉT CHỈ TIÊU + GIỚI HẠN TỪ TỪNG NGUỒN TÀI LIỆU
-# =====================================================================
-def tcnl_scan_criteria_and_limits(uploaded_files, source_label, provider, model, google_keys, openai_keys, bilingual=True, files_data=None, monograph_name=None):
-    """Quét 1 rổ tài liệu (VD: Dược điển, COA, MOA, TCCS),
-    trả về danh sách [{ten_chi_tieu, gioi_han}].
-    
-    Tối ưu: Nếu files_data đã được chuẩn bị sẵn (đã encode base64), truyền vào trực tiếp
-    để tránh encode lại. Nếu không, sẽ tự encode từ uploaded_files.
-    """
-    if files_data is None:
-        if not uploaded_files: return []
-        files_data = prepare_file_for_ai(uploaded_files)
-    if not files_data: return []
-    
-    if bilingual:
-        rule_1 = """1. ĐỊNH DẠNG SONG NGỮ VIỆT - ANH BẮT BUỘC: 
-       - TÊN CHỈ TIÊU (ten_chi_tieu): Phải trình bày dưới dạng song ngữ "Tiếng Việt / Tiếng Anh" (Ví dụ: "Định lượng / Assay", "Tính chất / Appearance", "Tro sulfat / Sulfated ash", "Kim loại nặng / Heavy metals", "Mất khối lượng do làm khô / Loss on drying", "Giới hạn acid - kiềm / Acidity or alkalinity").
-       - GIỚI HẠN/YÊU CẦU (gioi_han): Phải trình bày dưới dạng song ngữ "Tiếng Việt / Tiếng Anh" (Ví dụ: "Không quá 0,1% / Not more than 0.1%", "Đạt yêu cầu / Passes test", "Bột kết tinh trắng hoặc tinh thể không màu / White crystalline powder or colorless crystals")."""
-    else:
-        rule_1 = """1. DỊCH VÀ TRÌNH BÀY 100% TIẾNG VIỆT THUẦN TÚY (BẮT BUỘC): 
-       - TÊN CHỈ TIÊU (ten_chi_tieu): Dịch 100% sang Tiếng Việt chuẩn dược lý (Ví dụ: "Tính chất" hoặc "Cảm quan", "Định lượng", "Mất khối lượng do làm khô", "Tro sulfat", "Giới hạn acid - kiềm", "Độ tan", "Định tính", "Tạp chất liên quan"). TUYỆT ĐỐI KHÔNG KÈM TIẾNG ANH, KHÔNG DÙNG DẤU GẠCH CHÉO '/'.
-       - GIỚI HẠN/YÊU CẦU (gioi_han): Trình bày 100% bằng Tiếng Việt (Ví dụ: "Không quá 0,1%", "Đạt yêu cầu phản ứng", "Bột kết tinh màu trắng hoặc hơi ánh vàng"). TUYỆT ĐỐI KHÔNG KÈM BẢN DỊCH TIẾNG ANH."""
-       
-    if bilingual:
-        json_example_bilingual = (
-            '    [\n'
-            '      {"ten_chi_tieu": "Tính chất / Appearance", "gioi_han": "Bột kết tinh trắng / White crystalline powder"},\n'
-            '      {"ten_chi_tieu": "Định tính / Identification", "gioi_han": "Nhóm I: Phép thử A, D. Nhóm II: Phép thử B, C, D.\\n- A: Phổ hồng ngoại phù hợp chất chuẩn / Matches CRS\\n- B: Phù hợp TLC / Complies with TLC"},\n'
-            '      {"ten_chi_tieu": "Định lượng / Assay", "gioi_han": "99,0% đến 101,0% (tính trên chế phẩm khan) / 99.0% to 101.0% (dried substance)"},\n'
-            '      ...\n'
-            '    ]'
-        )
-    else:
-        json_example_bilingual = (
-            '    [\n'
-            '      {"ten_chi_tieu": "Cảm quan", "gioi_han": "Bột kết tinh màu trắng hoặc hơi ánh vàng"},\n'
-            '      {"ten_chi_tieu": "Định tính", "gioi_han": "Nhóm I: Phép thử A, D. Nhóm II: Phép thử B, C, D.\\n- A: Phổ hấp thụ hồng ngoại phù hợp với chất chuẩn\\n- B: Đáp ứng phép thử sắc ký lớp mỏng (TLC)"},\n'
-            '      {"ten_chi_tieu": "Định lượng", "gioi_han": "99,0% đến 101,0% (tính trên chế phẩm đã làm khô)"},\n'
-            '      ...\n'
-            '    ]'
-        )
-    # ── [A2] Ví dụ âm tính: Những gì KHÔNG phải chỉ tiêu ──
-    NEGATIVE_EXAMPLES = """
-    ══════════════════════════════════════════════════════
-    CẢNH BÁO: NHỮNG GÌ TUYỆT ĐỐI KHÔNG PHẢI CHỈ TIÊU
-    ══════════════════════════════════════════════════════
-    TUYỆT ĐỐI KHÔNG đưa vào danh sách kết quả các thông tin sau:
-      ✗ Tên thuốc/hoạt chất (VD: "Paracetamol", "Amoxicillin", "Dexamethasone")
-      ✗ Tên nhà sản xuất, số lô, ngày sản xuất, ngày hết hạn (Exp. Date, Mfg. Date)
-      ✗ Tiêu đề cột bảng (VD: "Test Items", "Specifications", "Results", "Parameters")
-      ✗ Mã dược điển / số chuyên luận chung (VD: "2.2.1", "USP <921>", "EP 2.9.1")
-      ✗ "System Suitability" (Tính thích hợp hệ thống) — đây chỉ là điều kiện kỹ thuật, không phải chỉ tiêu độc lập
-      ✗ Tiêu đề "Definition" hoặc "Content" đầu bài KHÔNG tạo thành chỉ tiêu riêng, mà phải lấy giá trị hàm lượng trong "Definition" để gán làm giới hạn cho chỉ tiêu "Định lượng / Assay".
-      ✗ Tên dung môi, thuốc thử (VD: "Acetonitrile", "Methanol", "HCl 0.1N")
-      ✗ Thông tin bao bì, lưu trữ (VD: "Store below 25°C", "Keep in dry place")
-    """
-
-    # ── Quy tắc bổ sung đặc thù theo loại tài liệu ──
-    is_coa = source_label.upper() in ("COA", "COA/MOA", "MOA")
-    is_pharmacopoeia = any(kw in source_label for kw in ("Dược điển", "Pharmacopoeia", "BP", "EP", "USP", "JP", "CP", "DĐVN"))
-
-    if is_coa:
-        source_specific_rules = """
-    ══════════════════════════════════════════════════════
-    QUY TẮC BÓC TÁCH COA (CERTIFICATE OF ANALYSIS)
-    ══════════════════════════════════════════════════════
-    - COA thường là bảng gồm 3 cột chính: "Items/Test" (Chỉ tiêu) | "Specifications" (Tiêu chuẩn/Giới hạn) | "Results" (Kết quả).
-    - Bạn PHẢI lấy giá trị trong cột "Specifications" (hoặc "Standard") để đưa vào trường "gioi_han".
-    - TUYỆT ĐỐI KHÔNG lấy giá trị trong cột "Results" đưa vào "gioi_han" (Ví dụ: Results là "99.8%" hay "Conforms" là KẾT QUẢ THỰC TẾ CỦA LÔ, còn Specification là "98.0%–102.0%" hay "White crystalline powder" mới là GIỚI HẠN CHUẨN).
-    """
-    elif is_pharmacopoeia:
-        lbl_assay = "Định lượng / Assay" if bilingual else "Định lượng"
-        lbl_ident = "Định tính / Identification" if bilingual else "Định tính"
-        lbl_char = "Tính chất / Appearance" if bilingual else "Cảm quan"
-        lbl_sol = "Độ tan / Solubility" if bilingual else "Độ tan"
-        
-        source_specific_rules = f"""
-    ══════════════════════════════════════════════════════
-    QUY TẮC BÓC TÁCH DƯỢC ĐIỂN (PHARMACOPOEIA)
-    ══════════════════════════════════════════════════════
-    PHÂN BIỆT RÕ 2 MỤC ĐỊNH LƯỢNG KHÁC NHAU:
-    1. Phép thử ĐỊNH LƯỢNG HOẠT CHẤT CHÍNH (Procedure 1):
-       - Trong mục "ASSAY", nếu có "Procedure 1: Content of [Tên chất]" (VD: "Procedure 1: Content of Potassium Sorbate" kèm Acceptance criteria: "98.0%–102.0% on the dried basis"), đây chính là phép thử ĐỊNH LƯỢNG HOẠT CHẤT CHÍNH.
-       - PHẢI trích xuất thành chỉ tiêu "{lbl_assay}" với giới hạn lấy từ DEFINITION hoặc Acceptance criteria của Procedure 1 (VD: "98,0% đến 102,0% (tính trên chế phẩm đã làm khô)"{' / 98.0% to 102.0% on the dried basis' if bilingual else ''}).
-    
-    2. Các phép thử ĐỊNH LƯỢNG THÀNH PHẦN / ION PHỤ (Procedure 2, Procedure 3...):
-       - Nếu có "Procedure 2: Content of Potassium" (hoặc Content of [Kim loại/Ion]), đây là phép thử định lượng ion/thành phần độc lập.
-       - PHẢI trích xuất thành CHỈ TIÊU RIÊNG BIỆT: "Hàm lượng [Ion]{' / Content of [Ion]' if bilingual else ''}" (VD: "Hàm lượng Kali{' / Content of Potassium' if bilingual else ''}" với giới hạn "24,5% đến 27,6% (tính trên chế phẩm đã làm khô)"{' / 24.5%–27.6% on the dried basis' if bilingual else ''}).
-
-    QUY TẮC BẮT BUỘC CHO ĐỊNH TÍNH (IDENTIFICATION):
-    - BẮT BUỘC GỘP TOÀN BỘ PHẦN ĐỊNH TÍNH (bao gồm Quy định nhóm định tính: First identification / Second identification và tất cả các phép thử con A, B, C, D...) THÀNH DUY NHẤT 1 CHỈ TIÊU: "{lbl_ident}".
-    - TUYỆT ĐỐI KHÔNG tách thành nhiều dòng chỉ tiêu Định tính A, B, C, D riêng lẻ hay dòng Quy định nhóm riêng lẻ.
-    - Cấu trúc "gioi_han" của chỉ tiêu Định tính duy nhất này:
-      + Đặt quy định nhóm thử ở đầu (nếu có, VD: "Nhóm I: Phép thử A, D. Nhóm II: Phép thử B, C, D.")
-      + Liệt kê cụ thể từng phép thử A, B, C, D bên dưới:
-        - A: Phổ hấp thụ hồng ngoại phù hợp với chất chuẩn CRS{' / Infrared absorption matches CRS' if bilingual else ''}
-        - B: Đáp ứng phép thử định tính các phenothiazin bằng sắc ký lớp mỏng (TLC){' / Complies with TLC test' if bilingual else ''}
-        - C: Dung dịch tạo tủa rồi tan nhanh tạo dung dịch màu đỏ{' / Precipitate dissolves to give red solution' if bilingual else ''}
-        - D: Cho phản ứng (a) của clorid{' / Gives reaction (a) of chlorides' if bilingual else ''}
-      (Nếu có phép thử dạng tham chiếu "D. Water (see Tests)", ghi "- D: Đáp ứng phép thử Hàm lượng nước (xem mục nước)").
-
-    CẤU TRÚC TRÍCH XUẤT TỪNG MỤC:
-    - "CHARACTERS" hoặc "Appearance" → chỉ tiêu "{lbl_char}"
-    - "Solubility" → chỉ tiêu "{lbl_sol}"
-    - "IDENTIFICATION" → DUY NHẤT 1 CHỈ TIÊU "{lbl_ident}" gộp toàn bộ nhóm thử và A, B, C, D
-    - Mỗi tiểu mục trong "TESTS" → một chỉ tiêu riêng, lấy giới hạn ("Maximum X", "Not more than X"...)
-    - Giới hạn nằm ngay đầu mục (dòng đầu tiên sau tên test), dạng: "Maximum 20 µS·cm⁻¹", "Not more than 0.2 per cent"
-    """
-
-    system_prompt = f"""Bạn là Chuyên gia QA/QC Dược phẩm. 
-    Nhiệm vụ: Hãy trích xuất TẤT CẢ các chỉ tiêu kiểm nghiệm từ tài liệu {source_label} này theo format JSON.
-
-    {rule_1}
-
-    ══════════════════════════════════════════════════════
-    QUY TẮC BÓC TÁCH DỮ LIỆU
-    ══════════════════════════════════════════════════════
-    - Chỉ trích xuất thông tin CÓ SẴN trong tài liệu.
-    - Trình bày kết quả dưới dạng JSON Array: [{{"ten_chi_tieu": "...", "gioi_han": "..."}}, ...]
-    {source_specific_rules}
-    {NEGATIVE_EXAMPLES}
-
-    {f"BẠN ĐANG LÀM VIỆC VỚI: {monograph_name}" if monograph_name else ""}
-
-    KẾT QUẢ ĐẦU RA (JSON format):
-    {json_example_bilingual}
-    """
-    
-    try:
-        response = call_ai_engine(system_prompt, f"Quét chỉ tiêu từ {source_label}.", provider, model, google_keys, openai_keys, is_json=True, temperature=0.0, files=files_data)
-        if not response: return []
-        parsed = safe_json_loads(response, expected_type="list")
-        if not isinstance(parsed, list): return []
-        
-        # Nếu người dùng chọn đơn ngữ (bilingual=False), lọc sạch các phần Anh ngữ bị AI "lỡ tay" thêm vào
-        if not bilingual:
-            for item in parsed:
-                if isinstance(item, dict):
-                    item["ten_chi_tieu"] = clean_bilingual_slashes_to_vietnamese(item.get("ten_chi_tieu", ""))
-                    item["gioi_han"] = clean_bilingual_slashes_to_vietnamese(item.get("gioi_han", ""))
-        
-        return parsed
-    except Exception as e:
-        print(f"Lỗi tcnl_scan_criteria_and_limits: {str(e)}")
-        return []
-
 def node_phase_2_deep_extract_v2(source_files_dict, extra_files_data, criteria_config, dictionary_rules, provider, model, google_keys, openai_keys, bilingual=True, chunk_size=5, max_workers=None):
     """
     Kiến trúc tối ưu tốc độ v2: Bóc tách song song theo từng nguồn tài liệu riêng biệt kết hợp chia nhỏ (chunk) chỉ tiêu.
@@ -2968,7 +2945,13 @@ def _validate_scanned_criteria(items):
         # ──────────────────────────────────────────────────────────────
         is_ph_name = norm_name.strip() in {"ph", "ph dung dich", "ph solution"} or norm_name.startswith("ph ")
         if is_ph_name and limit:
-            ph_numbers = re.findall(r'(\d+(?:[.,]\d+)?)', limit)
+            # Loại bỏ các con số đi kèm đơn vị đo lường (%, °C, oC, C, °F, g/L, mg/mL, N, M, mm, nm, mL, phút, min, giờ, h, µS...)
+            limit_for_ph = re.sub(
+                r'\d+(?:[.,]\d+)?\s*(?:(?i:°\s*[cf]|o\s*c|%|mg/ml|g/ml|g/l|µs|ml|mm|nm|phút|min|giờ)|(?:C|N|M|g|h)(?![A-Za-zÀ-ỹ0-9/]))',
+                ' ',
+                limit,
+            )
+            ph_numbers = re.findall(r'(\d+(?:[.,]\d+)?)', limit_for_ph)
             if ph_numbers:
                 ph_vals = [float(p.replace(',', '.')) for p in ph_numbers]
                 if any(v > 14.0 for v in ph_vals):
@@ -2988,7 +2971,14 @@ def _validate_scanned_criteria(items):
             "assay" in norm_name.split()
             or "dinh luong" in norm_name
         ) and not any(w in norm_name.split() for w in WATER_EXCLUSION)
-        if is_assay_name and limit:
+        has_potency_unit = bool(
+            limit and re.search(
+                r'\b(IU|UI|USP\s*U|U/mg|IU/mg|IU/g|UI/mg|mg/g|mcg/mg|µg/mg|mg/mL|mg/ml|mg/tablet|mg/capsule)\b',
+                limit,
+                re.IGNORECASE,
+            )
+        )
+        if is_assay_name and limit and not has_potency_unit:
             # Tìm số % trong giới hạn
             pct_numbers = re.findall(r'(\d+(?:[.,]\d+)?)\s*%', limit)
             if pct_numbers:
@@ -3051,7 +3041,7 @@ def _validate_scanned_criteria(items):
 # =====================================================================
 # TCNL MỚI: QUÉT CHỈ TIÊU + GIỚI HẠN TỪ TỪNG NGUỒN TÀI LIỆU
 # =====================================================================
-def tcnl_scan_criteria_and_limits(uploaded_files, source_label, provider, model, google_keys, openai_keys, bilingual=True, files_data=None, monograph_name=None):
+def tcnl_scan_criteria_and_limits(uploaded_files, source_label, provider, model, google_keys, openai_keys, bilingual=True, files_data=None, monograph_name=None, enable_second_pass_audit: bool = False):
     """Quét 1 rổ tài liệu (VD: Dược điển, COA, MOA, TCCS),
     trả về danh sách [{ten_chi_tieu, gioi_han}].
     
@@ -3075,7 +3065,7 @@ def tcnl_scan_criteria_and_limits(uploaded_files, source_label, provider, model,
         json_example_bilingual = (
             '    [\n'
             '      {"ten_chi_tieu": "Tính chất / Appearance", "gioi_han": "Bột kết tinh trắng / White crystalline powder"},\n'
-            '      {"ten_chi_tieu": "Định tính A / Identification A", "gioi_han": "Đạt / Passes test"},\n'
+            '      {"ten_chi_tieu": "Định tính / Identification", "gioi_han": "Nhóm I: Phép thử A, D. Nhóm II: Phép thử B, C, D.\\n- A: Phổ hồng ngoại phù hợp chất chuẩn / Infrared absorption matches CRS\\n- B: Đáp ứng phép thử TLC / Complies with TLC test"},\n'
             '      {"ten_chi_tieu": "Định lượng / Assay", "gioi_han": "99,0% đến 100,5% (khan) / 99.0-100.5% (dried)"},\n'
             '      ...\n'
             '    ]'
@@ -3084,7 +3074,7 @@ def tcnl_scan_criteria_and_limits(uploaded_files, source_label, provider, model,
         json_example_bilingual = (
             '    [\n'
             '      {"ten_chi_tieu": "Tính chất", "gioi_han": "Bột kết tinh trắng hoặc tinh thể không màu"},\n'
-            '      {"ten_chi_tieu": "Định tính A", "gioi_han": "Đạt yêu cầu phản ứng"},\n'
+            '      {"ten_chi_tieu": "Định tính", "gioi_han": "Nhóm I: Phép thử A, D. Nhóm II: Phép thử B, C, D.\\n- A: Phổ hấp thụ hồng ngoại phù hợp với chất chuẩn\\n- B: Đáp ứng phép thử sắc ký lớp mỏng (TLC)"},\n'
             '      {"ten_chi_tieu": "Định lượng", "gioi_han": "99,0% đến 100,5% (tính trên chế phẩm khan)"},\n'
             '      ...\n'
             '    ]'
@@ -3230,7 +3220,7 @@ Vi du output:
     3. KHÔNG bóc tách phương pháp/cách làm ở bước này — chỉ lấy TÊN CHỈ TIÊU + GIỚI HẠN/YÊU CẦU.
     4. TUYỆT ĐỐI KHÔNG BỎ SÓT: Quét toàn bộ tài liệu từ đầu đến cuối để nhặt hết tất cả các chỉ tiêu kiểm nghiệm.
        - Đặc biệt lưu ý các chỉ tiêu dưới mục "Tests" (hoặc "Phép thử") như: Barium (Bari), Iron (Sắt), Aluminium (Nhôm), Zinc (Kẽm), Lead (Chì), Arsenic (Asen), Heavy metals (Kim loại nặng), Ammonium (Amoni), Chlorides (Clorid), Sulfates (Sulfat), Nitrites, Phosphates, Fluorides...
-       - Tách riêng biệt từng phép Định tính thành các dòng độc lập (ví dụ: "Định tính A", "Định tính B", "Định tính C"...).
+       - BẮT BUỘC GỘP TOÀN BỘ phần Định tính (bao gồm Quy định nhóm định tính I/II và tất cả các phép thử con A, B, C, D...) thành DUY NHẤT 1 chỉ tiêu ("Định tính / Identification" hoặc "Định tính"), liệt kê chi tiết A, B, C, D bên trong trường "gioi_han" — TUYỆT ĐỐI KHÔNG tách thành các dòng độc lập.
        - Tách riêng biệt từng ion nếu chúng là các phép thử khác nhau (ví dụ: tách riêng "Giới hạn Bromide" và "Giới hạn Iodide").
        - ĐỐI VỚI CHỈ TIÊU VI SINH / GIỚI HẠN NHIỄM KHUẨN (Microbial Limits / Microbiological purity): Đây là 1 chỉ tiêu duy nhất. TUYỆT ĐỐI KHÔNG ĐƯỢC tách thành nhiều chỉ tiêu nhỏ (như không được tách riêng 'Tổng số vi khuẩn hiếu khí', 'Tổng số nấm men nấm mốc', hay 'Vi khuẩn sinh bào tử' thành các chỉ tiêu riêng). Phải gộp chung tất cả các yêu cầu giới hạn vi sinh đó vào làm một chỉ tiêu duy nhất tên là 'Giới hạn nhiễm khuẩn / Microbial limits' (hoặc 'Giới hạn vi sinh / Microbiological purity'), với cột giới hạn chứa toàn bộ các yêu cầu vi sinh đó dưới dạng danh sách xuống dòng.
     5. TUYỆT ĐỐI KHÔNG thêm từ "Dịch:", "(Dịch: ...)" hay bất kỳ chú thích dịch thuật nào khác vào nội dung kết quả. Hãy dịch tự nhiên và trả về trực tiếp.
@@ -3277,13 +3267,10 @@ Vi du output:
             if isinstance(item, dict):
                 item["ten_chi_tieu"] = clean_translation_prefix(item.get("ten_chi_tieu", "")).strip()
                 item["gioi_han"] = clean_translation_prefix(item.get("gioi_han", "")).strip()
-        
-        # ── Tầng validation ngữ nghĩa: phát hiện và sửa lỗi logic ──
-        scanned_list = _validate_scanned_criteria(scanned_list)
 
         # ── Tầng KIỂM TOÁN TỰ ĐỘNG BẰNG AI (AI Smart Self-Audit Pass) ──
-        # Tự động rà soát lại tài liệu gốc để phát hiện và phục hồi các chỉ tiêu bị bỏ sót
-        if len(scanned_list) > 0 and files_data:
+        # Tự động rà soát lại tài liệu gốc khi bật enable_second_pass_audit hoặc kết quả quét ít bất thường (0 < len < 3)
+        if files_data and (enable_second_pass_audit or (0 < len(scanned_list) < 3)):
             try:
                 scanned_names_preview = [it.get("ten_chi_tieu", "") for it in scanned_list]
                 audit_system_prompt = f"""Bạn là Chuyên gia Kiểm toán QC Dược phẩm (Senior QC/QA Auditor).
@@ -3334,6 +3321,9 @@ KẾT QUẢ: Trả về DUY NHẤT một JSON Array chứa các chỉ tiêu BỔ
                             print(f"🔍 [AI Self-Audit] Đã phát hiện và tự động bổ sung {added_count} chỉ tiêu bị bỏ sót từ {source_label}!")
             except Exception as e_aud:
                 print(f"⚠️ Lưu ý kiểm toán bổ sung ({source_label}): {str(e_aud)}")
+
+        # ── Tầng validation ngữ nghĩa: chạy SAU AI Self-Audit để kiểm tra cả chỉ tiêu mới phục hồi ──
+        scanned_list = _validate_scanned_criteria(scanned_list)
 
         return scanned_list
     except Exception as e:
@@ -3466,13 +3456,147 @@ Hãy hợp nhất và đối chiếu ma trận ngữ nghĩa thành JSON Array th
         # ── TẦNG KIỂM TOÁN ĐỐI CHIẾU CHÉO (Cross-Document Reconciliation Audit) ──
         # Đảm bảo 100% các chỉ tiêu trong source_results_dict đều phải có mặt trong kết quả cuối
         if source_results_dict and isinstance(reconciled_list, list):
-            reconciled_tokens = set()
-            for r_it in reconciled_list:
-                r_name = str(r_it.get("ten_chi_tieu", "")).lower()
-                reconciled_tokens.add(r_name)
-                for w in r_name.replace("/", " ").replace("-", " ").replace("(", " ").replace(")", " ").split():
-                    if len(w) >= 3:
-                        reconciled_tokens.add(w)
+            try:
+                _, _rec_criteria_master, _ = get_dynamic_method_instructions()
+            except Exception:
+                _rec_criteria_master = {}
+
+            _ION_GROUP_MAP = {
+                "kali": "K", "potassium": "K",
+                "natri": "Na", "sodium": "Na",
+                "sat": "Fe", "iron": "Fe",
+                "nhom": "Al", "aluminium": "Al", "aluminum": "Al",
+                "calci": "Ca", "calcium": "Ca",
+                "magnesi": "Mg", "magnesium": "Mg",
+                "kem": "Zn", "zinc": "Zn",
+                "chi": "Pb", "lead": "Pb",
+                "arsenic": "As", "arsen": "As",
+                "barium": "Ba", "bari": "Ba",
+                "clorid": "Cl", "clorua": "Cl", "chloride": "Cl", "chlorides": "Cl",
+                "sulfat": "SO4", "sulfate": "SO4", "sulfates": "SO4",
+                "bromid": "Br", "bromide": "Br", "bromides": "Br",
+                "iodid": "I", "iodide": "I", "iodides": "I",
+                "nitrit": "NO2", "nitrite": "NO2", "nitrites": "NO2",
+                "phosphat": "PO4", "phosphate": "PO4", "phosphates": "PO4",
+                "amoni": "NH4", "ammonium": "NH4",
+                "ferrocyanide": "FeCN",
+            }
+            _SUBTEST_RE = re.compile(
+                r'\b(?:tap|impurity|phep\s*thu|test|procedure)\s*([a-z0-9]+)\b',
+                re.IGNORECASE,
+            )
+
+            def _rec_norm(txt):
+                if not txt:
+                    return ""
+                s = str(txt).replace('đ', 'd').replace('Đ', 'd')
+                nfkd = unicodedata.normalize('NFKD', s.lower())
+                cleaned = "".join(c for c in nfkd if not unicodedata.combining(c))
+                cleaned = re.sub(r'\(\s*[\d.]+\s*\)', ' ', cleaned)
+                return re.sub(r'[^a-z0-9\s]', ' ', cleaned).strip()
+
+            def _rec_segments(raw_name):
+                segs = []
+                full = _rec_norm(raw_name)
+                if full:
+                    segs.append(full)
+                for part in str(raw_name or "").split("/"):
+                    p = _rec_norm(part)
+                    if p and p not in segs:
+                        segs.append(p)
+                return segs
+
+            def _extract_ions(segs):
+                ions = set()
+                for seg in segs:
+                    for w in seg.split():
+                        if w in _ION_GROUP_MAP:
+                            ions.add(_ION_GROUP_MAP[w])
+                return ions
+
+            def _extract_subtests(segs):
+                subs = set()
+                for seg in segs:
+                    for m in _SUBTEST_RE.finditer(seg):
+                        subs.add(m.group(1).lower())
+                return subs
+
+            def _classify_role(segs):
+                joined = " ".join(segs)
+                words = set(joined.split())
+                if any(kw in joined for kw in ("nuoc", "water", "moisture", "ham am")):
+                    return "water"
+                if any(kw in joined for kw in ("tap chat", "related substances", "impurities", "impurity")):
+                    return "impurity"
+                if any(kw in joined for kw in ("mat khoi luong", "loss on drying", "loss on ignition", "tro sulfat", "sulfated ash", "residue on ignition", "can sau nung")):
+                    return "lod_ash"
+                if ("dinh luong" in joined or "assay" in words) and not _extract_ions(segs):
+                    return "assay"
+                return "other"
+
+            def _resolve_master_ids(raw_name, segs):
+                ids = set()
+                if not _rec_criteria_master:
+                    return ids
+                for cand in [raw_name] + [p.strip() for p in str(raw_name or "").split("/")]:
+                    if not cand:
+                        continue
+                    mid = match_criteria_id_by_name(cand, _rec_criteria_master)
+                    if mid:
+                        if mid == "dinh_luong_hplc":
+                            mid = "dinh_luong"
+                        ids.add(mid)
+                return ids
+
+            def _build_entry_sig(raw_name):
+                segs = _rec_segments(raw_name)
+                return {
+                    "segs": segs,
+                    "ions": _extract_ions(segs),
+                    "subs": _extract_subtests(segs),
+                    "role": _classify_role(segs),
+                    "mids": _resolve_master_ids(raw_name, segs),
+                }
+
+            def _has_conflict(sig_a, sig_b):
+                if sig_a["ions"] != sig_b["ions"]:
+                    return True
+                if sig_a["subs"] and sig_b["subs"] and sig_a["subs"] != sig_b["subs"]:
+                    return True
+                if sig_a["role"] != "other" and sig_b["role"] != "other" and sig_a["role"] != sig_b["role"]:
+                    return True
+                return False
+
+            def _entries_match(sig_a, sig_b):
+                if _has_conflict(sig_a, sig_b):
+                    return False
+                if set(sig_a["segs"]) & set(sig_b["segs"]):
+                    return True
+                if sig_a["mids"] and sig_b["mids"] and (sig_a["mids"] & sig_b["mids"]):
+                    return True
+                for sa in sig_a["segs"]:
+                    if len(sa) < 4:
+                        continue
+                    for sb in sig_b["segs"]:
+                        if len(sb) < 4:
+                            continue
+                        if SequenceMatcher(None, sa, sb).ratio() >= 0.86:
+                            return True
+                return False
+
+            reconciled_sigs = [_build_entry_sig(r_it.get("ten_chi_tieu", "")) for r_it in reconciled_list]
+            _APPEARANCE_KEYS = {"cam quan", "tinh chat", "appearance", "characters", "description"}
+            _APPEARANCE_SUBS = {"trang thai", "mau sac", "mau", "mui", "appearance", "color", "colour", "state", "odour", "cam quan", "tinh chat", "mo ta", "characters"}
+            _IDENT_KEYS = {"dinh tinh", "identification"}
+
+            has_reconciled_appearance = any(
+                any(ak in seg for seg in rsig["segs"] for ak in _APPEARANCE_KEYS)
+                for rsig in reconciled_sigs
+            )
+            has_reconciled_ident = any(
+                any(ik in seg for seg in rsig["segs"] for ik in _IDENT_KEYS)
+                for rsig in reconciled_sigs
+            )
 
             for src_lbl, src_items in source_results_dict.items():
                 if not isinstance(src_items, list):
@@ -3482,25 +3606,21 @@ Hãy hợp nhất và đối chiếu ma trận ngữ nghĩa thành JSON Array th
                     s_limit = s_it.get("gioi_han", "").strip()
                     if not s_name:
                         continue
-                    
-                    s_name_clean = s_name.split("/")[0].strip().lower()
-                    
-                    # 1. Bỏ qua các đặc tính Cảm quan (Trạng thái, Màu sắc, Mùi, Appearance, Color, State, Characters) nếu Cảm quan/Tính chất đã có
-                    if any(cq_w in s_name_clean for cq_w in ["trạng thái", "màu sắc", "màu", "mùi", "appearance", "color", "colour", "state", "odour", "cảm quan", "tính chất", "mô tả", "characters"]):
-                        if any(cq_t in tok for tok in reconciled_tokens for cq_t in ["cảm quan", "tính chất", "appearance", "characters", "description"]):
+
+                    s_sig = _build_entry_sig(s_name)
+                    s_seg0 = s_sig["segs"][0] if s_sig["segs"] else _rec_norm(s_name)
+
+                    # 1. Bỏ qua các đặc tính Cảm quan nếu Cảm quan/Tính chất đã có
+                    if has_reconciled_appearance and any(cw in seg for seg in s_sig["segs"] for cw in _APPEARANCE_SUBS):
+                        if not s_sig["ions"] and s_sig["role"] == "other" and not any(sol in seg for seg in s_sig["segs"] for sol in ("dung dich", "solution")):
                             continue
 
                     # 2. Bỏ qua các phép thử định tính con (vì đã được gộp vào Định tính chung)
-                    if any(dt_w in s_name_clean for dt_w in ["định tính", "identification", "dinh tinh"]):
-                        if any("định tính" in tok or "identification" in tok for tok in reconciled_tokens):
-                            continue
+                    if has_reconciled_ident and any(dw in seg for seg in s_sig["segs"] for dw in _IDENT_KEYS):
+                        continue
 
                     # Kiểm tra xem chỉ tiêu này đã được biểu diễn trong reconciled_list chưa
-                    is_present = False
-                    for tok in reconciled_tokens:
-                        if s_name_clean in tok or (len(s_name_clean) >= 4 and tok in s_name_clean):
-                            is_present = True
-                            break
+                    is_present = any(_entries_match(s_sig, r_sig) for r_sig in reconciled_sigs)
 
                     if not is_present:
                         # Tự động phục hồi chỉ tiêu bị bỏ sót
@@ -3513,7 +3633,7 @@ Hãy hợp nhất và đối chiếu ma trận ngữ nghĩa thành JSON Array th
                             "status_code": "coa_only" if src_lbl == "COA" else "dd_only"
                         }
                         reconciled_list.append(recovered_item)
-                        reconciled_tokens.add(s_name_clean)
+                        reconciled_sigs.append(s_sig)
                         print(f"🔍 [Reconciliation Audit] Đã phục hồi chỉ tiêu '{s_name}' từ nguồn '{src_lbl}'!")
 
         return reconciled_list

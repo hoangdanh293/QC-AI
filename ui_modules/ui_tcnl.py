@@ -991,6 +991,8 @@ def sync_comparison_editor_callback():
         if 0 <= idx < len(df):
             rid = str(df.at[idx, "_row_id"])
             for col, val in changes.items():
+                if col == "✅ Chốt":
+                    val = bool(val)
                 df.at[idx, col] = val
                 if col == "Giới hạn chốt":
                     st.session_state[f"txt_crit_final_{rid}"] = "" if val is None else str(val)
@@ -1010,7 +1012,8 @@ def sync_comparison_editor_callback():
     # 3. Apply adds
     for row in added_rows:
         if not df.empty:
-            next_stt = int(df["STT"].max()) + 1
+            max_stt = pd.to_numeric(df["STT"], errors="coerce").max()
+            next_stt = (int(max_stt) if pd.notna(max_stt) else len(df)) + 1
         else:
             next_stt = 1
 
@@ -1444,7 +1447,8 @@ KẾT QUẢ: Trả về JSON Array:
                 num_rows="dynamic",
                 hide_index=True,
                 use_container_width=True,
-                key=f"tcnl_comparison_editor_{editor_ver}"
+                key=f"tcnl_comparison_editor_{editor_ver}",
+                on_change=sync_comparison_editor_callback,
             )
         
         # ── 4. BỘ XEM & SOI TÀI LIỆU SONG SONG (Side-by-Side Dual Document & Snippet Inspector) ──

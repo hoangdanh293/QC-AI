@@ -4,6 +4,7 @@ import os
 import time
 from core.ai_handler import translate_text_to_bilingual
 from core.key_manager import load_model_config
+from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 import streamlit.components.v1 as components
 
 _parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -61,17 +62,35 @@ def save_add_sop_callback():
     else:
         st.session_state["add_sop_success"] = f"✅ Đã lưu mới thành công SOP '{ten_moi}' vào Thư viện!"
 
-SOP_LIB_FILE = "sop_reference_library.json"
+SOP_LIB_FILE = resolve_repo_path("sop_reference_library.json")
+
+
+def _safe_st_error(msg: str):
+    try:
+        st.error(msg)
+    except Exception:
+        pass
+
 
 def load_sop_lib():
-    if os.path.exists(SOP_LIB_FILE):
-        with open(SOP_LIB_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    return {}
+    target = resolve_repo_path(SOP_LIB_FILE)
+    data, meta = safe_read_json(
+        target,
+        default_factory=dict,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+    )
+    if not meta["ok"]:
+        _safe_st_error(
+            f"❌ Không thể đọc thư viện SOP ({os.path.basename(target)}): {meta['error']}. "
+            "Dữ liệu gốc được giữ nguyên (không ghi đè)."
+        )
+        return {}
+    return data
+
 
 def save_sop_lib(data):
-    with open(SOP_LIB_FILE, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
+    atomic_write_json(resolve_repo_path(SOP_LIB_FILE), data, indent=4)
 
 def update_item_keep_order(old_key, new_key, new_val, lib_data):
     new_dict = {}

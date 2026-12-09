@@ -98,6 +98,8 @@
 
     <script>
         let images = [];
+        let lastSentHeight = 0;
+        let heightTimer = null;
 
         function sendToStreamlit(type, data) {
             window.parent.postMessage({ isStreamlitMessage: true, type: type, ...data }, "*");
@@ -126,7 +128,6 @@
         function reset() {
             images = [];
             renderGallery();
-            sendValue(null);
             updateHeight();
         }
 
@@ -212,15 +213,22 @@
             }
         });
 
-        // Focus the paste box on mount so pasting works immediately when clicking the iframe area
-        window.addEventListener("load", () => {
+        // Focus paste box on explicit click only (avoid stealing page focus on load/tab render)
+        pasteBox.addEventListener("click", () => {
             pasteBox.focus();
         });
 
         function updateHeight() {
-            setTimeout(() => {
+            if (heightTimer) {
+                clearTimeout(heightTimer);
+            }
+            heightTimer = setTimeout(() => {
                 const h = document.body.scrollHeight;
-                setFrameHeight(Math.max(h + 10, 80));
+                const targetH = Math.max(h + 10, 80);
+                if (Math.abs(targetH - lastSentHeight) >= 2) {
+                    lastSentHeight = targetH;
+                    setFrameHeight(targetH);
+                }
             }, 50);
         }
 

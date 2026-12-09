@@ -1,4 +1,30 @@
 {
+    "dinh_luong": {
+        "ten_hien_thi": "Định lượng",
+        "tu_dien_dich": "\"Assay\" BẮT BUỘC dịch là \"Định lượng\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Định lượng.",
+        "phuong_phap_ap_dung": [
+            "dinh_luong_hplc",
+            "dinh_luong_chuan_do",
+            "uv_vis",
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [
+            {
+                "van_ban_goc": "ASSAY\nDissolve 60.0 mg in water R, add 5 mL of dilute nitric acid R\nand dilute to 50 mL with water R. Titrate with 0.1 M silver\nnitrate, determining the end-point potentiometrically (2.2.20).\n1 mL of 0.1 M silver nitrate is equivalent to 7.45 mg of KCl.",
+                "ket_qua_mong_muon": "ĐỊNH LƯỢNG / ASSAY\nHòa tan 60,0 mg trong nước R, thêm 5 mL acid nitric loãng R và pha loãng thành 50 mL bằng nước R. / Dissolve 60.0 mg in water R, add 5 mL of dilute nitric acid R and dilute to 50 mL with water R.\nChuẩn độ bằng bạc nitrate 0,1 M, xác định điểm kết thúc bằng phương pháp đo điện thế (2.2.20). / Titrate with 0.1 M silver nitrate, determining the end-point potentiometrically (2.2.20).\nMỗi 1 mL bạc nitrate 0,1 M tương đương với 7,45 mg KCl. / 1 mL of 0.1 M silver nitrate is equivalent to 7.45 mg of KCl."
+            }
+        ],
+        "bang_di_kem": "bang_dinh_luong"
+    },
     "dinh_luong_hplc": {
         "ten_hien_thi": "Định lượng bằng HPLC",
         "tu_dien_dich": "\"Assay\" BẮT BUỘC dịch là \"Định lượng\"",
@@ -6,7 +32,9 @@
         "phuong_phap_ap_dung": [
             "dinh_luong_hplc"
         ],
-        "bang_di_kem": "bang_dinh_luong_hplc"
+        "bang_di_kem": "bang_dinh_luong_hplc",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "cam_quan": {
         "ten_hien_thi": "Cảm quan",
@@ -47,7 +75,7 @@
         },
         "vi_du_mau": [
             {
-                "van_ban_goc": "Solubility: freely soluble in water, practically insoluble in\ranhydrous ethanol.",
+                "van_ban_goc": "Solubility: freely soluble in water, practically insoluble in anhydrous ethanol.",
                 "ket_qua_mong_muon": "Tan tự do trong nước, thực tế không tan trong Ethanol khan. / Freely soluble in water, practically insoluble in\nanhydrous ethanol."
             }
         ]
@@ -85,7 +113,7 @@
                 "ket_qua_mong_muon": "Mẫu thử trong suốt (2.2.1) và không màu (2.2.2, phương pháp 2). / The substance to be examined is clear (2.2.1) and colourless (2.2.2, Method II)."
             }
         ],
-        "bang_di_kem": "bang_do_trong"
+        "bang_di_kem": ""
     },
     "acid_kiem": {
         "ten_hien_thi": "Giới hạn acid - kiềm",
@@ -109,7 +137,7 @@
                 "ket_qua_mong_muon": "Thêm 0,1 mL dung dịch xanh bromothymol R1 vào 50 mL dung dịch S. \nTo 50 mL of solution S add 0.1 mL of bromothymol blue solution R1.\nYêu cầu: Không được dùng quá 0,5 mL dung dịch acid hydrochloric 0,01 M hoặc sodium hydroxide 0,01 M để làm thay đổi màu của chất chỉ thị.\nNot more than 0.5 mL of 0.01 M hydrochloric acid or 0.01 M sodium hydroxide is required to change the colour of the indicator."
             }
         ],
-        "bang_di_kem": "bang_acid_kiem"
+        "bang_di_kem": ""
     },
     "kim_loai_nang": {
         "ten_hien_thi": "Kim loại nặng",
@@ -118,7 +146,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_kim_loai_nang"
+        "bang_di_kem": "",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "mat_khoi_luong_do_say": {
         "ten_hien_thi": "Mất khối lượng do làm khô",
@@ -128,7 +158,9 @@
             "say_kho",
             "nung_4"
         ],
-        "bang_di_kem": "bang_mat_khoi_luong_do_say"
+        "bang_di_kem": "bang_mat_khoi_luong_do_say",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "mat_khoi_luong_do_nung": {
         "ten_hien_thi": "Mất khối lượng do nung",
@@ -137,7 +169,9 @@
         "phuong_phap_ap_dung": [
             "nung_3"
         ],
-        "bang_di_kem": "bang_mat_khoi_luong_do_nung"
+        "bang_di_kem": "",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "tro_sulfat": {
         "ten_hien_thi": "Tro sulfat",
@@ -154,7 +188,7 @@
             "Dược điển": "Tìm chỉ tiêu \"Sulfated ash\" dịch là \"Tro sulfate\". Trích xuất nội dung của chỉ tiêu. Dịch song ngữ Việt - Anh",
             "MOA": ""
         },
-        "vi_du_mau": [],
+        "vi_du_mau": {},
         "bang_di_kem": "bang_tro_sulfat"
     },
     "can_sau_nung": {
@@ -164,55 +198,35 @@
         "phuong_phap_ap_dung": [
             "nung_2"
         ],
-        "bang_di_kem": "bang_can_sau_nung"
+        "bang_di_kem": "bang_can_sau_nung",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "tap_chat_lien_quan": {
         "ten_hien_thi": "Tạp chất liên quan",
         "tu_dien_dich": "\"Related substances\" BẮT BUỘC dịch là \"Tạp chất liên quan\"",
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Tạp chất liên quan.",
         "phuong_phap_ap_dung": [
-            "hplc",
+            "dinh_luong_hplc",
             "sac_ky_lop_mong",
             "uv_vis",
             "phuong_phap_chung",
-            "sac_ky_lop_mong",
             "dien_di_mao_quan"
         ],
-        "bang_di_kem": "bang_tap_chat_hplc"
-    },
-    "dinh_luong": {
-        "ten_hien_thi": "Định lượng",
-        "tu_dien_dich": "\"Assay\" BẮT BUỘC dịch là \"Định lượng\"",
-        "loai_khai_bao": "Chỉ tiêu",
+        "bang_di_kem": "",
         "cap_do_phan_muc": 2,
-        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Định lượng.",
-        "phuong_phap_ap_dung": [
-            "uv_vis",
-            "phuong_phap_chung"
-        ],
-        "quy_tac_ngu_canh": {
-            "Dạy AI (Training)": "",
-            "COA": "",
-            "Dược điển": "",
-            "MOA": ""
-        },
-        "vi_du_mau": [
-            {
-                "van_ban_goc": "ASSAY\nDissolve 60.0 mg in water R, add 5 mL of dilute nitric acid R\nand dilute to 50 mL with water R. Titrate with 0.1 M silver\nnitrate, determining the end-point potentiometrically (2.2.20).\n1 mL of 0.1 M silver nitrate is equivalent to 7.45 mg of KCl.",
-                "ket_qua_mong_muon": "ĐỊNH LƯỢNG / ASSAY\nHòa tan 60,0 mg trong nước R, thêm 5 mL acid nitric loãng R và pha loãng thành 50 mL bằng nước R. / Dissolve 60.0 mg in water R, add 5 mL of dilute nitric acid R and dilute to 50 mL with water R.\nChuẩn độ bằng bạc nitrate 0,1 M, xác định điểm kết thúc bằng phương pháp đo điện thế (2.2.20). / Titrate with 0.1 M silver nitrate, determining the end-point potentiometrically (2.2.20).\nMỗi 1 mL bạc nitrate 0,1 M tương đương với 7,45 mg KCl. / 1 mL of 0.1 M silver nitrate is equivalent to 7.45 mg of KCl."
-            }
-        ],
-        "bang_di_kem": "bang_dinh_luong"
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "ham_luong_nuoc": {
         "ten_hien_thi": "Hàm lượng nước",
         "tu_dien_dich": "\"Water\" BẮT BUỘC dịch là \"Hàm lượng nước\"",
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Hàm lượng nước.",
         "phuong_phap_ap_dung": [
-            "karl_fischer",
-            "chuan_do"
+            "karl_fischer"
         ],
-        "bang_di_kem": "bang_ham_luong_nuoc"
+        "bang_di_kem": "bang_ham_luong_nuoc",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "so_mau": {
         "ten_hien_thi": "So màu",
@@ -221,7 +235,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_so_mau"
+        "bang_di_kem": "",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "ty_trong": {
         "ten_hien_thi": "Tỷ trọng",
@@ -230,7 +246,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_ty_trong"
+        "bang_di_kem": "bang_ty_trong",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "bromide": {
         "ten_hien_thi": "Giới hạn Bromide",
@@ -253,7 +271,7 @@
                 "ket_qua_mong_muon": "Dung dịch thử: Pha loãng 1,0 ml dung dịch S thành 50 ml bằng nước. Lấy 5,0 ml dung dịch này thêm 2,0 ml dung dịch đỏ phenol (TT2) và 1,0 ml dung dịch chloramine T 0,01 % (TT), trộn đều ngay. Sau đúng 2 phút, thêm 0,15 ml dung dịch sodium thiosulfate 0,1M (TT), trộn đều và pha loãng thành 10,0 ml bằng nước. \nTest solution: Dilute 1.0 mL of solution S to 50 mL with water. To 5.0 mL of this solution add 2.0 mL of phenol red solution R2 and 1.0 mL of chloramine T solution R 0.01 per cent and mix immediately. After exactly 2 min, add 0.15 mL of 0.1 M sodium thiosulfate, mix and dilute to 10.0 mL with water.\nDung dịch đối chiếu: Lấy 5,0 ml dung dịch kali bromide 3,0 mg/l, thêm 2,0 ml dung dịch đỏ phenol (TT2) và 1,0 ml dung dịch chloramine 0,01% (TT), trộn đều ngay. Sau đúng 2 phút, thêm 0,15 ml dung dịch sodium thiosulfate 0,1 M (TT), trộn đều và pha loãng thành 10,0 ml bằng nước. \nReference solution: To 5.0 mL of potassium bromide solution (3 mg/L Br) add 2.0 mL of phenol red solution R2 and 1.0 mL of chloramine T solution R 0.01 per cent and mix immediately. After exactly 2 min, add 0.15 mL of 0.1 M sodium thiosulfate, mix and dilute to 10.0 mL with water.\nYêu cầu: Đo độ hấp thụ của dung dịch trên ở bước sóng 590 nm, dùng nước làm mẫu trắng. Độ hấp thụ của dung dịch thử không được lớn hơn độ hấp thụ của dung dịch đối chiếu (Không quá 0,1%).\nRequirement: Measure the absorbance of the solutions at 590 nm, using water as the compensation liquid. The absorbance of the test solution is not greater than that of the reference solution (Not more than 0.1 per cent)."
             }
         ],
-        "bang_di_kem": "bang_bromide"
+        "bang_di_kem": ""
     },
     "ferrocyanide": {
         "ten_hien_thi": "Giới hạn Ferrocyanide",
@@ -262,7 +280,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_ferrocyanide"
+        "bang_di_kem": "",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "goc_quay_cuc_rieng": {
         "ten_hien_thi": "Góc quay cực riêng",
@@ -271,7 +291,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_goc_quay_cuc_rieng"
+        "bang_di_kem": "bang_goc_quay_cuc_rieng",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "goc_quay_cuc": {
         "ten_hien_thi": "Góc quay cực",
@@ -280,7 +302,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_goc_quay_cuc"
+        "bang_di_kem": "",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "chi_so_acid": {
         "ten_hien_thi": "Chỉ số acid",
@@ -290,7 +314,9 @@
             "phuong_phap_phu_luc",
             "dinh_luong_chuan_do"
         ],
-        "bang_di_kem": "bang_chi_so_acid"
+        "bang_di_kem": "bang_chi_so_acid",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "chi_so_iodine": {
         "ten_hien_thi": "Chỉ số iodine",
@@ -300,7 +326,9 @@
             "phuong_phap_phu_luc",
             "dinh_luong_chuan_do"
         ],
-        "bang_di_kem": "bang_chi_so_iodine"
+        "bang_di_kem": "bang_chi_so_iodine",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "chi_so_peroxide": {
         "ten_hien_thi": "Chỉ số peroxide",
@@ -310,7 +338,9 @@
             "phuong_phap_phu_luc",
             "dinh_luong_chuan_do"
         ],
-        "bang_di_kem": "bang_chi_so_peroxide"
+        "bang_di_kem": "bang_chi_so_peroxide",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "chi_so_hydroxyl": {
         "ten_hien_thi": "Chỉ số hydroxyl",
@@ -320,7 +350,9 @@
             "phuong_phap_phu_luc",
             "dinh_luong_chuan_do"
         ],
-        "bang_di_kem": "bang_chi_so_hydroxyl"
+        "bang_di_kem": "bang_chi_so_hydroxyl",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "dinh_tinh": {
         "ten_hien_thi": "Định tính (Nhóm I, II / Chung)",
@@ -328,7 +360,9 @@
         "lenh_ai_trich_xuat": "NẾU TÀI LIỆU CÓ ĐỀ CẬP ĐẾN NHÓM ĐỊNH TÍNH I, II (VD: First identification, Second identification): COPY NGUYÊN VĂN nội dung đó. NẾU KHÔNG CÓ: Bỏ trống hoàn toàn.",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "chi_so_xa_phong_hoa": {
         "ten_hien_thi": "Chỉ số xà phòng hóa",
@@ -338,7 +372,9 @@
             "phuong_phap_phu_luc",
             "dinh_luong_chuan_do"
         ],
-        "bang_di_kem": "bang_chi_so_xa_phong_hoa"
+        "bang_di_kem": "bang_chi_so_xa_phong_hoa",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "chat_khong_xa_phong_hoa": {
         "ten_hien_thi": "Chất không xà phòng hóa",
@@ -348,7 +384,9 @@
             "phuong_phap_phu_luc",
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_chat_khong_xa_phong_hoa"
+        "bang_di_kem": "bang_chat_khong_xa_phong_hoa",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "chat_khong_tan_trong_nuoc": {
         "ten_hien_thi": "Chất không tan trong nước",
@@ -357,7 +395,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_chat_khong_tan_trong_nuoc"
+        "bang_di_kem": "bang_chat_khong_tan_trong_nuoc",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "chat_co_the_chiet_bang_ether": {
         "ten_hien_thi": "Chất có thể chiết bằng ether",
@@ -366,7 +406,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_chat_co_the_chiet_bang_ether"
+        "bang_di_kem": "bang_chat_co_the_chiet_bang_ether",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "so_sanh_mau": {
         "ten_hien_thi": "So sánh màu",
@@ -375,7 +417,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_so_sanh_mau"
+        "bang_di_kem": "",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "gioi_han_iodide": {
         "ten_hien_thi": "Giới hạn Iodides",
@@ -400,10 +444,6 @@
             {
                 "van_ban_goc": "Iodide\nStandard stock solution: 1.64 mg/mL of potassium iodide in water\nStandard solution: Dilute 1.0 mL of Standard stock solution with water to 25 mL. Dilute 2.0 mL of this solution with water to 8 mL. Add 1 mL\neach of chloroform and diluted hydrochloric acid, then add 2 drops of a chloramine T solution (0.1 in 100), and shake gently.\nSample solution: Dissolve 2 g of Potassium Chloride in 8 mL of water. Add 1 mL each of chloroform and diluted hydrochloric acid, then add 2\ndrops of a chloramine T solution (0.1 in 100), and shake gently.\nAcceptance criteria: The violet color of the chloroform layer is not darker than that of a concomitantly prepared Standard solution (NMT\n0.005%).",
                 "ket_qua_mong_muon": "Iodid / Iodide\nDung dịch chuẩn gốc: 1,64 mg/mL kali iodid trong nước / Standard stock solution: 1.64 mg/mL of potassium iodide in water\nDung dịch chuẩn: Pha loãng 1,0 mL dung dịch chuẩn gốc với nước thành 25 mL. / Standard solution: Dilute 1.0 mL of Standard stock solution with water to 25 mL.\nPha loãng 2,0 mL dung dịch này với nước thành 8 mL. / Dilute 2.0 mL of this solution with water to 8 mL.\nThêm mỗi loại 1 mL chloroform và acid hydrochloric loãng, sau đó thêm 2 giọt dung dịch chloramine T (0,1 trong 100), rồi lắc nhẹ. / Add 1 mL each of chloroform and diluted hydrochloric acid, then add 2 drops of a chloramine T solution (0.1 in 100), and shake gently.\nDung dịch thử: Hòa tan 2 g Kali clorid trong 8 mL nước. / Sample solution: Dissolve 2 g of Potassium Chloride in 8 mL of water.\nThêm mỗi loại 1 mL chloroform và acid hydrochloric loãng, sau đó thêm 2 giọt dung dịch chloramine T (0,1 trong 100), rồi lắc nhẹ. / Add 1 mL each of chloroform and diluted hydrochloric acid, then add 2 drops of a chloramine T solution (0.1 in 100), and shake gently.\nTiêu chuẩn chấp nhận: Màu tím của lớp chloroform không đậm hơn màu của dung dịch chuẩn được chuẩn bị đồng thời (không quá 0,005%). / Acceptance criteria: The violet color of the chloroform layer is not darker than that of a concomitantly prepared Standard solution (NMT 0.005%)."
-            },
-            {
-                "van_ban_goc": "None",
-                "ket_qua_mong_muon": "None"
             }
         ]
     },
@@ -413,7 +453,9 @@
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Nitrites",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "gioi_han_phosphate": {
         "ten_hien_thi": "Giới hạn Phosphates",
@@ -421,7 +463,9 @@
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Phosphates",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "gioi_han_sulfat": {
         "ten_hien_thi": "Giới hạn Sulfates",
@@ -451,7 +495,9 @@
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Nhôm",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "gioi_han_arsenic": {
         "ten_hien_thi": "Giới hạn Arsenic",
@@ -459,7 +505,9 @@
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Arsenic",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "gioi_han_magnesium_va_kim_loai_kiem_tho": {
         "ten_hien_thi": "Giới hạn Magnesium và kim loại kiềm thổ",
@@ -467,7 +515,9 @@
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Magnesium và kim loại kiềm thổ",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "gioi_han_Potassium": {
         "ten_hien_thi": "Giới hạn Potassium",
@@ -475,7 +525,9 @@
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Potassium",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "gioi_han_sat": {
         "ten_hien_thi": "Giới hạn Sắt",
@@ -483,7 +535,9 @@
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Sắt.",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "gioi_han_barium": {
         "ten_hien_thi": "Giới hạn Barium",
@@ -491,7 +545,9 @@
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Barium.",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "dinh_tinh_a": {
         "ten_hien_thi": "Định tính A",
@@ -500,7 +556,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_dinh_tinh_a"
+        "bang_di_kem": "bang_dinh_tinh",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "dinh_tinh_b": {
         "ten_hien_thi": "Định tính B",
@@ -509,7 +567,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_dinh_tinh_b"
+        "bang_di_kem": "bang_dinh_tinh",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "dinh_tinh_c": {
         "ten_hien_thi": "Định tính C",
@@ -518,7 +578,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_dinh_tinh_c"
+        "bang_di_kem": "bang_dinh_tinh",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "dinh_tinh_d": {
         "ten_hien_thi": "Định tính D",
@@ -527,7 +589,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_dinh_tinh_d"
+        "bang_di_kem": "bang_dinh_tinh",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "dinh_tinh_e": {
         "ten_hien_thi": "Định tính E",
@@ -536,7 +600,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_dinh_tinh_e"
+        "bang_di_kem": "bang_dinh_tinh",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "dinh_tinh_f": {
         "ten_hien_thi": "Định tính F",
@@ -545,7 +611,9 @@
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
         ],
-        "bang_di_kem": "bang_dinh_tinh_f"
+        "bang_di_kem": "bang_dinh_tinh",
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "mui": {
         "ten_hien_thi": "Mùi",
@@ -553,7 +621,9 @@
         "lenh_ai_trich_xuat": "Copy nguyên văn 100% mọi nội dung về Mùi",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "dung_dich_S": {
         "ten_hien_thi": "Dung dịch S",
@@ -561,7 +631,7 @@
         "loai_khai_bao": "Định nghĩa",
         "cap_do_phan_muc": 2,
         "lenh_ai_trich_xuat": "Copy nguyên văn 100% mọi nội dung về Dung dịch S",
-        "phuong_phap_ap_dung": [],
+        "phuong_phap_ap_dung": {},
         "quy_tac_ngu_canh": {
             "Dạy AI (Training)": "",
             "COA": "",
@@ -581,7 +651,7 @@
         "loai_khai_bao": "Định nghĩa",
         "cap_do_phan_muc": 1,
         "lenh_ai_trich_xuat": "\"Characters\" bắt buộc dịch là \"Các tính chất\"",
-        "phuong_phap_ap_dung": [],
+        "phuong_phap_ap_dung": {},
         "quy_tac_ngu_canh": {
             "Dạy AI (Training)": "\"Các tính chất\" là nhóm lớn chứa các tính chất của mẫu thử như: Cảm quan, Độ tan",
             "COA": "",
@@ -595,7 +665,9 @@
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Clorid.",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "gioi_han_nhiem_khuan": {
         "ten_hien_thi": "Giới hạn nhiễm khuẩn",
@@ -603,7 +675,9 @@
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn nhiễm khuẩn.",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "gioi_han_natri": {
         "ten_hien_thi": "Giới hạn Natri",
@@ -611,7 +685,9 @@
         "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Natri.",
         "phuong_phap_ap_dung": [
             "phuong_phap_chung"
-        ]
+        ],
+        "cap_do_phan_muc": 2,
+        "loai_khai_bao": "Chỉ tiêu"
     },
     "do_pH": {
         "ten_hien_thi": "Độ pH",
@@ -628,7 +704,7 @@
             "Dược điển": "",
             "MOA": ""
         },
-        "vi_du_mau": []
+        "vi_du_mau": {}
     },
     "tap_chat_hplc": {
         "ten_hien_thi": "Tạp chất liên quan",
@@ -645,7 +721,7 @@
             "Dược điển": "",
             "MOA": ""
         },
-        "vi_du_mau": []
+        "vi_du_mau": {}
     },
     "cot_hplc": {
         "ten_hien_thi": "Cột",
@@ -653,7 +729,7 @@
         "loai_khai_bao": "Định nghĩa",
         "cap_do_phan_muc": 3,
         "lenh_ai_trich_xuat": "Copy nguyên văn 100%  mọi nội dung về Cột. Bao gồm: Size, Ø, stationary phase",
-        "phuong_phap_ap_dung": [],
+        "phuong_phap_ap_dung": {},
         "quy_tac_ngu_canh": {
             "Dạy AI (Training)": "",
             "COA": "",
@@ -673,7 +749,7 @@
         "loai_khai_bao": "Định nghĩa",
         "cap_do_phan_muc": 3,
         "lenh_ai_trich_xuat": "Copy nguyên văn 100% mọi dung về Tốc độ dòng",
-        "phuong_phap_ap_dung": [],
+        "phuong_phap_ap_dung": {},
         "quy_tac_ngu_canh": {
             "Dạy AI (Training)": "",
             "COA": "",
@@ -693,7 +769,7 @@
         "loai_khai_bao": "Định nghĩa",
         "cap_do_phan_muc": 3,
         "lenh_ai_trich_xuat": "Copy nguyên văn 100% mọi nội dung về Detector",
-        "phuong_phap_ap_dung": [],
+        "phuong_phap_ap_dung": {},
         "quy_tac_ngu_canh": {
             "Dạy AI (Training)": "",
             "COA": "",
@@ -713,7 +789,7 @@
         "loai_khai_bao": "Định nghĩa",
         "cap_do_phan_muc": 3,
         "lenh_ai_trich_xuat": "Copy nguyên văn 100% mọi nội dung về Thể tích tiêm",
-        "phuong_phap_ap_dung": [],
+        "phuong_phap_ap_dung": {},
         "quy_tac_ngu_canh": {
             "Dạy AI (Training)": "",
             "COA": "",
@@ -733,7 +809,7 @@
         "loai_khai_bao": "Định nghĩa",
         "cap_do_phan_muc": 3,
         "lenh_ai_trich_xuat": "Copy nguyên văn 100% mọi nội dung  về Tính thích hợp hệ thống",
-        "phuong_phap_ap_dung": [],
+        "phuong_phap_ap_dung": {},
         "quy_tac_ngu_canh": {
             "Dạy AI (Training)": "",
             "COA": "",

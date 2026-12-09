@@ -5,29 +5,56 @@ import time
 from datetime import datetime
 from core.doc_processor import invalidate_instruction_cache
 from core.key_manager import get_default_model_for_task
+from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
-STYLE_LIB_FILE = "style_examples_library.json"
-PERSONAL_STYLE_FILE = "personal_style.json"
+STYLE_LIB_FILE = resolve_repo_path("style_examples_library.json")
+PERSONAL_STYLE_FILE = resolve_repo_path("personal_style.json")
+
+
+def _safe_st_error(msg: str):
+    try:
+        st.error(msg)
+    except Exception:
+        pass
 
 
 def load_json_safe(filepath, default=None):
-    if default is None:
-        default = {}
-    if os.path.exists(filepath):
-        try:
-            with open(filepath, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return default
+    default_val = {} if default is None else default
+    target = resolve_repo_path(filepath)
+    expected = type(default_val) if isinstance(default_val, (dict, list)) else None
+    data, meta = safe_read_json(
+        target,
+        default_factory=lambda: default_val,
+        expected_type=expected,
+        allow_overwrite_on_corrupt=False,
+    )
+    if not meta["ok"]:
+        _safe_st_error(
+            f"❌ Không thể đọc tệp dữ liệu ({os.path.basename(target)}): {meta['error']}. "
+            "Dữ liệu gốc được giữ nguyên (không ghi đè)."
+        )
+    return data
 
 
 def save_json_safe(filepath, data):
-    with open(filepath, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
+    target = resolve_repo_path(filepath)
+    atomic_write_json(target, data, indent=4)
     # [E1] Xóa cache khi file phong cách hoặc style examples thay đổi
-    if "personal_style" in filepath or "style_examples" in filepath:
+    if "personal_style" in target or "style_examples" in target:
         invalidate_instruction_cache()
+
+
+def _load_criteria_master_safe():
+    criteria_path = resolve_repo_path("criteria_master.json")
+    data, meta = safe_read_json(
+        criteria_path,
+        default_factory=dict,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+    )
+    if not meta["ok"]:
+        _safe_st_error(f"❌ Không thể đọc criteria_master.json: {meta['error']}.")
+    return data if isinstance(data, dict) else {}
 
 
 def _gen_entry_id(ten_nguyen_lieu):
@@ -515,15 +542,7 @@ def _ai_extract_all_criteria(noi_dung_text: str, ten_nl: str):
     st.info(f"📄 Tài liệu dài **{total_len:,} ký tự** → chia thành **{tong_chunk} đoạn**, xử lý ⚡ **song song** để tăng tốc.")
 
     # Load criteria_master một lần duy nhất
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    criteria_path = os.path.join(base_dir, "criteria_master.json")
-    criteria_master = {}
-    try:
-        if os.path.exists(criteria_path):
-            with open(criteria_path, 'r', encoding='utf-8') as f:
-                criteria_master = json.load(f)
-    except Exception:
-        pass
+    criteria_master = _load_criteria_master_safe()
 
     # Chuẩn bị tasks song song
     _ext_p, _ext_m = get_default_model_for_task("extraction")
@@ -1184,15 +1203,7 @@ def render_tab_ho_so_mau():
             st.session_state.vi_du_upload_rows = [{"ten_chi_tieu": "", "noi_dung_mau": ""}]
 
         # Load criteria_master to get standard IDs for selection
-        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        criteria_path = os.path.join(base_dir, "criteria_master.json")
-        criteria_master = {}
-        try:
-            if os.path.exists(criteria_path):
-                with open(criteria_path, 'r', encoding='utf-8') as f:
-                    criteria_master = json.load(f)
-        except Exception:
-            pass
+        criteria_master = _load_criteria_master_safe()
 
         # Options list: [("Friendly name", "id")]
         std_options = [("Không liên kết / Khác (None)", "None")]
@@ -1297,15 +1308,7 @@ def render_tab_ho_so_mau():
             st.markdown(f"**Tổng cộng: {len(entries)} hồ sơ** — ⭐ {n_vang} Mẫu Vàng")
             
             # Load criteria_master once for options matching/editing
-            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            criteria_path = os.path.join(base_dir, "criteria_master.json")
-            criteria_master = {}
-            try:
-                if os.path.exists(criteria_path):
-                    with open(criteria_path, 'r', encoding='utf-8') as f:
-                        criteria_master = json.load(f)
-            except Exception:
-                pass
+            criteria_master = _load_criteria_master_safe()
             std_options = [("Không liên kết / Khác (None)", "None")]
             for key_std, val_std in sorted(criteria_master.items(), key=lambda x: x[1].get("ten_hien_thi", x[0])):
                 std_options.append((f"{val_std.get('ten_hien_thi')} ({key_std})", key_std))
@@ -1437,15 +1440,7 @@ def _save_new_ho_so_mau(ten_nl, loai_tl, mo_ta, la_mau_vang, noi_dung, vi_du_chi
     
     # Tự động gán ma_chi_tieu bằng cách khớp tên chỉ tiêu
     from core.doc_processor import match_criteria_id_by_name
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    criteria_path = os.path.join(base_dir, "criteria_master.json")
-    criteria_master = {}
-    try:
-        if os.path.exists(criteria_path):
-            with open(criteria_path, 'r', encoding='utf-8') as f:
-                criteria_master = json.load(f)
-    except Exception:
-        pass
+    criteria_master = _load_criteria_master_safe()
 
     vi_du_mapped = []
     for vd in vi_du_chi_tiet:

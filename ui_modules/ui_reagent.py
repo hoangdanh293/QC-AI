@@ -3,8 +3,6 @@ import streamlit.components.v1 as components
 import html
 import json
 import os
-import shutil
-import tempfile
 import time
 import re
 import io
@@ -13,12 +11,13 @@ from datetime import datetime
 from core.ai_handler import call_ai_engine
 from core.key_manager import load_model_config, get_default_model_for_task
 from core.doc_processor import prepare_file_for_ai, safe_json_loads as _core_safe_json_loads
+from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
 _parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _paste_component_dir = os.path.join(_parent_dir, "core", "paste_image_component")
 paste_image = components.declare_component("paste_image_v4", path=_paste_component_dir)
 
-REAGENT_FILE = os.path.join(_parent_dir, "reagent_library.json")
+REAGENT_FILE = resolve_repo_path("reagent_library.json")
 PAGE_SIZE = 10
 
 LOAI_OPTIONS = [
@@ -128,90 +127,39 @@ def _safe_st_error(msg: str):
         pass
 
 
-def _backup_corrupt_reagent_file(file_path: str):
-    try:
-        parent_dir = os.path.dirname(os.path.abspath(file_path))
-        base_name = os.path.basename(file_path)
-        with open(file_path, "rb") as src_f:
-            corrupt_bytes = src_f.read()
-        for existing in os.listdir(parent_dir):
-            if existing.startswith(f"{base_name}.corrupt.") and existing.endswith(".bak"):
-                existing_path = os.path.join(parent_dir, existing)
-                try:
-                    with open(existing_path, "rb") as ef:
-                        if ef.read() == corrupt_bytes:
-                            return
-                except OSError:
-                    pass
-        bak_path = f"{file_path}.corrupt.{int(time.time())}.bak"
-        if os.path.exists(bak_path):
-            bak_path = f"{file_path}.corrupt.{time.time_ns()}.bak"
-        shutil.copy2(file_path, bak_path)
-    except Exception:
-        pass
-
-
 def load_reagent_lib() -> dict:
-    if os.path.exists(REAGENT_FILE):
-        try:
-            file_size = os.path.getsize(REAGENT_FILE)
-        except OSError:
-            file_size = 0
-        try:
-            with open(REAGENT_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
-                raise ValueError("reagent_library.json must contain a JSON object")
-            result = {}
-            for k, v in data.items():
-                if not isinstance(v, dict):
-                    continue
-                v = _migrate_record(v)
-                # Auto-correct loai for known default entries that got wrong default
-                if k in DEFAULT_REAGENTS and v.get("loai") == "Thuốc thử":
-                    correct = DEFAULT_REAGENTS[k].get("loai", "Thuốc thử")
-                    if correct != "Thuốc thử":
-                        v["loai"] = correct
-                result[k] = v
-            return result
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            if file_size > 0:
-                _backup_corrupt_reagent_file(REAGENT_FILE)
-            _safe_st_error(
-                f"❌ Không thể đọc thư viện thuốc thử ({REAGENT_FILE}): {exc}. "
-                "Dữ liệu gốc được giữ nguyên (không ghi đè)."
-            )
-            return {}
-    save_reagent_lib(DEFAULT_REAGENTS)
-    return dict(DEFAULT_REAGENTS)
+    target = resolve_repo_path(REAGENT_FILE)
+    data, meta = safe_read_json(
+        target,
+        default_factory=dict,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+    )
+    if meta["status"] == "missing":
+        save_reagent_lib(DEFAULT_REAGENTS)
+        return dict(DEFAULT_REAGENTS)
+    if not meta["ok"]:
+        _safe_st_error(
+            f"❌ Không thể đọc thư viện thuốc thử ({target}): {meta['error']}. "
+            "Dữ liệu gốc được giữ nguyên (không ghi đè)."
+        )
+        return {}
+    result = {}
+    for k, v in data.items():
+        if not isinstance(v, dict):
+            continue
+        v = _migrate_record(v)
+        # Auto-correct loai for known default entries that got wrong default
+        if k in DEFAULT_REAGENTS and v.get("loai") == "Thuốc thử":
+            correct = DEFAULT_REAGENTS[k].get("loai", "Thuốc thử")
+            if correct != "Thuốc thử":
+                v["loai"] = correct
+        result[k] = v
+    return result
 
 
 def save_reagent_lib(data: dict):
-    target_path = os.path.abspath(REAGENT_FILE)
-    target_dir = os.path.dirname(target_path)
-    os.makedirs(target_dir, exist_ok=True)
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target_dir,
-            prefix=".reagent_tmp_",
-            suffix=".json",
-            delete=False,
-        ) as tmp:
-            tmp_path = tmp.name
-            json.dump(data, tmp, ensure_ascii=False, indent=4)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp_path, target_path)
-    except Exception:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-        raise
+    atomic_write_json(resolve_repo_path(REAGENT_FILE), data, indent=4)
 
 
 def clean_json_string(text: str) -> str:
@@ -309,6 +257,33 @@ def _stat_card(value, label: str, color: str = "#0071e3") -> str:
 # ─────────────────────────────────────────────────
 # MAIN RENDER
 # ─────────────────────────────────────────────────
+
+def _cleanup_reagent_scan_state(increment_key: bool = True):
+    """Dọn dẹp các widget keys và state tạm của lần quét trước để tránh rò rỉ session_state."""
+    st.session_state.pop("reagents_scanned", None)
+    st.session_state.reagent_scanned_selected = {}
+    st.session_state.reagent_pasted_image_data = None
+    prefixes = ("reagent_uploader_", "reagent_paste_image_", "reagent_pasted_text_", "scanned_chk_")
+    for k in list(st.session_state.keys()):
+        if k.startswith(prefixes):
+            st.session_state.pop(k, None)
+    if increment_key:
+        st.session_state.reagent_scan_key = st.session_state.get("reagent_scan_key", 0) + 1
+
+
+def _prune_orphaned_reagent_scan_keys():
+    """Xóa các widget keys mồ côi thuộc các reagent_scan_key cũ."""
+    cur_key = st.session_state.get("reagent_scan_key", 0)
+    prefixes = ("reagent_uploader_", "reagent_paste_image_", "reagent_pasted_text_")
+    chk_prefix = f"scanned_chk_{cur_key}_"
+    for k in list(st.session_state.keys()):
+        if k.startswith(prefixes):
+            suffix = k.rsplit("_", 1)[-1]
+            if suffix.isdigit() and int(suffix) != cur_key:
+                st.session_state.pop(k, None)
+        elif k.startswith("scanned_chk_") and not k.startswith(chk_prefix):
+            st.session_state.pop(k, None)
+
 
 def render_reagent_library():
     # Session state init
@@ -706,6 +681,7 @@ def render_reagent_library():
     # TAB 3 — AI DỊCH & QUÉT CÁCH PHA
     # ══════════════════════════════════════════
     with tab3:
+        _prune_orphaned_reagent_scan_keys()
         st.markdown("#### 🤖 Tải tài liệu hoặc dán ảnh/văn bản để AI trích xuất & dịch cách pha")
         st.info(
             "💡 Tải lên file tài liệu (PDF, Word, Ảnh), dán ảnh chụp màn hình **(Ctrl + V)**, "
@@ -773,8 +749,10 @@ def render_reagent_library():
                         imgs = pasted_img if isinstance(pasted_img, list) else [pasted_img]
                         for img in imgs:
                             if img and isinstance(img, dict) and not img.get("cleared"):
+                                img_name = img.get("file_name") or img.get("name", "pasted_image.png")
                                 files_data.append({
-                                    "name": img.get("name", "pasted_image.png"),
+                                    "file_name": img_name,
+                                    "name": img_name,
                                     "mime_type": img.get("type", "image/png"),
                                     "data": img.get("data", ""),
                                 })
@@ -923,16 +901,10 @@ def render_reagent_library():
                         added += 1
                     save_reagent_lib(lib_data)
                     st.success(f"✅ Đã thêm thành công **{added}** mục vào Thư viện!")
-                    del st.session_state.reagents_scanned
-                    st.session_state.reagent_scanned_selected = {}
-                    st.session_state.reagent_scan_key += 1
-                    st.session_state.reagent_pasted_image_data = None
+                    _cleanup_reagent_scan_state(increment_key=True)
                     st.rerun()
 
             with btn_clear:
                 if st.button("❌ Hủy bỏ kết quả quét", use_container_width=True):
-                    del st.session_state.reagents_scanned
-                    st.session_state.reagent_scanned_selected = {}
-                    st.session_state.reagent_scan_key += 1
-                    st.session_state.reagent_pasted_image_data = None
+                    _cleanup_reagent_scan_state(increment_key=True)
                     st.rerun()

@@ -10,6 +10,7 @@ Hỗ trợ 2 phương thức xác thực:
 Cấu hình lưu tại: drive_config.json (thư mục gốc ứng dụng)
 """
 
+import copy
 import os
 import io
 import json
@@ -18,10 +19,18 @@ import shutil
 import socket
 import ssl
 import tempfile
+import threading
 import time
 import traceback
 from http import client as http_client
 from pathlib import Path
+
+from core.storage import (
+    atomic_write_json,
+    backup_corrupt_file,
+    get_path_lock,
+    safe_read_json,
+)
 
 # ─────────────────────────────────────────────────
 #  Config file path
@@ -164,23 +173,7 @@ def _safe_remove_file(file_path: str) -> None:
 
 def _backup_corrupt_file(file_path: str) -> None:
     try:
-        parent_dir = os.path.dirname(os.path.abspath(file_path))
-        base_name = os.path.basename(file_path)
-        with open(file_path, "rb") as src_f:
-            corrupt_bytes = src_f.read()
-        for existing in os.listdir(parent_dir):
-            if existing.startswith(f"{base_name}.corrupt.") and existing.endswith(".bak"):
-                existing_path = os.path.join(parent_dir, existing)
-                try:
-                    with open(existing_path, "rb") as ef:
-                        if ef.read() == corrupt_bytes:
-                            return
-                except OSError:
-                    pass
-        bak_path = f"{file_path}.corrupt.{int(time.time())}.bak"
-        if os.path.exists(bak_path):
-            bak_path = f"{file_path}.corrupt.{time.time_ns()}.bak"
-        shutil.copy2(file_path, bak_path)
+        backup_corrupt_file(file_path)
     except Exception:
         pass
 
@@ -200,27 +193,29 @@ def _default_token_rel_path(base_dir: str = _BASE_DIR) -> str:
 def load_drive_config(base_dir: str = _BASE_DIR) -> dict:
     """Tải cấu hình Drive. Tạo mới nếu chưa tồn tại."""
     cfg_path = _get_config_file(base_dir)
-    defaults = dict(_DEFAULT_CONFIG)
-    defaults["scopes"] = list(_DEFAULT_CONFIG["scopes"])
+    defaults = copy.deepcopy(_DEFAULT_CONFIG)
     defaults["token_file"] = _default_token_rel_path(base_dir)
 
-    if not os.path.exists(cfg_path):
+    cfg, meta = safe_read_json(
+        cfg_path,
+        default_factory=lambda: copy.deepcopy(defaults),
+        create_if_missing=False,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+        indent=2,
+    )
+    if meta["status"] == "missing":
         save_drive_config(defaults, base_dir=base_dir)
         return defaults
-    try:
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-        if not isinstance(cfg, dict):
-            raise ValueError("drive_config.json must contain a JSON object")
-        for k, v in defaults.items():
-            if k not in cfg:
-                cfg[k] = list(v) if isinstance(v, list) else v
-        if not str(cfg.get("token_file") or "").strip():
-            cfg["token_file"] = defaults["token_file"]
-        return cfg
-    except Exception:
-        _backup_corrupt_file(cfg_path)
+    if not meta["ok"]:
         return defaults
+
+    for k, v in defaults.items():
+        if k not in cfg:
+            cfg[k] = list(v) if isinstance(v, list) else v
+    if not str(cfg.get("token_file") or "").strip():
+        cfg["token_file"] = defaults["token_file"]
+    return cfg
 
 
 def save_drive_config(cfg: dict, base_dir: str = _BASE_DIR) -> None:
@@ -231,7 +226,7 @@ def save_drive_config(cfg: dict, base_dir: str = _BASE_DIR) -> None:
         out["credentials_file"] = to_relative_drive_path(out["credentials_file"], base_dir=base_dir)
     if "token_file" in out and out["token_file"]:
         out["token_file"] = to_relative_drive_path(out["token_file"], base_dir=base_dir)
-    _atomic_write_text(cfg_path, json.dumps(out, ensure_ascii=False, indent=2))
+    atomic_write_json(cfg_path, out, indent=2)
 
 
 # ══════════════════════════════════════════════════════════
@@ -332,6 +327,38 @@ def save_uploaded_credentials(
 # ══════════════════════════════════════════════════════════
 #  Authentication
 # ══════════════════════════════════════════════════════════
+
+class _ThreadLocalAuthorizedHttp:
+    """Thread-safe transport wrapper providing per-thread AuthorizedHttp + httplib2.Http."""
+
+    def __init__(self, creds, timeout: int = 30):
+        self._creds = creds
+        self._timeout = timeout
+        self._local = threading.local()
+
+    def _get_authed_http(self):
+        authed = getattr(self._local, "authed_http", None)
+        if authed is None:
+            import httplib2
+            from google_auth_httplib2 import AuthorizedHttp
+
+            authed = AuthorizedHttp(
+                self._creds,
+                http=httplib2.Http(timeout=self._timeout),
+            )
+            self._local.authed_http = authed
+        return authed
+
+    @property
+    def http(self):
+        return self._get_authed_http().http
+
+    def request(self, *args, **kwargs):
+        return self._get_authed_http().request(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._get_authed_http(), name)
+
 
 def _check_google_libs() -> bool:
     """Kiểm tra thư viện Google đã cài chưa."""
@@ -461,12 +488,13 @@ def authenticate_drive(
 
             # Lưu token atomically để dùng lần sau
             if token_file:
-                _atomic_write_text(token_file, creds.to_json())
+                with get_path_lock(token_file):
+                    _atomic_write_text(token_file, creds.to_json())
 
     try:
-        import httplib2
-        from google_auth_httplib2 import AuthorizedHttp
-        authed_http = AuthorizedHttp(creds, http=httplib2.Http(timeout=30))
+        import httplib2  # noqa: F401
+        from google_auth_httplib2 import AuthorizedHttp  # noqa: F401
+        authed_http = _ThreadLocalAuthorizedHttp(creds, timeout=30)
         service = build("drive", "v3", http=authed_http, cache_discovery=False)
     except Exception:
         service = build("drive", "v3", credentials=creds, cache_discovery=False)
@@ -892,10 +920,15 @@ def upload_file(
     file_bytes: bytes,
     file_name: str,
     folder_id: str,
-    mime_type: str = None
+    mime_type: str = None,
+    resumable_threshold: int = 1024 * 1024,
+    chunk_size: int = 1024 * 1024,
 ) -> dict:
     """
     Upload file lên Google Drive folder.
+
+    Với file > resumable_threshold (mặc định 1 MB), sử dụng resumable upload
+    theo chunk và tự động retry khi gặp lỗi kết nối tạm thời.
 
     Returns dict {id, name, webViewLink}
     """
@@ -911,11 +944,43 @@ def upload_file(
         "parents": [folder_id]
     }
 
+    if len(file_bytes) > resumable_threshold:
+        media = MediaIoBaseUpload(
+            io.BytesIO(file_bytes),
+            mimetype=mime_type,
+            chunksize=chunk_size,
+            resumable=True,
+        )
+        req = service.files().create(
+            body=metadata,
+            media_body=media,
+            fields="id, name, webViewLink",
+        )
+        max_retries = 3
+        attempt = 0
+        response = None
+        while response is None:
+            try:
+                _status, response = req.next_chunk()
+                attempt = 0
+            except Exception as exc:
+                if _is_transient_connection_error(exc) and attempt < max_retries:
+                    _reset_service_connections(service)
+                    time.sleep(0.4 * (attempt + 1))
+                    attempt += 1
+                    continue
+                raise
+        return response
+
     uploaded = _execute_with_retry(
         service,
         lambda: service.files().create(
             body=metadata,
-            media_body=MediaIoBaseUpload(io.BytesIO(file_bytes), mimetype=mime_type),
+            media_body=MediaIoBaseUpload(
+                io.BytesIO(file_bytes),
+                mimetype=mime_type,
+                resumable=False,
+            ),
             fields="id, name, webViewLink",
         ),
     )

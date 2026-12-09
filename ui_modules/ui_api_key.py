@@ -194,20 +194,23 @@ def _render_manager() -> None:
     # ══════════════════════════════════════════
     with tab1:
         with st.expander("➕ Thêm API Key mới", expanded=not bool(keys_list)):
+            provider = st.selectbox(
+                "Nhà cung cấp (Provider)*",
+                ["Google API", "OpenAI"],
+                key="add_key_provider",
+            )
             with st.form("add_key_form"):
                 col1, col2 = st.columns(2)
                 with col1:
-                    provider = st.selectbox("Nhà cung cấp (Provider)*", ["Google API", "OpenAI"])
                     owner = st.text_input("Người sở hữu / Định danh*", placeholder="Ví dụ: QC_NhanVien_A")
+                    key_string = st.text_input("Chuỗi API Key*", type="password", placeholder="Nhập chuỗi key...")
                 with col2:
                     avail_mdl = model_config.get(provider, [])
-                    model = st.selectbox("Mô hình*", avail_mdl if avail_mdl else ["(Chưa có mô hình)"])
+                    model = st.selectbox("Mô hình*", avail_mdl if avail_mdl else ["(Chưa có mô hình)"], key="add_key_model")
                     is_active = st.checkbox("Kích hoạt ngay", value=True)
 
-                key_string = st.text_input("Chuỗi API Key*", type="password", placeholder="Nhập chuỗi key...")
-
                 if st.form_submit_button("💾 Lưu API Key", type="primary"):
-                    if not owner.strip() or not key_string.strip() or not model:
+                    if not owner.strip() or not key_string.strip() or not model or model == "(Chưa có mô hình)":
                         st.error("❌ Vui lòng điền đầy đủ các trường bắt buộc!")
                     else:
                         new_key = {

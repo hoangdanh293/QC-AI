@@ -615,6 +615,48 @@ class TestUpdaterRateLimitAndSecurity(unittest.TestCase):
                 f"Secret file should never be seeded from archive: {secret_rel}",
             )
 
+    def test_smart_merge_corrupt_local_not_overwritten_and_backed_up(self):
+        local_dict = os.path.join(self.root, "criteria_master.json")
+        inc_dict = os.path.join(self.root, "incoming_criteria.json")
+        corrupt_payload = "{corrupt_dict_json!!!"
+        with open(local_dict, "w", encoding="utf-8") as f:
+            f.write(corrupt_payload)
+        with open(inc_dict, "w", encoding="utf-8") as f:
+            json.dump({"new_item": {"val": 1}}, f)
+
+        changed, added = updater.smart_merge_dict_json(local_dict, inc_dict)
+        self.assertFalse(changed)
+        self.assertEqual(added, 0)
+        with open(local_dict, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), corrupt_payload)
+        baks = [n for n in os.listdir(self.root) if n.startswith("criteria_master.json.corrupt.") and n.endswith(".bak")]
+        self.assertEqual(len(baks), 1)
+
+        local_mc = os.path.join(self.root, "model_config.json")
+        inc_mc = os.path.join(self.root, "incoming_mc.json")
+        corrupt_mc = "[not_a_dict_and_invalid"
+        with open(local_mc, "w", encoding="utf-8") as f:
+            f.write(corrupt_mc)
+        with open(inc_mc, "w", encoding="utf-8") as f:
+            json.dump({"Google API": ["gemini-4-neon"]}, f)
+
+        changed2, added2 = updater.smart_merge_model_config(local_mc, inc_mc)
+        self.assertFalse(changed2)
+        self.assertEqual(added2, 0)
+        with open(local_mc, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), corrupt_mc)
+        mc_baks = [n for n in os.listdir(self.root) if n.startswith("model_config.json.corrupt.") and n.endswith(".bak")]
+        self.assertEqual(len(mc_baks), 1)
+
+    def test_trigger_restart_writes_atomically(self):
+        updater.trigger_restart(base_dir=self.root)
+        restart_path = os.path.join(self.root, "restart.txt")
+        self.assertTrue(os.path.isfile(restart_path))
+        with open(restart_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "restart")
+        leftover_tmps = [n for n in os.listdir(self.root) if n.startswith(".restart.txt.tmp_")]
+        self.assertEqual(leftover_tmps, [])
+
 
 if __name__ == "__main__":
     unittest.main()

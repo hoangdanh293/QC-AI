@@ -2,16 +2,18 @@
 API Key & Model Configuration Manager.
 Supports transparent encryption/decryption via an active session DEK.
 """
+import copy
 import json
 import os
 import datetime
 import uuid
 from cryptography.fernet import Fernet
 from core.crypto_utils import encrypt_value, decrypt_value, is_encrypted
+from core.storage import BASE_DIR, atomic_write_json, resolve_repo_path, safe_read_json
 
-_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-API_KEY_FILE = os.path.join(_BASE_DIR, "api_key.json")
-MODEL_CONFIG_FILE = os.path.join(_BASE_DIR, "model_config.json")
+_BASE_DIR = BASE_DIR
+API_KEY_FILE = resolve_repo_path("api_key.json", _BASE_DIR)
+MODEL_CONFIG_FILE = resolve_repo_path("model_config.json", _BASE_DIR)
 
 DEFAULT_MODELS = {
     "Google API": [
@@ -113,16 +115,19 @@ def _get_fernet() -> Fernet | None:
 # ══════════════════════════════════════════════
 
 def load_model_config() -> dict:
-    if not os.path.exists(MODEL_CONFIG_FILE):
-        save_model_config(DEFAULT_MODELS)
-        return DEFAULT_MODELS
-    with open(MODEL_CONFIG_FILE, 'r', encoding='utf-8') as f:
-        return json.load(f)
+    data, _meta = safe_read_json(
+        MODEL_CONFIG_FILE,
+        default_factory=lambda: copy.deepcopy(DEFAULT_MODELS),
+        create_if_missing=True,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+        indent=4,
+    )
+    return data
 
 
 def save_model_config(data: dict):
-    with open(MODEL_CONFIG_FILE, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
+    atomic_write_json(MODEL_CONFIG_FILE, data, indent=4)
 
 
 # ══════════════════════════════════════════════
@@ -144,16 +149,14 @@ def load_api_keys(fernet: Fernet | None = None) -> dict:
     """
     f = fernet or _get_fernet()
 
-    if not os.path.exists(API_KEY_FILE):
-        data = _init_api_key_data()
-        save_api_keys(data, fernet=f)
-        return data
-
-    with open(API_KEY_FILE, 'r', encoding='utf-8') as fp:
-        try:
-            data = json.load(fp)
-        except json.JSONDecodeError:
-            data = _init_api_key_data()
+    data, _meta = safe_read_json(
+        API_KEY_FILE,
+        default_factory=_init_api_key_data,
+        create_if_missing=True,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+        indent=4,
+    )
 
     # Ghi lại tháng hiện tại nếu chưa có (không tự động xóa keys)
     current_month = datetime.date.today().strftime("%Y-%m")
@@ -161,10 +164,13 @@ def load_api_keys(fernet: Fernet | None = None) -> dict:
         data["last_cleared_month"] = current_month
         # Lưu ý: KHÔNG xóa keys khi đổi tháng (đã tắt tính năng auto-clear)
 
+    if not isinstance(data.get("keys"), list):
+        data["keys"] = []
+
     # Decrypt key_string values in memory (never write back here)
     if f is not None:
         for item in data.get("keys", []):
-            if is_encrypted(item.get("key_string", "")):
+            if isinstance(item, dict) and is_encrypted(item.get("key_string", "")):
                 decrypted = decrypt_value(f, item["key_string"])
                 item["key_string"] = decrypted if decrypted else "[GIẢI MÃ THẤT BẠI]"
 
@@ -180,17 +186,16 @@ def save_api_keys(data: dict, fernet: Fernet | None = None):
     f = fernet or _get_fernet()
 
     # Work on a deep copy so we don't mutate in-memory data
-    import copy
     data_to_write = copy.deepcopy(data)
 
     if f is not None:
         for item in data_to_write.get("keys", []):
-            ks = item.get("key_string", "")
-            if ks and not is_encrypted(ks) and ks != "[GIẢI MÃ THẤT BẠI]":
-                item["key_string"] = encrypt_value(f, ks)
+            if isinstance(item, dict):
+                ks = item.get("key_string", "")
+                if ks and not is_encrypted(ks) and ks != "[GIẢI MÃ THẤT BẠI]":
+                    item["key_string"] = encrypt_value(f, ks)
 
-    with open(API_KEY_FILE, 'w', encoding='utf-8') as fp:
-        json.dump(data_to_write, fp, ensure_ascii=False, indent=4)
+    atomic_write_json(API_KEY_FILE, data_to_write, indent=4)
 
 
 def get_active_keys(provider: str, model: str, fernet: Fernet | None = None) -> list[str]:
@@ -313,11 +318,15 @@ def migrate_keys_to_static_dek(user_dek: bytes):
     user_fernet = Fernet(user_dek)
     
     if os.path.exists(API_KEY_FILE):
-        with open(API_KEY_FILE, 'r', encoding='utf-8') as fp:
-            try:
-                data = json.load(fp)
-            except Exception:
-                return
+        data, meta = safe_read_json(
+            API_KEY_FILE,
+            default_factory=dict,
+            create_if_missing=False,
+            expected_type=dict,
+            allow_overwrite_on_corrupt=False,
+        )
+        if not meta["ok"] or meta["status"] == "missing":
+            return
         
         # Giải mã bằng user key cũ
         for item in data.get("keys", []):

@@ -20,9 +20,11 @@ from core.doc_processor import (
     node_phase_2_extract_other_criteria,
     prepare_file_for_ai,
     safe_json_loads,
+    invalidate_instruction_cache,
 )
 from core.word_exporter import node_4_generate_word
 from core.key_manager import load_model_config, get_default_model_for_task
+from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
 # Import fuzzy matching and snippet utilities from ui_tcnl
 from ui_modules.ui_tcnl import (
@@ -204,6 +206,8 @@ def sync_ho_so_comparison_editor_callback():
         if 0 <= idx < len(df):
             rid = str(df.at[idx, "_row_id"])
             for col, val in changes.items():
+                if col == "✅ Chọn":
+                    val = bool(val)
                 df.at[idx, col] = val
                 if col == "Giới hạn chốt":
                     st.session_state[f"txt_ho_so_final_{rid}"] = "" if val is None else str(val)
@@ -223,7 +227,8 @@ def sync_ho_so_comparison_editor_callback():
     # 3. Apply adds
     for row in added_rows:
         if not df.empty:
-            next_stt = int(df["STT"].max()) + 1
+            max_stt = pd.to_numeric(df["STT"], errors="coerce").max()
+            next_stt = (int(max_stt) if pd.notna(max_stt) else len(df)) + 1
         else:
             next_stt = 1
 
@@ -261,17 +266,30 @@ DINH_TINH_KEYS = [
     "dinh_tinh_d", "dinh_tinh_e", "dinh_tinh_f"
 ]
 
-MASTER_FILE = "criteria_master.json"
-METHOD_FILE = "method_library.json"
+MASTER_FILE = resolve_repo_path("criteria_master.json")
+METHOD_FILE = resolve_repo_path("method_library.json")
 
 # =====================================================================
 # TIỆN ÍCH
 # =====================================================================
 def _load_master():
-    if not os.path.exists(MASTER_FILE):
+    target = resolve_repo_path(MASTER_FILE)
+    data, meta = safe_read_json(
+        target,
+        default_factory=dict,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+    )
+    if not meta["ok"]:
+        try:
+            st.error(
+                f"❌ Không thể đọc {os.path.basename(target)}: {meta['error']}. "
+                "Dữ liệu gốc được giữ nguyên (không ghi đè)."
+            )
+        except Exception:
+            pass
         return {}
-    with open(MASTER_FILE, 'r', encoding='utf-8') as f:
-        return json.load(f)
+    return data
 
 MAX_HSNL_SLOTS = 50  # Số slot tối đa cho chỉ tiêu không có bảng
 
@@ -292,6 +310,12 @@ def _criteria_has_table(ma_id, master_data):
         return False
     return bool(master_data[ma_id].get("bang_di_kem", ""))
 
+def _contains_whole_phrase(haystack: str, needle: str) -> bool:
+    if not haystack or not needle:
+        return False
+    return bool(re.search(r'(?<!\w)' + re.escape(needle) + r'(?!\w)', haystack))
+
+
 def _match_name_to_master_id(name, master_data):
     """Tìm Mã ID trong criteria_master.json khớp với tên chỉ tiêu AI quét được.
     Trả về (ma_id, ten_hien_thi) hoặc (None, None) nếu không khớp.
@@ -310,23 +334,28 @@ def _match_name_to_master_id(name, master_data):
     if "dinh tinh" in norm_name or "identification" in norm_name:
         return "dinh_tinh", master_data.get("dinh_tinh", {}).get("ten_hien_thi", "Định tính (Nhóm I, II / Chung)")
 
-    # 3. Khớp chuỗi con (Substring matching)
+    # 3. Khớp chuỗi con có ranh giới từ (Whole-word/phrase guard)
     ash_words = {"tro", "ash", "ignition", "nung", "can"}
-    has_ash_scanned = any(w in norm_name for w in ash_words)
+    name_words = set(norm_name.split())
+    has_ash_scanned = bool(name_words & ash_words)
     for ma_id, config in master_data.items():
         ten_hien_thi = config.get("ten_hien_thi", "")
         norm_master = _normalize_name(ten_hien_thi)
-        if norm_master in norm_name or norm_name in norm_master:
-            has_ash_master = any(w in norm_master for w in ash_words)
+        if not norm_master:
+            continue
+        if _contains_whole_phrase(norm_name, norm_master) or _contains_whole_phrase(norm_master, norm_name):
+            master_words = set(norm_master.split())
+            has_ash_master = bool(master_words & ash_words)
             if has_ash_scanned != has_ash_master:
                 continue
             return ma_id, ten_hien_thi
             
     # 4. Khớp mờ (Fuzzy matching)
-    for ma_id, config in master_data.items():
-        ten_hien_thi = config.get("ten_hien_thi", "")
-        if _fuzzy_match(name, ten_hien_thi):
-            return ma_id, ten_hien_thi
+    if len(norm_name) > 2:
+        for ma_id, config in master_data.items():
+            ten_hien_thi = config.get("ten_hien_thi", "")
+            if _fuzzy_match(name, ten_hien_thi):
+                return ma_id, ten_hien_thi
             
     return None, None
 
@@ -762,7 +791,8 @@ KẾT QUẢ: Trả về JSON Array:
                 num_rows="dynamic",
                 hide_index=True,
                 use_container_width=True,
-                key=f"ho_so_comparison_editor_{editor_ver}"
+                key=f"ho_so_comparison_editor_{editor_ver}",
+                on_change=sync_ho_so_comparison_editor_callback,
             )
         
         # ── 4. BỘ XEM & SOI TÀI LIỆU SONG SONG (Side-by-Side Dual Document & Snippet Inspector) ──
@@ -938,22 +968,21 @@ KẾT QUẢ: Trả về JSON Array:
             for idx in range(len(checked_df)):
                 checked_df.at[idx, "STT"] = idx + 1
                 
-            # Xác định key cho từng chỉ tiêu
+            # Xác định key cho từng chỉ tiêu (neo theo _row_id bền vững qua drag-drop)
             master_data = _load_master()
             used_master_ids = set()
-            other_slot = 1
             hsnl_keys = []
             
             for idx, row in checked_df.iterrows():
                 ten = row["Tên Chỉ Tiêu"]
+                row_id = str(row["_row_id"])
                 ma_id, _ = _match_name_to_master_id(ten, master_data)
                 if ma_id and ma_id in TEMPLATE_SUPPORTED_CRITERIA and ma_id not in used_master_ids:
                     used_master_ids.add(ma_id)
                     hsnl_keys.append(ma_id)
                 else:
-                    ukey = f"__unmapped_{other_slot}"
+                    ukey = f"__unmapped_{row_id}"
                     hsnl_keys.append(ukey)
-                    other_slot += 1
             
             checked_df["_hsnl_key"] = hsnl_keys
             st.session_state.ho_so_sorted_df = checked_df
@@ -966,7 +995,8 @@ KẾT QUẢ: Trả về JSON Array:
         st.markdown("<h3 style='color: #0071e3;'>📋 Bước 2ab: Chọn Phương Pháp Mẫu Từ Thư Viện SOP</h3>", unsafe_allow_html=True)
         st.info("Hệ thống sẽ đối chiếu và gợi ý sẵn phương pháp mẫu từ thư viện SOP cho các chỉ tiêu phù hợp. Bạn có thể thay đổi hoặc chọn [AI tự bóc tách phương pháp].")
         
-        sorted_df = st.session_state.ho_so_sorted_df
+        sorted_df = _ensure_row_ids(st.session_state.ho_so_sorted_df)
+        st.session_state.ho_so_sorted_df = sorted_df
         
         if "ho_so_selected_sops" not in st.session_state:
             st.session_state.ho_so_selected_sops = {}
@@ -977,24 +1007,28 @@ KẾT QUẢ: Trả về JSON Array:
                 return op
             return f"{sop_library[op].get('ten_hien_thi', op)} ({op})"
             
-        # Hiển thị từng chỉ tiêu kèm chọn lựa SOP mẫu
+        # Hiển thị từng chỉ tiêu kèm chọn lựa SOP mẫu (khóa theo _row_id)
         with st.container(border=True):
             for idx, row in sorted_df.iterrows():
                 ten_ct = row["Tên Chỉ Tiêu"]
-                if ten_ct not in st.session_state.ho_so_selected_sops:
-                    auto_matched = _find_matched_sop(ten_ct, sop_library)
-                    st.session_state.ho_so_selected_sops[ten_ct] = auto_matched if auto_matched else "(AI tự bóc tách phương pháp)"
+                row_id = str(row["_row_id"])
+                if row_id not in st.session_state.ho_so_selected_sops:
+                    if ten_ct in st.session_state.ho_so_selected_sops:
+                        st.session_state.ho_so_selected_sops[row_id] = st.session_state.ho_so_selected_sops[ten_ct]
+                    else:
+                        auto_matched = _find_matched_sop(ten_ct, sop_library)
+                        st.session_state.ho_so_selected_sops[row_id] = auto_matched if auto_matched else "(AI tự bóc tách phương pháp)"
                     
-                current_sel = st.session_state.ho_so_selected_sops[ten_ct]
+                current_sel = st.session_state.ho_so_selected_sops[row_id]
                 if current_sel not in sop_options:
                     current_sel = "(AI tự bóc tách phương pháp)"
                     
-                st.session_state.ho_so_selected_sops[ten_ct] = st.selectbox(
+                st.session_state.ho_so_selected_sops[row_id] = st.selectbox(
                     f"Chỉ tiêu {idx+1}: {ten_ct}",
                     options=sop_options,
                     index=sop_options.index(current_sel),
                     format_func=format_sop_option,
-                    key=f"ho_so_sel_sop_{idx}"
+                    key=f"ho_so_sel_sop_{row_id}"
                 )
         
         c_back, c_next = st.columns(2)
@@ -1005,8 +1039,8 @@ KẾT QUẢ: Trả về JSON Array:
         with c_next:
             if st.button("➡️ Xác Nhận Phương Pháp & Tiếp Tục Sắp Xếp", type="primary", use_container_width=True):
                 for idx, row in sorted_df.iterrows():
-                    ten_ct = row["Tên Chỉ Tiêu"]
-                    st.session_state.ho_so_selected_sops[ten_ct] = st.session_state[f"ho_so_sel_sop_{idx}"]
+                    row_id = str(row["_row_id"])
+                    st.session_state.ho_so_selected_sops[row_id] = st.session_state[f"ho_so_sel_sop_{row_id}"]
                 st.session_state.ho_so_sop_done = True
                 st.rerun()
 
@@ -1050,9 +1084,12 @@ KẾT QUẢ: Trả về JSON Array:
         with c_next:
             if st.button("🚀 Bước 2: Chốt & Bóc Tách Chi Tiết", type="primary", use_container_width=True):
                 # Thu thập chỉ tiêu đã sắp xếp
+                sorted_df = _ensure_row_ids(sorted_df)
                 selected = []
                 for _, row in sorted_df.iterrows():
                     selected.append({
+                        "_row_id": str(row["_row_id"]),
+                        "_hsnl_key": str(row.get("_hsnl_key", "") or ""),
                         "ten": row["Tên Chỉ Tiêu"],
                         "duoc_dien": row.get("Dược điển", ""),
                         "tcnl": row.get("Tiêu chuẩn nguyên liệu", ""),
@@ -1071,12 +1108,17 @@ KẾT QUẢ: Trả về JSON Array:
                 hsnl_criteria = {}     
                 unmapped = []          # [{ten, ...}] — chỉ tiêu không khớp master (sẽ dùng tag hsnl)
                 used_master_ids = set()
+                key_to_row_id = {}     # {ma_id_or_hk: row_id}
 
-                for item in selected:
+                for item_idx, item in enumerate(selected):
+                    row_id = item.get("_row_id", "")
                     ma_id, _ = _match_name_to_master_id(item["ten"], master_data)
                     if ma_id and ma_id in TEMPLATE_SUPPORTED_CRITERIA and ma_id not in used_master_ids:
                         used_master_ids.add(ma_id)
                         mapped_criteria[ma_id] = ai_extraction_prompts.get(ma_id, "")
+                        if row_id:
+                            key_to_row_id[ma_id] = row_id
+                        item["_hsnl_key"] = ma_id
                         
                         # Nếu khớp với định tính chung, tự động kích hoạt các chỉ tiêu định tính con A-F
                         if ma_id == "dinh_tinh":
@@ -1084,20 +1126,36 @@ KẾT QUẢ: Trả về JSON Array:
                                 if sub_k not in used_master_ids:
                                     used_master_ids.add(sub_k)
                                     mapped_criteria[sub_k] = ai_extraction_prompts.get(sub_k, "")
+                                    if row_id:
+                                        key_to_row_id[sub_k] = row_id
                     else:
                         unmapped.append(item)
 
-                # Gán unmapped vào hsnl
-                hsnl_unmapped = {}  # {"__unmapped_N": prompt}
+                # Gán unmapped vào hsnl (khóa theo _row_id để giữ nguyên thứ tự drag-drop)
+                hsnl_unmapped = {}  # {"__unmapped_<row_id>": {...}}
                 other_slot = 1
                 for item in unmapped:
-                    ukey = f"__unmapped_{other_slot}"
+                    row_id = item.get("_row_id", "")
+                    ukey = f"__unmapped_{row_id}" if row_id else f"__unmapped_{other_slot}"
+                    while ukey in hsnl_unmapped:
+                        other_slot += 1
+                        ukey = f"__unmapped_{row_id}_{other_slot}"
+                    item["_hsnl_key"] = ukey
+                    if row_id:
+                        key_to_row_id[ukey] = row_id
                     limit_val = item.get("gioi_han_chot", "")
                     hsnl_unmapped[ukey] = {
                         "prompt": f"Tìm và bóc tách chỉ tiêu '{item['ten']}' (Giới hạn: {limit_val})",
-                        "ten_nguyen_ban": item["ten"]
+                        "ten_nguyen_ban": item["ten"],
+                        "_row_id": row_id,
                     }
                     other_slot += 1
+
+                # Cập nhật _hsnl_key đồng nhất trên sorted_df
+                sorted_df = sorted_df.copy()
+                sorted_df["_hsnl_key"] = [it["_hsnl_key"] for it in selected]
+                st.session_state.ho_so_sorted_df = sorted_df
+                st.session_state.ho_so_key_to_row_id = key_to_row_id
 
                 # Gộp hết vào một dict để gửi AI bóc tách (mapped_criteria + hsnl_criteria)
                 all_criteria_for_ai = {**mapped_criteria, **hsnl_criteria}
@@ -1235,6 +1293,7 @@ KẾT QUẢ: Trả về JSON Array:
                             json_data[k] = chot
                         else:
                             hsnl_raw_data[k] = {
+                                "_row_id": key_to_row_id.get(k, hsnl_unmapped.get(k, {}).get("_row_id", "")),
                                 "ten": master_data[k].get("ten_hien_thi", ten or k) if k in master_data else ten,
                                 "yeu_cau": yeu_cau,
                                 "gioi_han": gioi_han,
@@ -1285,9 +1344,12 @@ KẾT QUẢ: Trả về JSON Array:
 
                     # Đồng bộ hóa ho_so_hsnl_order dựa trên thứ tự người dùng đã kéo thả sắp xếp
                     ordered_hsnl_keys = []
-                    for idx, row in sorted_df.iterrows():
-                        hk = row["_hsnl_key"]
-                        if hk not in mapped_criteria:
+                    for _, row in sorted_df.iterrows():
+                        hk = row.get("_hsnl_key", "")
+                        if hk and hk not in mapped_criteria and hk in hsnl_raw_data and hk not in ordered_hsnl_keys:
+                            ordered_hsnl_keys.append(hk)
+                    for hk in hsnl_raw_data.keys():
+                        if hk not in ordered_hsnl_keys:
                             ordered_hsnl_keys.append(hk)
                     st.session_state.ho_so_hsnl_order = ordered_hsnl_keys
 
@@ -1546,10 +1608,18 @@ def render_ho_so_phase_2():
                             if alt_name and alt_name not in ["XOA_HANG", ""]:
                                 criteria_name = alt_name
                         
-                        # Sử dụng SOP đã chọn trước ở Bước 2ab nếu có
-                        sop_choice = st.session_state.get("ho_so_selected_sops", {}).get(criteria_name, "(AI tự bóc tách phương pháp)")
+                        # Sử dụng SOP đã chọn trước ở Bước 2ab nếu có (ưu tiên tra theo _row_id)
+                        selected_sops = st.session_state.get("ho_so_selected_sops", {})
+                        mapped_row_id = st.session_state.get("ho_so_key_to_row_id", {}).get(k, "")
+                        if mapped_row_id and mapped_row_id in selected_sops:
+                            sop_choice = selected_sops[mapped_row_id]
+                        else:
+                            sop_choice = selected_sops.get(criteria_name, "(AI tự bóc tách phương pháp)")
                         if sop_choice != "(AI tự bóc tách phương pháp)" and sop_choice in sop_library:
-                            st.session_state[f"edit_crit_{k}"] = sop_library[sop_choice].get("noi_dung_sop", "")
+                            lib_sop = sop_library[sop_choice].get("noi_dung_sop", "")
+                            if not st.session_state.get("ho_so_bilingual", True):
+                                lib_sop = clean_bilingual_slashes_to_vietnamese(lib_sop)
+                            st.session_state[f"edit_crit_{k}"] = lib_sop
                         else:
                             st.session_state[f"edit_crit_{k}"] = extracted_json[k]
 
@@ -1719,10 +1789,18 @@ def render_ho_so_phase_2():
             
             # Ô phương pháp chốt
             if f"edit_hsnl_pp_{hk}" not in st.session_state:
-                # Sử dụng SOP đã chọn trước ở Bước 2ab nếu có
-                sop_choice = st.session_state.get("ho_so_selected_sops", {}).get(h_label, "(AI tự bóc tách phương pháp)")
+                # Sử dụng SOP đã chọn trước ở Bước 2ab nếu có (ưu tiên tra theo _row_id)
+                selected_sops = st.session_state.get("ho_so_selected_sops", {})
+                h_row_id = h_data.get("_row_id") or st.session_state.get("ho_so_key_to_row_id", {}).get(hk, "")
+                if h_row_id and h_row_id in selected_sops:
+                    sop_choice = selected_sops[h_row_id]
+                else:
+                    sop_choice = selected_sops.get(h_label, "(AI tự bóc tách phương pháp)")
                 if sop_choice != "(AI tự bóc tách phương pháp)" and sop_choice in sop_library:
-                    st.session_state[f"edit_hsnl_pp_{hk}"] = sop_library[sop_choice].get("noi_dung_sop", h_chot)
+                    lib_sop = sop_library[sop_choice].get("noi_dung_sop", h_chot)
+                    if not st.session_state.get("ho_so_bilingual", True):
+                        lib_sop = clean_bilingual_slashes_to_vietnamese(lib_sop)
+                    st.session_state[f"edit_hsnl_pp_{hk}"] = lib_sop
                 else:
                     st.session_state[f"edit_hsnl_pp_{hk}"] = h_chot
             st.text_area(
@@ -1775,6 +1853,9 @@ def render_ho_so_phase_2():
             for k in run_ai_criteria.keys():
                 if k in final_json and final_json[k] not in ["XOA_HANG", "XOA_DONG"]:
                     final_json[k] = st.session_state.get(f"edit_crit_{k}", final_json[k])
+                    if k.startswith("chi_tieu_khac_"):
+                        name_key = k.replace("chi_tieu_khac_", "ten_chi_tieu_khac_")
+                        final_json[name_key] = st.session_state.get(f"edit_crit_name_{k}", final_json.get(name_key, ""))
 
             # Thu thập dữ liệu hsnl (chỉ tiêu KHÔNG có bảng)
             hsnl_slot = 0
@@ -1787,13 +1868,14 @@ def render_ho_so_phase_2():
                 hsnl_slot += 1
                 used_hsnl_slot_max = hsnl_slot
                 ten_raw = st.session_state.get(f"edit_hsnl_ct_{hk}", h_data.get("ten", ""))
+                yc_raw = st.session_state.get(f"edit_hsnl_yc_{hk}", h_data.get("yeu_cau", ""))
                 gh_raw = st.session_state.get(f"edit_hsnl_gh_{hk}", h_data.get("gioi_han", ""))
                 pp_raw = st.session_state.get(f"edit_hsnl_pp_{hk}", h_chot)
                 
                 # Format cột 1: In đậm STT + Tên chỉ tiêu, xuống dòng là Giới hạn
                 final_json[f"hsnl_ct_{hsnl_slot}"] = f"<b>{hsnl_slot}. {ten_raw}</b>"
                 final_json[f"hsnl_gh_{hsnl_slot}"] = gh_raw
-                final_json[f"hsnl_yc_{hsnl_slot}"] = ""
+                final_json[f"hsnl_yc_{hsnl_slot}"] = yc_raw
                 
                 # Format cột 2: Phương pháp thử + chốt dòng Kết quả:
                 if pp_raw and not pp_raw.strip().endswith("Kết quả:") and not pp_raw.strip().endswith("Kết quả"):
@@ -2245,7 +2327,11 @@ def render_ho_so_phase_3():
         
         with st.expander("📥 Lưu làm Hồ Sơ Mẫu (click để mở)", expanded=False):
             json_data_debug = st.session_state.get("ho_so_json_data", {})
-            ten_nl_default = json_data_debug.get("ten_hang", json_data_debug.get("ten_nguyen_lieu", ""))
+            ten_nl_default = (
+                json_data_debug.get("ten_thuong_mai")
+                or json_data_debug.get("ten_hang")
+                or json_data_debug.get("ten_nguyen_lieu", "")
+            )
             
             col_s1, col_s2 = st.columns([2, 1])
             with col_s1:
@@ -2274,34 +2360,76 @@ def render_ho_so_phase_3():
             
             if st.button("💾 Lưu vào Thư Viện Hồ Sơ Mẫu", type="primary", key="btn_luu_ho_so_mau"):
                 try:
-                    import os, json, time as _time
+                    import time as _time
                     from datetime import datetime
                     
-                    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-                    lib_path = os.path.join(base_dir, "style_examples_library.json")
+                    lib_path = resolve_repo_path("style_examples_library.json")
                     
-                    # Load thư viện
-                    if os.path.exists(lib_path):
-                        with open(lib_path, 'r', encoding='utf-8') as f:
-                            lib_data = json.load(f)
-                    else:
-                        lib_data = {"_meta": {}}
+                    # Load thư viện an toàn (không ghi đè nếu file gốc bị hỏng)
+                    lib_data, lib_meta = safe_read_json(
+                        lib_path,
+                        default_factory=lambda: {"_meta": {}},
+                        expected_type=dict,
+                        allow_overwrite_on_corrupt=False,
+                    )
+                    if not lib_meta["ok"]:
+                        st.error(
+                            f"❌ Không thể đọc {os.path.basename(lib_path)}: {lib_meta['error']}. "
+                            "Dữ liệu gốc được giữ nguyên (không ghi đè)."
+                        )
+                        raise ValueError(lib_meta["error"] or "style_examples_library.json corrupt")
                     
-                    # Bóc tách ví dụ chi tiết từ json_data
-                    extracted = st.session_state.get("ho_so_extracted_json", {})
+                    # Bóc tách ví dụ chi tiết từ ho_so_json_data (mapped) và ho_so_hsnl_raw_data (hsnl)
+                    json_data_src = st.session_state.get("ho_so_json_data") or st.session_state.get("ho_so_extracted_json", {})
+                    run_ai_keys = list(st.session_state.get("ho_so_run_ai_criteria", {}).keys())
+                    master_data = st.session_state.get("ho_so_master_data", {})
+                    if not run_ai_keys and isinstance(json_data_src, dict):
+                        run_ai_keys = [k for k in master_data.keys() if k in json_data_src]
+                    for extra_dl in ("dinh_luong", "dinh_luong_hplc"):
+                        if extra_dl in json_data_src and extra_dl not in run_ai_keys:
+                            run_ai_keys.append(extra_dl)
+
                     vi_du_list = []
-                    for ct_id, ct_val in extracted.items():
+                    seen_example_keys = set()
+                    for ct_id in run_ai_keys:
+                        if ct_id in seen_example_keys or ct_id == "dinh_tinh":
+                            continue
+                        seen_example_keys.add(ct_id)
+                        ct_val = json_data_src.get(ct_id, "")
                         if isinstance(ct_val, dict):
                             ten_ct = ct_val.get("ten", ct_id) or ct_id
-                            chot = ct_val.get("chot", "").strip()
-                            if chot and chot not in ["XOA_HANG", "XOA_DONG", ""] and len(chot) > 20:
-                                vi_du_list.append({
-                                    "ten_chi_tieu": ten_ct,
-                                    "noi_dung_mau": chot[:1200]
-                                })
+                            chot = str(ct_val.get("chot", "") or "").strip()
+                        else:
+                            if ct_id.startswith("chi_tieu_khac_"):
+                                name_k = ct_id.replace("chi_tieu_khac_", "ten_chi_tieu_khac_")
+                                ten_ct = str(json_data_src.get(name_k, "") or "").strip() or master_data.get(ct_id, {}).get("ten_hien_thi", ct_id)
+                            else:
+                                ten_ct = master_data.get(ct_id, {}).get("ten_hien_thi", ct_id) or ct_id
+                            chot = str(ct_val or "").strip()
+                        if chot and chot not in ["XOA_HANG", "XOA_DONG", "DT_XOA", ""] and len(chot) > 20:
+                            vi_du_list.append({
+                                "ten_chi_tieu": ten_ct,
+                                "noi_dung_mau": chot[:1200]
+                            })
+
+                    hsnl_raw = st.session_state.get("ho_so_hsnl_raw_data", {})
+                    hsnl_order = st.session_state.get("ho_so_hsnl_order") or list(hsnl_raw.keys())
+                    for hk in hsnl_order:
+                        h_item = hsnl_raw.get(hk, {})
+                        if not isinstance(h_item, dict):
+                            continue
+                        raw_chot = str(h_item.get("chot", "") or "").strip()
+                        if raw_chot in ["XOA_HANG", "XOA_DONG", ""]:
+                            continue
+                        chot = str(st.session_state.get(f"edit_hsnl_pp_{hk}", raw_chot) or "").strip()
+                        if chot and chot not in ["XOA_HANG", "XOA_DONG", ""] and len(chot) > 20:
+                            ten_ct = str(st.session_state.get(f"edit_hsnl_ct_{hk}", h_item.get("ten", hk)) or hk).strip()
+                            vi_du_list.append({
+                                "ten_chi_tieu": ten_ct,
+                                "noi_dung_mau": chot[:1200]
+                            })
                     
                     # Tạo entry mới
-                    import re, unicodedata
                     name = ten_nl_save.lower().strip()
                     name = unicodedata.normalize('NFD', name)
                     name = ''.join(c for c in name if unicodedata.category(c) != 'Mn')
@@ -2320,8 +2448,8 @@ def render_ho_so_phase_3():
                         "vi_du_chi_tiet": vi_du_list[:8]  # Tối đa 8 chỉ tiêu
                     }
                     
-                    with open(lib_path, 'w', encoding='utf-8') as f:
-                        json.dump(lib_data, f, ensure_ascii=False, indent=4)
+                    atomic_write_json(lib_path, lib_data, indent=4)
+                    invalidate_instruction_cache()
                     
                     st.success(f"✅ Đã lưu hồ sơ **'{ten_nl_save}'** vào Thư Viện Mẫu! ({len(vi_du_list)} chỉ tiêu mẫu)")
                     st.info("💡 Vào tab **🎨 Training AI** → **Thư Viện Hồ Sơ Mẫu** → **Phân Tích Phong Cách** để cập nhật AI.")
@@ -2671,6 +2799,8 @@ def render_ho_so():
                     del st.session_state.ho_so_selected_sops
                 if "ho_so_hsnl_order" in st.session_state:
                     del st.session_state.ho_so_hsnl_order
+                if "ho_so_key_to_row_id" in st.session_state:
+                    del st.session_state.ho_so_key_to_row_id
 
                 st.session_state.ho_so_phase = 1
                 time.sleep(1)

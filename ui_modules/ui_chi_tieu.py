@@ -5,26 +5,46 @@ import time
 import streamlit.components.v1 as components
 from core.doc_processor import invalidate_instruction_cache
 from core.key_manager import get_default_model_for_task
+from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
 _parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _component_dir = os.path.join(_parent_dir, "core", "drag_drop_component")
 _drag_drop_reorder = components.declare_component("drag_drop_reorder", path=_component_dir)
 
 
-CRITERIA_FILE = "criteria_master.json"
-METHOD_FILE = "method_library.json"
+CRITERIA_FILE = resolve_repo_path("criteria_master.json")
+METHOD_FILE = resolve_repo_path("method_library.json")
+
+
+def _safe_st_error(msg: str):
+    try:
+        st.error(msg)
+    except Exception:
+        pass
+
 
 def load_json(filepath):
-    if os.path.exists(filepath):
-        with open(filepath, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    return {}
+    target = resolve_repo_path(filepath)
+    data, meta = safe_read_json(
+        target,
+        default_factory=dict,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+    )
+    if not meta["ok"]:
+        _safe_st_error(
+            f"❌ Không thể đọc tệp dữ liệu ({os.path.basename(target)}): {meta['error']}. "
+            "Dữ liệu gốc được giữ nguyên (không ghi đè)."
+        )
+        return {}
+    return data
+
 
 def save_json(filepath, data):
-    with open(filepath, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
+    target = resolve_repo_path(filepath)
+    atomic_write_json(target, data, indent=4)
     # [E1] Xóa cache khi file criteria_master hoặc method_library thay đổi
-    if "criteria_master" in filepath or "method_library" in filepath:
+    if "criteria_master" in target or "method_library" in target:
         invalidate_instruction_cache()
 
 def update_item_keep_order(old_key, new_key, new_val, data_dict):
@@ -181,7 +201,26 @@ def render_chi_tieu():
         for skey in ["new_criteria_id_input", "add_ten_moi", "add_dich_val", "add_lenh_val", "add_training_val", "add_coa_val", "add_dd_val", "add_moa_val", "add_phuong_phap_moi", "add_bang_moi", "add_examples_val"]:
             if skey in st.session_state:
                 st.session_state[skey] = "" if isinstance(st.session_state[skey], str) else []
-        keys_to_del = [k for k in st.session_state.keys() if k.startswith("edit_")]
+        _eid = st.session_state.get("editing_criteria_id")
+        _chi_tieu_edit_prefixes = (
+            "edit_chi_tieu_",
+            "edit_dich_val_",
+            "edit_lenh_val_",
+            "edit_training_val_",
+            "edit_coa_val_",
+            "edit_dd_val_",
+            "edit_moa_val_",
+            "edit_examples_val_",
+            "edit_methods_",
+            "edit_bang_",
+            "edit_loai_",
+            "edit_muc_",
+        )
+        _exact_eid_keys = {f"edit_id_{_eid}", f"edit_ten_{_eid}"} if _eid else set()
+        keys_to_del = [
+            k for k in st.session_state.keys()
+            if k.startswith(_chi_tieu_edit_prefixes) or k in _exact_eid_keys
+        ]
         for k in keys_to_del:
             del st.session_state[k]
         st.session_state.editing_criteria_id = None

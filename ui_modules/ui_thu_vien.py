@@ -5,20 +5,41 @@ import time
 import streamlit.components.v1 as components
 from core.doc_processor import invalidate_instruction_cache
 from core.key_manager import get_default_model_for_task
+from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
-METHOD_FILE = "method_library.json"
+METHOD_FILE = resolve_repo_path("method_library.json")
 
 _parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _component_dir = os.path.join(_parent_dir, "core", "drag_drop_component")
 _drag_drop_reorder = components.declare_component("drag_drop_reorder", path=_component_dir)
 
+
+def _safe_st_error(msg: str):
+    try:
+        st.error(msg)
+    except Exception:
+        pass
+
+
 def load_method_lib():
-    if os.path.exists(METHOD_FILE):
-        with open(METHOD_FILE, 'r', encoding='utf-8') as f: return json.load(f)
-    return {}
+    target = resolve_repo_path(METHOD_FILE)
+    data, meta = safe_read_json(
+        target,
+        default_factory=dict,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+    )
+    if not meta["ok"]:
+        _safe_st_error(
+            f"❌ Không thể đọc thư viện phương pháp ({os.path.basename(target)}): {meta['error']}. "
+            "Dữ liệu gốc được giữ nguyên (không ghi đè)."
+        )
+        return {}
+    return data
+
 
 def save_method_lib(data):
-    with open(METHOD_FILE, 'w', encoding='utf-8') as f: json.dump(data, f, ensure_ascii=False, indent=4)
+    atomic_write_json(resolve_repo_path(METHOD_FILE), data, indent=4)
     # [E1] Xóa cache khi method_library thay đổi
     invalidate_instruction_cache()
 
@@ -61,15 +82,20 @@ def render_thu_vien():
     lib_data = load_method_lib()
     
     # Load criteria tags to auto-suggest
-    criteria_file = "criteria_master.json"
+    criteria_file = resolve_repo_path("criteria_master.json")
     criteria_keys = []
-    if os.path.exists(criteria_file):
-        try:
-            with open(criteria_file, 'r', encoding='utf-8') as f:
-                c_data = json.load(f)
-                criteria_keys = sorted(list(c_data.keys()))
-        except Exception:
-            pass
+    c_data, c_meta = safe_read_json(
+        criteria_file,
+        default_factory=dict,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+    )
+    if not c_meta["ok"]:
+        _safe_st_error(
+            f"❌ Không thể đọc danh mục chỉ tiêu ({os.path.basename(criteria_file)}): {c_meta['error']}."
+        )
+    elif isinstance(c_data, dict):
+        criteria_keys = sorted(list(c_data.keys()))
     criteria_options = [""] + criteria_keys
 
     tab1, tab2 = st.tabs(["🔍 Quản lý, Chỉnh sửa & Sắp xếp", "➕ Thêm Phương pháp Mới"])

@@ -23,11 +23,12 @@ from typing import Callable
 
 import requests
 
+from core.storage import BASE_DIR, atomic_write_json, get_path_lock, safe_read_json
+
 REPO_OWNER = "hoangdanh293"
 REPO_NAME = "QC-AI"
 BRANCH = "main"
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION_FILE = "app_version.json"
 GITHUB_TOKEN_FILE = "github_token.json"
 UPDATER_CACHE_FILE = "updater_cache.json"
@@ -113,33 +114,8 @@ def _file_sha256(path: str) -> str:
 
 
 def _atomic_write_json(path: str, data: object, indent: int = 2) -> None:
-    """Atomically write JSON data via temp file in same directory + fsync + os.replace."""
-    abs_target = os.path.abspath(path)
-    parent = os.path.dirname(abs_target)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=parent or ".",
-            prefix=".tmp_",
-            suffix=".json",
-            delete=False,
-        ) as f:
-            tmp_path = f.name
-            json.dump(data, f, ensure_ascii=False, indent=indent)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, abs_target)
-    except Exception:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-        raise
+    """Atomically write JSON data via core.storage.atomic_write_json (no .bak churn)."""
+    atomic_write_json(path, data, indent=indent, backup=False)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -148,14 +124,16 @@ def _atomic_write_json(path: str, data: object, indent: int = 2) -> None:
 
 def _load_updater_cache(base_dir: str = BASE_DIR) -> dict:
     path = os.path.join(base_dir, UPDATER_CACHE_FILE)
-    if not os.path.isfile(path):
+    data, meta = safe_read_json(
+        path,
+        default_factory=dict,
+        create_if_missing=False,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+    )
+    if not meta["ok"] or meta["status"] == "missing":
         return {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    return data
 
 
 def _save_updater_cache(cache: dict, base_dir: str = BASE_DIR) -> None:
@@ -180,14 +158,16 @@ def load_github_token(base_dir: str = BASE_DIR) -> str:
     if env_tok:
         return env_tok
     path = os.path.join(base_dir, GITHUB_TOKEN_FILE)
-    if not os.path.exists(path):
+    data, meta = safe_read_json(
+        path,
+        default_factory=dict,
+        create_if_missing=False,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+    )
+    if not meta["ok"] or meta["status"] == "missing":
         return ""
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return str(data.get("token", "")).strip()
-    except Exception:
-        return ""
+    return str(data.get("token", "")).strip()
 
 
 def save_github_token(token: str, base_dir: str = BASE_DIR) -> None:
@@ -277,15 +257,21 @@ def get_local_version(base_dir: str = BASE_DIR) -> dict:
     path = os.path.join(base_dir, VERSION_FILE)
     app_ver: dict | None = None
     app_ver_mtime = 0.0
-    if os.path.isfile(path):
-        try:
-            app_ver_mtime = os.path.getmtime(path)
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
+    with get_path_lock(path):
+        if os.path.isfile(path):
+            try:
+                app_ver_mtime = os.path.getmtime(path)
+            except OSError:
+                app_ver_mtime = 0.0
+            data, meta = safe_read_json(
+                path,
+                default_factory=dict,
+                create_if_missing=False,
+                expected_type=dict,
+                allow_overwrite_on_corrupt=False,
+            )
+            if meta["ok"] and meta["status"] == "ok":
                 app_ver = data
-        except Exception:
-            app_ver = None
 
     app_ver_sha = str((app_ver or {}).get("commit_sha", "")).strip()
 
@@ -333,38 +319,41 @@ def smart_merge_dict_json(local_path: str, incoming_path: str) -> tuple[bool, in
     Existing local keys are preserved untouched; only missing keys are added.
     Returns (changed, added_count).
     """
-    try:
-        with open(incoming_path, "r", encoding="utf-8") as f:
-            incoming = json.load(f)
-    except Exception:
+    incoming, inc_meta = safe_read_json(
+        incoming_path,
+        default_factory=dict,
+        create_if_missing=False,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+    )
+    if not inc_meta["ok"] or inc_meta["status"] == "missing":
         return False, 0
 
-    if not isinstance(incoming, dict):
+    with get_path_lock(local_path):
+        local, local_meta = safe_read_json(
+            local_path,
+            default_factory=dict,
+            create_if_missing=False,
+            expected_type=dict,
+            allow_overwrite_on_corrupt=False,
+        )
+        if local_meta["status"] == "missing":
+            _atomic_write_json(local_path, incoming, indent=4)
+            return True, len(incoming)
+
+        if not local_meta["ok"]:
+            return False, 0
+
+        added = 0
+        for k, v in incoming.items():
+            if k not in local:
+                local[k] = v
+                added += 1
+
+        if added > 0:
+            _atomic_write_json(local_path, local, indent=4)
+            return True, added
         return False, 0
-
-    if not os.path.exists(local_path):
-        _atomic_write_json(local_path, incoming, indent=4)
-        return True, len(incoming)
-
-    try:
-        with open(local_path, "r", encoding="utf-8") as f:
-            local = json.load(f)
-    except Exception:
-        local = {}
-
-    if not isinstance(local, dict):
-        return False, 0
-
-    added = 0
-    for k, v in incoming.items():
-        if k not in local:
-            local[k] = v
-            added += 1
-
-    if added > 0:
-        _atomic_write_json(local_path, local, indent=4)
-        return True, added
-    return False, 0
 
 
 def smart_merge_model_config(local_path: str, incoming_path: str) -> tuple[bool, int]:
@@ -372,47 +361,50 @@ def smart_merge_model_config(local_path: str, incoming_path: str) -> tuple[bool,
     Merge provider model lists: preserve all local models and append new ones from GitHub.
     Returns (changed, added_count).
     """
-    try:
-        with open(incoming_path, "r", encoding="utf-8") as f:
-            incoming = json.load(f)
-    except Exception:
+    incoming, inc_meta = safe_read_json(
+        incoming_path,
+        default_factory=dict,
+        create_if_missing=False,
+        expected_type=dict,
+        allow_overwrite_on_corrupt=False,
+    )
+    if not inc_meta["ok"] or inc_meta["status"] == "missing":
         return False, 0
 
-    if not isinstance(incoming, dict):
+    with get_path_lock(local_path):
+        local, local_meta = safe_read_json(
+            local_path,
+            default_factory=dict,
+            create_if_missing=False,
+            expected_type=dict,
+            allow_overwrite_on_corrupt=False,
+        )
+        if local_meta["status"] == "missing":
+            _atomic_write_json(local_path, incoming, indent=4)
+            return True, sum(len(v) for v in incoming.values() if isinstance(v, list))
+
+        if not local_meta["ok"]:
+            return False, 0
+
+        added = 0
+        for provider, models in incoming.items():
+            if not isinstance(models, list):
+                continue
+            if provider not in local or not isinstance(local[provider], list):
+                local[provider] = list(models)
+                added += len(models)
+            else:
+                existing_set = set(local[provider])
+                for m in models:
+                    if m not in existing_set:
+                        local[provider].append(m)
+                        existing_set.add(m)
+                        added += 1
+
+        if added > 0:
+            _atomic_write_json(local_path, local, indent=4)
+            return True, added
         return False, 0
-
-    if not os.path.exists(local_path):
-        _atomic_write_json(local_path, incoming, indent=4)
-        return True, sum(len(v) for v in incoming.values() if isinstance(v, list))
-
-    try:
-        with open(local_path, "r", encoding="utf-8") as f:
-            local = json.load(f)
-    except Exception:
-        local = {}
-
-    if not isinstance(local, dict):
-        return False, 0
-
-    added = 0
-    for provider, models in incoming.items():
-        if not isinstance(models, list):
-            continue
-        if provider not in local or not isinstance(local[provider], list):
-            local[provider] = list(models)
-            added += len(models)
-        else:
-            existing_set = set(local[provider])
-            for m in models:
-                if m not in existing_set:
-                    local[provider].append(m)
-                    existing_set.add(m)
-                    added += 1
-
-    if added > 0:
-        _atomic_write_json(local_path, local, indent=4)
-        return True, added
-    return False, 0
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -1197,9 +1189,33 @@ def apply_update(
 
 def trigger_restart(base_dir: str = BASE_DIR) -> None:
     """Signal run_app.py to restart Streamlit with updated source files."""
-    restart_file = os.path.join(base_dir, "restart.txt")
-    with open(restart_file, "w", encoding="utf-8") as f:
-        f.write("restart")
+    restart_file = os.path.abspath(os.path.join(base_dir, "restart.txt"))
+    parent = os.path.dirname(restart_file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = ""
+    with get_path_lock(restart_file):
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=parent or ".",
+                prefix=".restart.txt.tmp_",
+                suffix=".txt",
+                delete=False,
+            ) as f:
+                tmp_path = f.name
+                f.write("restart")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, restart_file)
+        except Exception:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
 
 
 def _cli_main() -> int:

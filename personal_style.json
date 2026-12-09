@@ -27,8 +27,8 @@
             "tinh_thich_hop": "Tính thích hợp hệ thống: RSD không quá X% trên Y lần đo lặp lại"
         },
         "cau_truc_hplc": "Chia làm 2 phần rõ rệt: A. Điều kiện sắc ký (Cột, Detector, Tốc độ dòng, Nhiệt độ, Thể tích tiêm) và B. Nội dung chi tiết (Pha động, Chuẩn bị dung dịch chuẩn/thử/trắng, Tính thích hợp hệ thống, Công thức tính).",
-        "cau_truc_tlc": "Trình bày theo trình tự: Bản mỏng $\rightarrow$ Pha động $\rightarrow$ Chuẩn bị dung dịch thử/đối chiếu $\rightarrow$ Cách chấm/Lượng chấm $\rightarrow$ Triển khai $\rightarrow$ Hiện màu/Phát hiện $\rightarrow$ Kết quả yêu cầu.",
-        "cau_truc_chuan_do": "Mô tả: Pha chế thuốc thử $\rightarrow$ Chuẩn hóa dung dịch (nếu có) $\rightarrow$ Quy trình chuẩn độ $\rightarrow$ Hệ số tương đương (1ml tương đương X mg) $\rightarrow$ Công thức tính %NT và %CFK.",
+        "cau_truc_tlc": "Trình bày theo trình tự: Bản mỏng → Pha động → Chuẩn bị dung dịch thử/đối chiếu → Cách chấm/Lượng chấm → Triển khai → Hiện màu/Phát hiện → Kết quả yêu cầu.",
+        "cau_truc_chuan_do": "Mô tả: Pha chế thuốc thử → Chuẩn hóa dung dịch (nếu có) → Quy trình chuẩn độ → Hệ số tương đương (1ml tương đương X mg) → Công thức tính %NT và %CFK.",
         "cau_truc_dinh_tinh": "Gộp tất cả các phép thử định tính vào một chỉ tiêu duy nhất 'Định tính', sau đó chia nhỏ thành các mục A, B, C... (ví dụ: A. Phổ IR, B. HPLC, C. Phản ứng hóa học).",
         "cach_viet_gioi_han": "Viết dưới dạng 'Yêu cầu: [Giá trị giới hạn tiếng Việt] / [Giá trị giới hạn tiếng Anh].' Đối với các chỉ tiêu định tính, viết 'Yêu cầu: Dương tính với... / Positive for...'.",
         "cach_bat_dau_sop": "Bắt đầu bằng 'Tiến hành:' hoặc 'Phương pháp thử:' sau đó là các bước mô tả hành động cụ thể (Hòa tan, Cân, Thêm, Lắc, Đo).",

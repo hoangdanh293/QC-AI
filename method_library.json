@@ -93,8 +93,7 @@
             "dung_dich_chuan": "Tên và nồng độ dung dịch chuẩn độ (VD: KOH 0.1N)",
             "chi_thi": "Tên chất chỉ thị màu",
             "dien_cuc_chuan_do": "Điện cực sử dụng (nếu có)",
-            "diem_ket_thuc": "Sự chuyển màu tại điểm kết thúc",
-            "None": "None"
+            "diem_ket_thuc": "Sự chuyển màu tại điểm kết thúc"
         },
         "vi_du_mau": [
             {
@@ -245,10 +244,7 @@
         ],
         "cau_truc_dau_ra": {
             "khoi_luong_mau": "Khối lượng mẫu cần cân",
-            "nhiet_do_nung": [
-                "Nhiệt độ sấy (°C)",
-                "Nhiệt độ nung (°C) và thời gian nung (giờ) hoặc đến khi khối lượng không đổi"
-            ],
+            "nhiet_do_nung": "Nhiệt độ sấy (°C) và nhiệt độ nung (°C)",
             "thoi_gian": "Thời gian sấy hoặc nung (giờ) hoặc đến khi khối lượng không đổi"
         }
     },
@@ -319,6 +315,28 @@
             "dinh_tinh_d": "Có dạng \"D.\" (VD: D. Phản ứng của Chloride)",
             "dinh_tinh_e": "Có dạng \"E.\" (VD: E. Phản ứng của Chloride)",
             "dinh_tinh_f": "Có dạng \"F. \" (VD: A. Phản ứng của Chloride)"
+        }
+    },
+    "dien_di_mao_quan": {
+        "ten_phuong_phap": "Điện di mao quản (CE)",
+        "tu_khoa_nhan_dien": [
+            "capillary electrophoresis",
+            "điện di mao quản",
+            "capillary",
+            "mao quản",
+            "electrophoresis"
+        ],
+        "tu_khoa_loai_tru": [
+            "hplc",
+            "tlc",
+            "gas"
+        ],
+        "cau_truc_dau_ra": {
+            "mao_quan": "Loại mao quản, kích thước (chiều dài tổng/hiệu dụng, đường kính trong)",
+            "dem_dien_di": "Thành phần và pH dung dịch đệm nền",
+            "dien_ap": "Điện áp và nhiệt độ vận hành",
+            "detector": "Bước sóng hoặc loại detector phát hiện",
+            "chuan_bi_mau": "Cách pha dung dịch thử và dung dịch đối chiếu"
         }
     }
 }

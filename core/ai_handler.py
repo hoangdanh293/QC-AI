@@ -1,14 +1,19 @@
+import base64
+import logging
 import random
 import time
 from google import genai
 from google.genai import types
 import openai
+from core.crypto_utils import is_encrypted
 from core.key_manager import (
     GOOGLE_MODEL_ALIASES,
     get_active_keys,
     get_default_model_for_task,
     resolve_model_alias,
 )
+
+logger = logging.getLogger(__name__)
 
 GOOGLE_FALLBACK_MODELS = [
     "gemini-4-hydrogen",
@@ -18,15 +23,40 @@ GOOGLE_FALLBACK_MODELS = [
     "gemma-4-26b-a4b-it",
 ]
 
+_GEMINI_25_THINKING_BUDGETS = {
+    "none": 0,
+    "off": 0,
+    "disabled": 0,
+    "minimal": 0,
+    "low": 1024,
+    "medium": 4096,
+    "high": 8192,
+    "xhigh": 16384,
+    "auto": -1,
+    "dynamic": -1,
+}
+
 
 def _resolve_google_model(model: str) -> str:
     """Map legacy/short Google model names to live API model IDs."""
     return resolve_model_alias(model)
 
 
+def _is_usable_key(ks) -> bool:
+    """Return True if key_string is non-empty, decrypted, and usable."""
+    if not isinstance(ks, str):
+        return False
+    cleaned = ks.strip()
+    return (
+        bool(cleaned)
+        and cleaned != "[GIẢI MÃ THẤT BẠI]"
+        and not is_encrypted(cleaned)
+    )
+
+
 def _get_keys_to_try(provider: str, model: str) -> list[str]:
     """Fetch active keys for (provider, model), falling back to provider-wide active keys."""
-    keys_to_try = get_active_keys(provider, model)
+    keys_to_try = [ks for ks in (get_active_keys(provider, model) or []) if _is_usable_key(ks)]
     if not keys_to_try:
         from core.key_manager import load_api_keys
         try:
@@ -35,8 +65,7 @@ def _get_keys_to_try(provider: str, model: str) -> list[str]:
                 item["key_string"] for item in key_data.get("keys", [])
                 if item.get("provider") == provider
                 and item.get("is_active") is True
-                and item.get("key_string", "")
-                and item.get("key_string", "") != "[GIẢI MÃ THẤT BẠI]"
+                and _is_usable_key(item.get("key_string", ""))
             ]
         except Exception:
             pass
@@ -94,6 +123,162 @@ def _build_google_client(key: str):
     )
 
 
+def _expects_array_output(system_instruction: str, user_content: str = "") -> bool:
+    """Return True when system_instruction or user_content explicitly expects a JSON array."""
+    combined = f"{system_instruction or ''}\n{user_content or ''}".lower()
+    return (
+        "json array" in combined
+        or "mang rong: []" in combined
+        or "mảng rỗng: []" in combined
+        or "tra ve duy nhat mot json array" in combined
+        or "trả về duy nhất một json array" in combined
+        or "mảng json" in combined
+    )
+
+
+def _build_gemma_json_prefix(system_instruction: str, user_content: str = "", is_json: bool = False) -> str:
+    """Build JSON framing prefix for legacy Gemma paths without forcing '{' on array prompts."""
+    if not is_json:
+        return ""
+    if _expects_array_output(system_instruction, user_content):
+        return (
+            "CRITICAL INSTRUCTION: Your response MUST be ONLY a valid JSON array. "
+            "Start your response IMMEDIATELY with '[' and end with ']'. "
+            "No preamble, no explanation, no markdown code blocks.\n\n"
+        )
+    return (
+        "CRITICAL INSTRUCTION: Your response MUST be ONLY a valid JSON object. "
+        "Start your response IMMEDIATELY with '{' and end with '}'. "
+        "No preamble, no explanation, no markdown code blocks.\n\n"
+    )
+
+
+def _build_thinking_config(target_model: str, thinking_level) -> types.ThinkingConfig | None:
+    """Build generation-appropriate ThinkingConfig for Gemini models (omit for Gemma/others)."""
+    if thinking_level is None:
+        return None
+    bare_model = (target_model or "").lower().removeprefix("models/")
+    if "gemma" in bare_model:
+        return None
+
+    raw_val = thinking_level.value if isinstance(thinking_level, types.ThinkingLevel) else thinking_level
+
+    # Gemini 3.x / 4.x: strictly thinking_level (NEVER thinking_budget)
+    if bare_model.startswith("gemini-3") or bare_model.startswith("gemini-4"):
+        if isinstance(raw_val, str):
+            level_str = raw_val.strip().lower()
+            if not level_str:
+                return None
+            return types.ThinkingConfig(thinking_level=level_str)
+        return None
+
+    # Gemini 2.5.x: strictly thinking_budget (NEVER thinking_level)
+    if bare_model.startswith("gemini-2.5"):
+        if isinstance(raw_val, bool):
+            return None
+        if isinstance(raw_val, int):
+            return types.ThinkingConfig(thinking_budget=raw_val)
+        val_str = str(raw_val).strip().lower()
+        if not val_str:
+            return None
+        if val_str.lstrip("-").isdigit():
+            return types.ThinkingConfig(thinking_budget=int(val_str))
+        budget = _GEMINI_25_THINKING_BUDGETS.get(val_str, 1024)
+        return types.ThinkingConfig(thinking_budget=budget)
+
+    return None
+
+
+def _check_finish_reason_max_tokens(response, target_model: str) -> None:
+    """Log a warning if response.candidates[0].finish_reason indicates MAX_TOKENS truncation."""
+    try:
+        candidates = getattr(response, "candidates", None)
+        if not candidates:
+            return
+        finish_reason = getattr(candidates[0], "finish_reason", None)
+        if finish_reason is None:
+            return
+        if (
+            finish_reason == types.FinishReason.MAX_TOKENS
+            or str(finish_reason).upper().endswith("MAX_TOKENS")
+        ):
+            logger.warning(
+                "Response from model '%s' may be truncated (finish_reason=%s).",
+                target_model,
+                finish_reason,
+            )
+    except Exception:
+        pass
+
+
+def _extract_pdf_for_openai(pdf_bytes: bytes, file_label: str) -> list[dict]:
+    """Extract PDF text via PyMuPDF; if < 40 chars (scanned), render up to 6 pages as PNG image_url parts."""
+    import fitz
+
+    parts = []
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        page_texts = [(page.get_text("text") or "") for page in doc]
+        extracted_text = "\n".join(page_texts).strip()
+        if len(extracted_text) >= 40:
+            parts.append({
+                "type": "text",
+                "text": f"Nội dung PDF {file_label}:\n{extracted_text}",
+            })
+        else:
+            max_pages = min(6, len(doc))
+            for page_idx in range(max_pages):
+                pix = doc[page_idx].get_pixmap(dpi=150)
+                png_b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
+                parts.append({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:image/png;base64,{png_b64}"
+                    },
+                })
+    finally:
+        doc.close()
+    return parts
+
+
+def _build_openai_user_content(user_content: str, files=None) -> list[dict]:
+    """Build OpenAI multimodal message content array supporting images, text, and PDFs."""
+    messages_content = []
+    if files:
+        for f in files:
+            mime_type = f.get("mime_type", "")
+            file_label = f.get("file_name") or f.get("name", "file")
+            file_data = f.get("data", "")
+            if mime_type.startswith("image/"):
+                messages_content.append({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{mime_type};base64,{file_data}"
+                    },
+                })
+            elif mime_type.startswith("text/"):
+                try:
+                    text_content = base64.b64decode(file_data).decode("utf-8", errors="replace")
+                    messages_content.append({
+                        "type": "text",
+                        "text": f"Nội dung file {file_label}:\n{text_content}",
+                    })
+                except Exception:
+                    pass
+            elif mime_type == "application/pdf" or str(file_label).lower().endswith(".pdf"):
+                try:
+                    pdf_bytes = base64.b64decode(file_data)
+                    messages_content.extend(_extract_pdf_for_openai(pdf_bytes, file_label))
+                except Exception as pdf_err:
+                    logger.warning("Failed to extract PDF '%s' for OpenAI: %s", file_label, pdf_err)
+
+    messages_content.append({
+        "type": "text",
+        "text": user_content,
+    })
+    return messages_content
+
+
 def _build_google_contents_and_config(
     target_model: str,
     system_instruction: str,
@@ -102,63 +287,48 @@ def _build_google_contents_and_config(
     temperature: float,
     safety_settings: list,
     files=None,
+    response_schema=None,
+    thinking_level=None,
+    max_output_tokens=None,
 ):
     """Build Google GenAI contents and GenerateContentConfig using target_model (already resolved)."""
-    model_lower = target_model.lower()
-    is_gemma = "gemma" in model_lower
-    is_gemini = "gemini" in model_lower
+    bare_model = (target_model or "").lower().removeprefix("models/")
+    is_gemma = "gemma" in bare_model
+    is_gemma_4 = bare_model.startswith("gemma-4")
+    is_gemini = "gemini" in bare_model
     config_args = {
         "temperature": temperature,
         "safety_settings": safety_settings,
     }
+    if max_output_tokens is not None:
+        config_args["max_output_tokens"] = max_output_tokens
 
-    if is_gemma:
-        json_enforce_prefix = ""
-        if is_json:
-            _si_lower = (system_instruction or "").lower()
-            _expects_array = (
-                "json array" in _si_lower
-                or "mang rong: []" in (system_instruction or "")
-                or "mảng rỗng: []" in (system_instruction or "")
-                or "tra ve duy nhat mot json array" in _si_lower
-                or "trả về duy nhất một json array" in _si_lower
-            )
-            if _expects_array:
-                json_enforce_prefix = (
-                    "CRITICAL INSTRUCTION: Your response MUST be ONLY a valid JSON array. "
-                    "Start your response IMMEDIATELY with '[' and end with ']'. "
-                    "No preamble, no explanation, no markdown code blocks.\n\n"
-                )
-            else:
-                json_enforce_prefix = (
-                    "CRITICAL INSTRUCTION: Your response MUST be ONLY a valid JSON object. "
-                    "Start your response IMMEDIATELY with '{' and end with '}'. "
-                    "No preamble, no explanation, no markdown code blocks.\n\n"
-                )
+    thinking_cfg = _build_thinking_config(bare_model, thinking_level)
+    if thinking_cfg is not None:
+        config_args["thinking_config"] = thinking_cfg
+
+    def _attach_files(prompt_text: str):
+        if not files:
+            return prompt_text
+        parts = []
+        for f in files:
+            file_bytes = base64.b64decode(f["data"])
+            parts.append(types.Part.from_bytes(data=file_bytes, mime_type=f["mime_type"]))
+        parts.append(prompt_text)
+        return parts
+
+    if is_gemma and not is_gemma_4:
+        json_enforce_prefix = _build_gemma_json_prefix(system_instruction, user_content, is_json)
         gemma_prompt = f"{json_enforce_prefix}{system_instruction}\n\nYêu cầu:\n{user_content}"
-        if files:
-            import base64
-            contents = []
-            for f in files:
-                file_bytes = base64.b64decode(f["data"])
-                contents.append(types.Part.from_bytes(data=file_bytes, mime_type=f["mime_type"]))
-            contents.append(gemma_prompt)
-        else:
-            contents = gemma_prompt
+        contents = _attach_files(gemma_prompt)
     else:
         config_args["system_instruction"] = system_instruction
-        if is_gemini and is_json:
+        if (is_gemini or is_gemma_4) and is_json:
             config_args["response_mime_type"] = "application/json"
-
-        if files:
-            import base64
-            contents = []
-            for f in files:
-                file_bytes = base64.b64decode(f["data"])
-                contents.append(types.Part.from_bytes(data=file_bytes, mime_type=f["mime_type"]))
-            contents.append(user_content)
-        else:
-            contents = user_content
+        if response_schema is not None and (is_gemini or is_gemma_4):
+            config_args["response_schema"] = response_schema
+            config_args.setdefault("response_mime_type", "application/json")
+        contents = _attach_files(user_content)
 
     return contents, types.GenerateContentConfig(**config_args), is_gemma
 
@@ -175,20 +345,33 @@ def _strip_gemma_json_fences(raw_text: str) -> str:
     return raw_text
 
 
-def call_ai_engine(system_instruction, user_content, provider, model, google_keys=None, openai_keys=None, is_json=False, temperature=0.0, files=None):
+def call_ai_engine(
+    system_instruction,
+    user_content,
+    provider,
+    model,
+    google_keys=None,
+    openai_keys=None,
+    is_json=False,
+    temperature=0.0,
+    files=None,
+    response_schema=None,
+    thinking_level=None,
+    max_output_tokens=None,
+):
     """
     Hàm gọi LLM đa nền tảng.
     Lưu ý: Tham số google_keys và openai_keys được giữ lại để tương thích ngược với code cũ, 
     hệ thống sẽ tự động sử dụng get_active_keys() để lấy key từ giao diện quản lý.
     """
-    keys_to_try = _get_keys_to_try(provider, model)
+    resolved_model = _resolve_google_model(model) if provider == "Google API" else model
+    keys_to_try = _get_keys_to_try(provider, resolved_model)
     last_error = None
 
     # ==========================================
     # PROVIDER 1: GOOGLE API (Gemini / Gemma)
     # ==========================================
     if provider == "Google API":
-        resolved_model = _resolve_google_model(model)
         safety_settings = [
             types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold=types.HarmBlockThreshold.BLOCK_NONE),
             types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_HARASSMENT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
@@ -214,10 +397,14 @@ def call_ai_engine(system_instruction, user_content, provider, model, google_key
                             temperature=temperature,
                             safety_settings=safety_settings,
                             files=files,
+                            response_schema=response_schema,
+                            thinking_level=thinking_level,
+                            max_output_tokens=max_output_tokens,
                         )
                         response = client.models.generate_content(
                             model=target_model, contents=contents, config=config
                         )
+                        _check_finish_reason_max_tokens(response, target_model)
                         raw_text = response.text if response.text else "{}"
                         if is_gemma and is_json and raw_text:
                             raw_text = _strip_gemma_json_fences(raw_text)
@@ -242,69 +429,66 @@ def call_ai_engine(system_instruction, user_content, provider, model, google_key
     # PROVIDER 2: OPENAI (GPT-4o, GPT-4o-mini...)
     # ==========================================
     elif provider == "OpenAI":
+        expects_array = _expects_array_output(system_instruction, user_content)
         for key in keys_to_try:
             for attempt in range(2):
                 try:
                     client = openai.OpenAI(api_key=key.strip())
-                    
-                    # Cấu hình gọi API của OpenAI
-                    messages_content = []
-                    if files:
-                        for f in files:
-                            if f["mime_type"].startswith("image/"):
-                                messages_content.append({
-                                    "type": "image_url",
-                                    "image_url": {
-                                        "url": f"data:{f['mime_type']};base64,{f['data']}"
-                                    }
-                                })
-                            elif f["mime_type"].startswith("text/"):
-                                try:
-                                    import base64
-                                    text_content = base64.b64decode(f["data"]).decode("utf-8")
-                                    messages_content.append({
-                                        "type": "text",
-                                        "text": f"Nội dung file {f['file_name']}:\n{text_content}"
-                                    })
-                                except:
-                                    pass
-                    
-                    messages_content.append({
-                        "type": "text",
-                        "text": user_content
-                    })
+                    messages_content = _build_openai_user_content(user_content, files)
 
-                    response = client.chat.completions.create(
-                        model=model,
-                        messages=[
+                    openai_kwargs = {
+                        "model": model,
+                        "messages": [
                             {"role": "system", "content": system_instruction},
-                            {"role": "user", "content": messages_content}
+                            {"role": "user", "content": messages_content},
                         ],
-                        temperature=temperature,
-                        response_format={"type": "json_object"} if is_json else {"type": "text"}
-                    )
+                        "temperature": temperature,
+                    }
+                    if max_output_tokens is not None:
+                        openai_kwargs["max_tokens"] = max_output_tokens
+                    if is_json:
+                        if not expects_array:
+                            openai_kwargs["response_format"] = {"type": "json_object"}
+                    else:
+                        openai_kwargs["response_format"] = {"type": "text"}
+
+                    response = client.chat.completions.create(**openai_kwargs)
                     return response.choices[0].message.content or "{}"
                 except Exception as e:
                     last_error = str(e).lower()
                     if "rate_limit" in last_error or "429" in last_error or "quota" in last_error:
                         time.sleep(2)
                         continue
-                    else: break
+                    else:
+                        break
         raise Exception(f"OpenAI từ chối toàn bộ truy cập. Lỗi: {last_error}")
     
     else:
         raise Exception(f"Nhà cung cấp {provider} chưa được hỗ trợ!")
 
 
-def call_ai_engine_stream(system_instruction, user_content, provider, model, google_keys=None, openai_keys=None, temperature=0.0):
+def call_ai_engine_stream(
+    system_instruction,
+    user_content,
+    provider,
+    model,
+    google_keys=None,
+    openai_keys=None,
+    temperature=0.0,
+    files=None,
+    is_json=False,
+    response_schema=None,
+    thinking_level=None,
+    max_output_tokens=None,
+):
     """
     Hàm gọi LLM đa nền tảng có hỗ trợ STREAMING (trả về generator).
     """
-    keys_to_try = _get_keys_to_try(provider, model)
+    resolved_model = _resolve_google_model(model) if provider == "Google API" else model
+    keys_to_try = _get_keys_to_try(provider, resolved_model)
     last_error = None
 
     if provider == "Google API":
-        resolved_model = _resolve_google_model(model)
         safety_settings = [
             types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold=types.HarmBlockThreshold.BLOCK_NONE),
             types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_HARASSMENT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
@@ -327,15 +511,19 @@ def call_ai_engine_stream(system_instruction, user_content, provider, model, goo
                             target_model=target_model,
                             system_instruction=system_instruction,
                             user_content=user_content,
-                            is_json=False,
+                            is_json=is_json,
                             temperature=temperature,
                             safety_settings=safety_settings,
-                            files=None,
+                            files=files,
+                            response_schema=response_schema,
+                            thinking_level=thinking_level,
+                            max_output_tokens=max_output_tokens,
                         )
                         response_stream = client.models.generate_content_stream(
                             model=target_model, contents=contents, config=config
                         )
                         for chunk in response_stream:
+                            _check_finish_reason_max_tokens(chunk, target_model)
                             if chunk.text:
                                 yielded_any = True
                                 yield chunk.text
@@ -359,19 +547,27 @@ def call_ai_engine_stream(system_instruction, user_content, provider, model, goo
         raise Exception(f"Google API từ chối toàn bộ truy cập. Lỗi: {last_error}")
 
     elif provider == "OpenAI":
+        expects_array = _expects_array_output(system_instruction, user_content)
         for key in keys_to_try:
             for attempt in range(2):
                 try:
                     client = openai.OpenAI(api_key=key.strip())
-                    response_stream = client.chat.completions.create(
-                        model=model,
-                        messages=[
+                    user_msg = _build_openai_user_content(user_content, files) if files else user_content
+                    openai_kwargs = {
+                        "model": model,
+                        "messages": [
                             {"role": "system", "content": system_instruction},
-                            {"role": "user", "content": user_content}
+                            {"role": "user", "content": user_msg},
                         ],
-                        temperature=temperature,
-                        stream=True
-                    )
+                        "temperature": temperature,
+                        "stream": True,
+                    }
+                    if max_output_tokens is not None:
+                        openai_kwargs["max_tokens"] = max_output_tokens
+                    if is_json and not expects_array:
+                        openai_kwargs["response_format"] = {"type": "json_object"}
+
+                    response_stream = client.chat.completions.create(**openai_kwargs)
                     for chunk in response_stream:
                         if chunk.choices and chunk.choices[0].delta.content:
                             yield chunk.choices[0].delta.content
@@ -381,7 +577,8 @@ def call_ai_engine_stream(system_instruction, user_content, provider, model, goo
                     if "rate_limit" in last_error or "429" in last_error or "quota" in last_error:
                         time.sleep(2)
                         continue
-                    else: break
+                    else:
+                        break
         raise Exception(f"OpenAI từ chối toàn bộ truy cập. Lỗi: {last_error}")
     
     else:
@@ -562,7 +759,11 @@ def call_ai_engine_parallel(tasks, max_workers=4):
                 provider=task["provider"],
                 model=task["model"],
                 is_json=task.get("is_json", False),
-                temperature=task.get("temperature", 0.0)
+                temperature=task.get("temperature", 0.0),
+                files=task.get("files"),
+                response_schema=task.get("response_schema"),
+                thinking_level=task.get("thinking_level"),
+                max_output_tokens=task.get("max_output_tokens"),
             )
             return (idx, result, None)
         except Exception as e:
