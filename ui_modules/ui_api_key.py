@@ -17,7 +17,6 @@ from core.key_manager import (
     save_api_keys,
     load_model_config,
     save_model_config,
-    resolve_model_alias,
 )
 from core.model_routing import (
     PRESET_NAMES,
@@ -32,12 +31,11 @@ from core.model_routing import (
 )
 from core.storage import BASE_DIR, resolve_repo_path
 from core.token_tracker import (
-    evaluate_monthly_token_alerts,
     export_usage_csv,
     get_usage_summary,
     reset_usage_stats,
 )
-from core.ui_theme import render_kpi_card
+from core.ui_theme import render_kpi_card, render_update_reload_html
 
 
 _SOURCE_LABELS = {
@@ -81,8 +79,8 @@ def _resolve_ui_usage_path() -> str | None:
     return None
 
 
-def _build_active_key_set(key_data: dict) -> set[tuple[str, str]]:
-    active: set[tuple[str, str]] = set()
+def _build_active_provider_set(key_data: dict) -> set[str]:
+    active: set[str] = set()
     for item in (key_data or {}).get("keys", []):
         if not isinstance(item, dict) or item.get("is_active") is not True:
             continue
@@ -90,10 +88,8 @@ def _build_active_key_set(key_data: dict) -> set[tuple[str, str]]:
         if not ks or ks == "[GIẢI MÃ THẤT BẠI]" or is_encrypted(ks):
             continue
         prov = str(item.get("provider") or "").strip()
-        raw_m = str(item.get("model") or "").strip()
-        canon_m = resolve_model_alias(raw_m) if prov == "Google API" else raw_m
-        if prov and canon_m:
-            active.add((prov, canon_m))
+        if prov:
+            active.add(prov)
     return active
 
 
@@ -136,8 +132,11 @@ def _render_update_tab() -> None:
                 st.session_state["upd_check_result"] = updater.check_for_updates()
     with col_rst:
         if st.button("🔁 Nạp lại ứng dụng", type="secondary", width="stretch", key="btn_restart_only_tab"):
-            updater.trigger_restart()
-            st.info("Đang khởi động lại hệ thống...")
+            updater.trigger_restart(target_sha="", auto_respawn_if_unsupervised=True)
+            st.html(
+                render_update_reload_html("Hệ thống đang khởi động lại và sẽ tự nạp lại trang..."),
+                unsafe_allow_javascript=True,
+            )
             st.stop()
 
     chk = st.session_state.get("upd_check_result")
@@ -175,6 +174,8 @@ def _render_update_tab() -> None:
                     )
                     if res.get("ok"):
                         st.session_state.pop("upd_check_result", None)
+                        st.session_state.pop("sidebar_upd_info", None)
+                        st.session_state.pop("dismissed_update_sha", None)
                         deps_note = " | Đã cài đặt thư viện mới" if res.get("deps_installed") else ""
                         st.success(
                             f"✅ {res['message']} "
@@ -185,13 +186,21 @@ def _render_update_tab() -> None:
                         )
                         if res.get("deps_warning"):
                             st.warning(f"⚠️ {res['deps_warning']}")
-                        updater.trigger_restart()
+                        target_sha = str(res.get("remote_sha") or chk.get("remote_sha") or "").strip()
+                        updater.trigger_restart(target_sha=target_sha, auto_respawn_if_unsupervised=True)
+                        st.html(
+                            render_update_reload_html(
+                                "Đã cập nhật phiên bản mới! Hệ thống đang khởi động lại và sẽ tự nạp lại trang...",
+                                target_sha=target_sha,
+                            ),
+                            unsafe_allow_javascript=True,
+                        )
                         st.stop()
                     else:
                         st.error(f"❌ {res.get('message')}")
 
     st.divider()
-    with st.expander("🔑 Cấu hình GitHub Token (Tùy chọn — Private Repo & Tăng hạn mức 5.000 lượt/giờ)", expanded=False):
+    with st.expander("🔑 Khóa truy cập GitHub (PAT — Tùy chọn cho kho riêng tư)", expanded=False):
         has_token = bool(updater.load_github_token())
         badge = (
             "<span class='qc-badge qc-badge-green'>🟢 Đã cấu hình Token cục bộ</span>"
@@ -242,7 +251,7 @@ def _render_routing_tab(model_config: dict, key_data: dict) -> None:
     routing_path = _resolve_ui_routing_path()
     routing_cfg = load_routing_config(config_path=routing_path)
     providers_list = list(model_config.keys()) or ["Google API", "DeepSeek", "OpenAI"]
-    active_key_set = _build_active_key_set(key_data)
+    active_providers = _build_active_provider_set(key_data)
 
     flash = st.session_state.pop("_routing_flash_notice", None)
     if flash:
@@ -357,8 +366,7 @@ def _render_routing_tab(model_config: dict, key_data: dict) -> None:
             prim["provider"] = sel_prim_p
             prim["model"] = sel_prim_m
 
-            canon_prim_m = resolve_model_alias(sel_prim_m) if sel_prim_p == "Google API" else sel_prim_m
-            has_prim_key = (sel_prim_p, canon_prim_m) in active_key_set
+            has_prim_key = sel_prim_p in active_providers
             with c_p3:
                 st.markdown("")
                 badge_html = (
@@ -376,8 +384,7 @@ def _render_routing_tab(model_config: dict, key_data: dict) -> None:
                 for fb_idx, fb_item in enumerate(fallbacks):
                     fb_p = fb_item.get("provider", "")
                     fb_m = fb_item.get("model", "")
-                    canon_fb_m = resolve_model_alias(fb_m) if fb_p == "Google API" else fb_m
-                    fb_has_key = (fb_p, canon_fb_m) in active_key_set
+                    fb_has_key = fb_p in active_providers
                     fb_badge = (
                         "<span class='qc-badge qc-badge-green'>🟢 Có key</span>"
                         if fb_has_key
@@ -496,9 +503,8 @@ def _render_routing_tab(model_config: dict, key_data: dict) -> None:
 
 
 def _render_token_tab(model_config: dict) -> None:
-    """Tab 4: Per-Model Token & Cost Telemetry Dashboard + Visual Monthly Alerts."""
+    """Tab 4: Per-Model Token & Cost Telemetry Dashboard."""
     usage_path = _resolve_ui_usage_path()
-    routing_path = _resolve_ui_routing_path()
 
     flash = st.session_state.pop("_token_flash_notice", None)
     if flash:
@@ -563,100 +569,7 @@ def _render_token_tab(model_config: dict) -> None:
 
     st.markdown("")
 
-    # ── 3. Monthly Token Alert Thresholds (Visual-Only) ──
-    routing_cfg = load_routing_config(config_path=routing_path)
-    monthly_limits = dict(routing_cfg.get("monthly_token_limits") or {})
-    alerts = evaluate_monthly_token_alerts(monthly_limits, usage_file=usage_path)
-
-    with st.container(border=True):
-        st.markdown("**🎯 Ngưỡng Cảnh Báo Token Tháng (Chỉ hiển thị trực quan)**")
-        st.caption(
-            "ℹ️ Các ngưỡng cảnh báo tháng (`<80%` OK, `80–99%` Cảnh báo, `≥100%` Vượt ngưỡng) "
-            "chỉ dùng để theo dõi trực quan và **không bao giờ chặn hoặc gián đoạn** bất kỳ lệnh gọi AI nào."
-        )
-        if alerts:
-            for m_name, a_info in alerts.items():
-                used_tok = int(a_info.get("used_tokens", 0))
-                lim_tok = int(a_info.get("limit_tokens", 1))
-                pct = float(a_info.get("usage_pct", 0.0))
-                status = a_info.get("status", "ok")
-                if status == "exceeded":
-                    badge_cls = "qc-budget-exceeded"
-                    badge_txt = f"🔴 Vượt ngưỡng ({pct:.1f}%)"
-                elif status == "warning":
-                    badge_cls = "qc-budget-warning"
-                    badge_txt = f"🟡 Cảnh báo ({pct:.1f}%)"
-                else:
-                    badge_cls = "qc-budget-ok"
-                    badge_txt = f"🟢 OK ({pct:.1f}%)"
-
-                ac1, ac2 = st.columns([3, 1.2])
-                with ac1:
-                    st.caption(f"**{m_name}**: {used_tok:,} / {lim_tok:,} token tháng này")
-                    st.progress(min(1.0, max(0.0, pct / 100.0)))
-                with ac2:
-                    st.markdown(
-                        f"<div style='padding-top:14px;text-align:right;'>"
-                        f"<span class='qc-badge {badge_cls}'>{html.escape(badge_txt, quote=True)}</span>"
-                        f"</div>",
-                        unsafe_allow_html=True,
-                    )
-        else:
-            st.caption("Chưa thiết lập hạn mức cảnh báo tháng cho mô hình nào.")
-
-        with st.expander("✏️ Thiết lập hạn mức cảnh báo tháng theo mô hình", expanded=False):
-            all_known_models: list[str] = []
-            for m_list in model_config.values():
-                if isinstance(m_list, list):
-                    for m in m_list:
-                        if m not in all_known_models:
-                            all_known_models.append(m)
-            for m in list(by_model.keys()) + list(monthly_limits.keys()):
-                if m not in all_known_models:
-                    all_known_models.append(m)
-
-            if all_known_models:
-                lc1, lc2, lc3 = st.columns([2, 1.5, 1])
-                with lc1:
-                    lim_model = st.selectbox(
-                        "Chọn mô hình",
-                        options=all_known_models,
-                        key="tok_limit_model_sel",
-                    )
-                if st.session_state.get("_tok_prev_lim_model") != lim_model:
-                    st.session_state["_tok_prev_lim_model"] = lim_model
-                    st.session_state["tok_limit_val_inp"] = int(monthly_limits.get(lim_model, 0) or 0)
-                elif "tok_limit_val_inp" not in st.session_state:
-                    st.session_state["tok_limit_val_inp"] = int(monthly_limits.get(lim_model, 0) or 0)
-                with lc2:
-                    lim_val = int(
-                        st.number_input(
-                            "Hạn mức token / tháng (0 = bỏ giới hạn)",
-                            min_value=0,
-                            max_value=1_000_000_000,
-                            step=100_000,
-                            key="tok_limit_val_inp",
-                        )
-                    )
-                with lc3:
-                    st.markdown("")
-                    if st.button("💾 Lưu hạn mức", key="btn_save_tok_limit", type="primary", width="stretch"):
-                        updated_cfg = copy.deepcopy(routing_cfg)
-                        new_limits = dict(updated_cfg.get("monthly_token_limits") or {})
-                        if lim_val <= 0:
-                            new_limits.pop(lim_model, None)
-                        else:
-                            new_limits[lim_model] = lim_val
-                        updated_cfg["monthly_token_limits"] = new_limits
-                        save_routing_config(updated_cfg, config_path=routing_path)
-                        if isinstance(st.session_state.get("_routing_draft"), dict):
-                            st.session_state["_routing_draft"]["monthly_token_limits"] = dict(new_limits)
-                        st.session_state["_token_flash_notice"] = f"✅ Đã cập nhật hạn mức cảnh báo cho `{lim_model}`."
-                        st.rerun()
-
-    st.markdown("")
-
-    # ── 4. Per-Model Table ──
+    # ── 3. Per-Model Table ──
     st.markdown("##### 🤖 Chi Tiết Theo Mô Hình")
     if by_model:
         model_rows = []
@@ -664,22 +577,26 @@ def _render_token_tab(model_config: dict) -> None:
             by_model.items(),
             key=lambda it: (-int(it[1].get("total_tokens", 0)), it[0]),
         ):
+            inp_tok = int(stats.get("input_tokens", 0))
+            cached_tok = int(stats.get("cached_input_tokens", 0))
+            cache_hit_pct = round((cached_tok / inp_tok) * 100.0, 1) if inp_tok > 0 else 0.0
             model_rows.append({
                 "Mô hình": m_name,
                 "Nhà cung cấp": stats.get("provider", ""),
-                "Lượt gọi": int(stats.get("requests", 0)),
-                "Fallback": int(stats.get("fallback_hits", 0)),
-                "Input": int(stats.get("input_tokens", 0)),
-                "Cached": int(stats.get("cached_input_tokens", 0)),
+                "Số lượt gọi": int(stats.get("requests", 0)),
+                "Số lần fallback": int(stats.get("fallback_hits", 0)),
+                "Input": inp_tok,
+                "Cached Input": cached_tok,
+                "% Cache Hit": cache_hit_pct,
                 "Output": int(stats.get("output_tokens", 0)),
                 "Thinking": int(stats.get("thinking_tokens", 0)),
                 "Tổng Token": int(stats.get("total_tokens", 0)),
-                "Chi phí (~USD)": round(float(stats.get("estimated_cost_usd", 0.0)), 5),
+                "Chi phí ~USD": round(float(stats.get("estimated_cost_usd", 0.0)), 5),
             })
         df_models = pd.DataFrame(model_rows)
         st.dataframe(df_models, width="stretch", hide_index=True)
 
-        # ── 5. Bar Charts (Guarded for empty DataFrames) ──
+        # ── 4. Bar Charts (Guarded for empty DataFrames) ──
         ch1, ch2 = st.columns(2)
         with ch1:
             st.markdown("**📊 Tổng Token Theo Mô Hình**")
@@ -827,26 +744,25 @@ def _render_manager() -> None:
                 st.info(
                     "💡 **Hướng dẫn DeepSeek API:** Tạo khóa API tại `platform.deepseek.com` "
                     "(tương thích OpenAI SDK tại `https://api.deepseek.com`). "
-                    "Chọn đúng mô hình hỗ trợ Vision khi xử lý ảnh/PDF scan."
+                    "Mỗi key dùng chung cho mọi mô hình của DeepSeek."
                 )
             with st.form("add_key_form"):
                 col1, col2 = st.columns(2)
                 with col1:
                     owner = st.text_input("Người sở hữu / Định danh*", placeholder="Ví dụ: QC_NhanVien_A")
-                    key_string = st.text_input("Chuỗi API Key*", type="password", placeholder="Nhập chuỗi key...")
-                with col2:
-                    avail_mdl = model_config.get(provider, [])
-                    model = st.selectbox("Mô hình*", avail_mdl if avail_mdl else ["(Chưa có mô hình)"], key="add_key_model")
                     is_active = st.checkbox("Kích hoạt ngay", value=True)
+                with col2:
+                    key_string = st.text_input("Chuỗi API Key*", type="password", placeholder="Nhập chuỗi key...")
+                    st.caption("ℹ️ Key sẽ tự động áp dụng cho mọi mô hình của nhà cung cấp đã chọn.")
 
                 if st.form_submit_button("💾 Lưu API Key", type="primary"):
-                    if not owner.strip() or not key_string.strip() or not model or model == "(Chưa có mô hình)":
+                    if not owner.strip() or not key_string.strip():
                         st.error("❌ Vui lòng điền đầy đủ các trường bắt buộc!")
                     else:
                         new_key = {
                             "id": str(uuid.uuid4()),
                             "provider": provider,
-                            "model": model,
+                            "model": "*",
                             "owner": owner.strip(),
                             "key_string": key_string.strip(),
                             "is_active": is_active,
@@ -869,7 +785,9 @@ def _render_manager() -> None:
             for idx, item in enumerate(keys_list):
                 status_icon = "🟢" if item.get("is_active") else "🔴"
                 status_text = "Đang bật" if item.get("is_active") else "Đang tắt"
-                label = f"{status_icon} {item.get('provider', '')} — {item.get('model', '')} | {item.get('owner', '')} ({status_text})"
+                prov_disp = str(item.get("provider") or "").strip()
+                owner_disp = str(item.get("owner") or "").strip()
+                label = f"{status_icon} {prov_disp} | {owner_disp} ({status_text} · Dùng cho mọi mô hình)"
                 with st.expander(label):
                     with st.form(f"edit_key_{item['id']}"):
                         c1, c2 = st.columns(2)

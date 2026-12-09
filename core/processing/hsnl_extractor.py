@@ -71,7 +71,19 @@ def extract_sop_text_from_value(v):
     return str(v).strip()
 
 
-def node_phase_1_scan_metadata(uploaded_files, provider, model, google_keys, openai_keys):
+def node_phase_1_scan_metadata(
+    uploaded_files,
+    provider,
+    model,
+    google_keys,
+    openai_keys,
+    thinking_level=None,
+    max_output_tokens=None,
+    temperature=None,
+    task_tier=None,
+    task_label=None,
+    fallback_models=None,
+):
     """
     Giai đoạn 1: Quét Metadata và Tên các chỉ tiêu (Phục vụ cho Bảng Ma Trận).
     """
@@ -86,8 +98,12 @@ def node_phase_1_scan_metadata(uploaded_files, provider, model, google_keys, ope
             system_prompt,
             "Scan document metadata and list all test criteria names.",
             provider, model, google_keys, openai_keys,
-            is_json=True, temperature=0.0, files=files_data,
-            task_tier="extraction",
+            is_json=True, temperature=temperature, files=files_data,
+            thinking_level=thinking_level,
+            max_output_tokens=max_output_tokens,
+            task_tier=task_tier or "extraction",
+            task_label=task_label or "Quét thông tin HSNL",
+            fallback_models=fallback_models,
         )
         if not ai_text:
             return {"Danh_sach_TEN_cac_chi_tieu": []}
@@ -158,6 +174,12 @@ def worker_task_deep_extract(
     google_keys,
     openai_keys,
     bilingual=True,
+    thinking_level=None,
+    max_output_tokens=None,
+    temperature=None,
+    task_tier=None,
+    task_label=None,
+    fallback_models=None,
 ):
     """Task chạy ngầm cho Giai đoạn 2: Bóc tách SOP chi tiết."""
     all_files = files_data_main + files_data_extra
@@ -183,8 +205,12 @@ def worker_task_deep_extract(
             system_prompt,
             "Bóc tách chi tiết các chỉ tiêu được yêu cầu.",
             provider, model, google_keys, openai_keys,
-            is_json=True, temperature=0.0, files=all_files,
-            task_tier="extraction",
+            is_json=True, temperature=temperature, files=all_files,
+            thinking_level=thinking_level,
+            max_output_tokens=max_output_tokens,
+            task_tier=task_tier or "extraction",
+            task_label=task_label or "Bóc tách chỉ tiêu HSNL",
+            fallback_models=fallback_models,
         )
         if not ai_text:
             return {}
@@ -267,6 +293,12 @@ def node_phase_2_deep_extract(
     chunk_size=None,
     max_workers=None,
     bilingual=True,
+    thinking_level=None,
+    max_output_tokens=None,
+    temperature=None,
+    task_tier=None,
+    task_label=None,
+    fallback_models=None,
 ):
     """Điều phối bóc tách đa luồng siêu tốc cho Thì 2."""
     if not criteria_config:
@@ -295,6 +327,12 @@ def node_phase_2_deep_extract(
                 files_data_main, files_data_extra, batch,
                 dictionary_rules, provider, model, google_keys, openai_keys,
                 bilingual,
+                thinking_level=thinking_level,
+                max_output_tokens=max_output_tokens,
+                temperature=temperature,
+                task_tier=task_tier,
+                task_label=task_label,
+                fallback_models=fallback_models,
             )
             for batch in batches
         ]
@@ -317,6 +355,12 @@ def worker_task_extract_from_source(
     google_keys,
     openai_keys,
     bilingual=True,
+    thinking_level=None,
+    max_output_tokens=None,
+    temperature=None,
+    task_tier=None,
+    task_label=None,
+    fallback_models=None,
 ):
     """Bóc tách SOP từ MỘT nguồn tài liệu duy nhất cho các chỉ tiêu được giao."""
     if not files_data or not criteria_subset:
@@ -350,8 +394,12 @@ def worker_task_extract_from_source(
             system_prompt,
             f"Bóc tách chi tiết phương pháp từ {source_label}.",
             provider, model, google_keys, openai_keys,
-            is_json=True, temperature=0.0, files=files_data,
-            task_tier="extraction",
+            is_json=True, temperature=temperature, files=files_data,
+            thinking_level=thinking_level,
+            max_output_tokens=max_output_tokens,
+            task_tier=task_tier or "extraction",
+            task_label=task_label or "Bóc tách chỉ tiêu HSNL",
+            fallback_models=fallback_models,
         )
         if not ai_text:
             return {k: {"ten": "", "yeu_cau": "", "gioi_han": "", "sop_text": ""} for k in criteria_subset.keys()}
@@ -433,8 +481,12 @@ def worker_task_extract_from_source(
                         retry_prompt,
                         f"Extract criteria from {source_label} document.",
                         provider, model, google_keys, openai_keys,
-                        is_json=True, temperature=0.0, files=files_data,
-                        task_tier="extraction",
+                        is_json=True, temperature=temperature, files=files_data,
+                        thinking_level=thinking_level,
+                        max_output_tokens=max_output_tokens,
+                        task_tier=task_tier or "extraction",
+                        task_label=task_label or "Bóc tách chỉ tiêu HSNL",
+                        fallback_models=fallback_models,
                     )
                     if retry_text:
                         retry_parsed = safe_json_loads(retry_text, expected_type="dict")
@@ -514,6 +566,12 @@ def node_phase_2_deep_extract_v2(
     bilingual=True,
     chunk_size=5,
     max_workers=None,
+    thinking_level=None,
+    max_output_tokens=None,
+    temperature=None,
+    task_tier=None,
+    task_label=None,
+    fallback_models=None,
 ):
     """Bóc tách song song theo từng nguồn tài liệu riêng biệt kết hợp chia nhỏ chỉ tiêu."""
     if not criteria_config:
@@ -570,6 +628,12 @@ def node_phase_2_deep_extract_v2(
                 label, files_data, batch_dict,
                 dictionary_rules, provider, model, google_keys, openai_keys,
                 bilingual,
+                thinking_level=thinking_level,
+                max_output_tokens=max_output_tokens,
+                temperature=temperature,
+                task_tier=task_tier,
+                task_label=task_label,
+                fallback_models=fallback_models,
             ): (label, batch_dict)
             for label, files_data, batch_dict in tasks
         }
@@ -659,6 +723,12 @@ def node_phase_2_extract_other_criteria(
     model,
     google_keys,
     openai_keys,
+    thinking_level=None,
+    max_output_tokens=None,
+    temperature=None,
+    task_tier=None,
+    task_label=None,
+    fallback_models=None,
 ):
     """Mắt thần quét lại file một lần nữa để nhặt những chỉ tiêu bị bỏ quên."""
     files_data_main = prepare_file_for_ai(uploaded_files_main)
@@ -673,8 +743,12 @@ def node_phase_2_extract_other_criteria(
             system_prompt,
             "Quét tìm các chỉ tiêu ngoại lệ.",
             provider, model, google_keys, openai_keys,
-            is_json=True, temperature=0.0, files=all_files,
-            task_tier="extraction",
+            is_json=True, temperature=temperature, files=all_files,
+            thinking_level=thinking_level,
+            max_output_tokens=max_output_tokens,
+            task_tier=task_tier or "extraction",
+            task_label=task_label or "Quét bù chỉ tiêu HSNL",
+            fallback_models=fallback_models,
         )
         if not ai_text:
             return []

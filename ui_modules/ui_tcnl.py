@@ -28,11 +28,18 @@ from core.processing.tcnl_ui_logic import (
     extract_raw_docs_pages,
     load_sop_lib,
 )
-from core.ui_theme import classify_exception_bucket, render_routing_session_badge, render_stepper_html
-from core.model_routing import load_routing_config
+from core.ai_runtime_status import get_runtime_snapshot
+from core.ui_theme import (
+    classify_exception_bucket,
+    render_realtime_ai_monitor_html,
+    render_routing_overview_html,
+    render_routing_session_badge,
+    render_stepper_html,
+)
+from core.model_routing import load_routing_config, resolve_task_execution
 from core.token_tracker import get_session_token_total
 from core.word_exporter import node_4_generate_word
-from core.key_manager import load_model_config, get_default_model_for_task
+from core.key_manager import get_active_keys, get_active_providers
 from core.ai_handler import (
     call_ai_engine,
     clean_translation_prefix,
@@ -51,12 +58,41 @@ def _ensure_tcnl_state() -> None:
         "tcnl_reviewed_row_ids": [],
         "tcnl_exception_cursor": 0,
         "tcnl_confirm_reset": False,
-        "_tcnl_manual_p3_override": False,
         "tcnl_raw_docs_images": {},
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+@st.fragment(run_every="2s")
+def _render_tcnl_ai_monitor() -> None:
+    """Realtime AI execution monitor for TCNL workflow."""
+    snap = get_runtime_snapshot()
+    st.markdown(render_realtime_ai_monitor_html(snap, compact=False), unsafe_allow_html=True)
+    recent_calls = snap.get("recent_session_calls") or []
+    with st.expander(f"📋 Nhật ký AI phiên ({min(len(recent_calls), 10)}/10)", expanded=False):
+        if not recent_calls:
+            st.caption("Chưa có lượt gọi AI nào hoàn tất trong phiên này.")
+        else:
+            rows_html: list[str] = []
+            for rec in recent_calls[:10]:
+                status = str(rec.get("status") or "success").lower()
+                icon = "✅" if status == "success" else ("❌" if status == "error" else "⏹️")
+                prov = html.escape(str(rec.get("provider") or ""), quote=True)
+                model = html.escape(str(rec.get("actual_model") or rec.get("requested_model") or ""), quote=True)
+                task_lbl = html.escape(str(rec.get("task_label") or rec.get("task_tier") or "AI"), quote=True)
+                tok = int(rec.get("total_tokens") or 0)
+                lat_s = max(0.0, float(rec.get("latency_ms") or 0) / 1000.0)
+                fb_badge = " · ⚠️ Fallback" if rec.get("is_fallback") else ""
+                rows_html.append(
+                    "<div style='padding:4px 0;border-bottom:1px solid rgba(15,23,42,0.08);font-size:12px;'>"
+                    f"<div><b>{icon} {task_lbl}</b></div>"
+                    f"<div style='color:#374151;'>{prov} / {model}{html.escape(fb_badge, quote=True)}</div>"
+                    f"<div style='color:#525866;'>{tok:,} tok · {lat_s:.1f}s</div>"
+                    "</div>"
+                )
+            st.markdown("".join(rows_html), unsafe_allow_html=True)
 
 
 def _extract_raw_docs_images(source_buckets: dict) -> dict[str, list[dict]]:
@@ -109,27 +145,46 @@ def translate_new_crit_callback():
     name = st.session_state.get("tcnl_new_crit_name", "")
     limit = st.session_state.get("tcnl_new_crit_limit", "")
     if name:
-        _def_p, _def_m = get_default_model_for_task("fast", provider_preference=st.session_state.get("tcnl_p3"))
-        p3 = st.session_state.get("tcnl_p3") or _def_p
-        m3 = st.session_state.get("tcnl_m3") or _def_m
-        st.session_state["tcnl_new_crit_name"] = translate_text_to_bilingual(name, p3, m3, "criteria")
-        st.session_state["tcnl_new_crit_limit"] = translate_text_to_bilingual(limit, p3, m3, "limit")
+        exec_fast = resolve_task_execution("fast", active_providers=get_active_providers())
+        p3 = exec_fast["provider"]
+        m3 = exec_fast["model"]
+        tl = exec_fast.get("thinking_level")
+        mot = exec_fast.get("max_output_tokens")
+        temp = exec_fast.get("temperature", 0.0)
+        st.session_state["tcnl_new_crit_name"] = translate_text_to_bilingual(
+            name, p3, m3, "criteria", thinking_level=tl, max_output_tokens=mot, temperature=temp, task_label="Dịch thuật"
+        )
+        st.session_state["tcnl_new_crit_limit"] = translate_text_to_bilingual(
+            limit, p3, m3, "limit", thinking_level=tl, max_output_tokens=mot, temperature=temp, task_label="Dịch thuật"
+        )
 
 def translate_tcnl_crit_callback(idx):
-    _def_p, _def_m = get_default_model_for_task("fast", provider_preference=st.session_state.get("tcnl_p3"))
-    p3 = st.session_state.get("tcnl_p3") or _def_p
-    m3 = st.session_state.get("tcnl_m3") or _def_m
+    exec_fast = resolve_task_execution("fast", active_providers=get_active_providers())
+    p3 = exec_fast["provider"]
+    m3 = exec_fast["model"]
+    tl = exec_fast.get("thinking_level")
+    mot = exec_fast.get("max_output_tokens")
+    temp = exec_fast.get("temperature", 0.0)
     current_ten = st.session_state[f"tcnl_draft_ten_{idx}"]
     current_yc = st.session_state[f"tcnl_draft_yc_{idx}"]
-    st.session_state[f"tcnl_draft_ten_{idx}"] = translate_text_to_bilingual(current_ten, p3, m3, "criteria")
-    st.session_state[f"tcnl_draft_yc_{idx}"] = translate_text_to_bilingual(current_yc, p3, m3, "limit")
+    st.session_state[f"tcnl_draft_ten_{idx}"] = translate_text_to_bilingual(
+        current_ten, p3, m3, "criteria", thinking_level=tl, max_output_tokens=mot, temperature=temp, task_label="Dịch thuật"
+    )
+    st.session_state[f"tcnl_draft_yc_{idx}"] = translate_text_to_bilingual(
+        current_yc, p3, m3, "limit", thinking_level=tl, max_output_tokens=mot, temperature=temp, task_label="Dịch thuật"
+    )
 
 def translate_tcnl_pp_callback(idx):
-    _def_p, _def_m = get_default_model_for_task("fast", provider_preference=st.session_state.get("tcnl_p3"))
-    p3 = st.session_state.get("tcnl_p3") or _def_p
-    m3 = st.session_state.get("tcnl_m3") or _def_m
+    exec_fast = resolve_task_execution("fast", active_providers=get_active_providers())
+    p3 = exec_fast["provider"]
+    m3 = exec_fast["model"]
+    tl = exec_fast.get("thinking_level")
+    mot = exec_fast.get("max_output_tokens")
+    temp = exec_fast.get("temperature", 0.0)
     current_pp = st.session_state[f"tcnl_draft_pp_{idx}"]
-    st.session_state[f"tcnl_draft_pp_{idx}"] = translate_text_to_bilingual(current_pp, p3, m3, "sop")
+    st.session_state[f"tcnl_draft_pp_{idx}"] = translate_text_to_bilingual(
+        current_pp, p3, m3, "sop", thinking_level=tl, max_output_tokens=mot, temperature=temp, task_label="Dịch thuật"
+    )
 
 # Callbacks for SOP templates selection to avoid StreamlitAPIException
 def on_sop_change_tcnl(idx):
@@ -447,11 +502,12 @@ def render_tcnl_phase_comparison():
                 _sync_comparison_editor_data()
                 with st.spinner("🔍 AI đang kiểm toán lại toàn bộ tài liệu gốc để tìm các chỉ tiêu bị bỏ sót..."):
                     try:
-                        _def_p2, _def_m2 = get_default_model_for_task("extraction", provider_preference=st.session_state.get("tcnl_p2"))
-                        p2 = st.session_state.get("tcnl_p2") or _def_p2
-                        m2 = st.session_state.get("tcnl_m2") or _def_m2
-                        g_keys = st.session_state.get("google_api_keys", []) if p2 == "Google API" else None
-                        o_keys = st.session_state.get("openai_api_keys", []) if p2 == "OpenAI" else None
+                        exec_ext = resolve_task_execution("extraction", active_providers=get_active_providers())
+                        p2 = exec_ext["provider"]
+                        m2 = exec_ext["model"]
+                        ext_keys = get_active_keys(p2, m2)
+                        g_keys = ext_keys if p2 == "Google API" else None
+                        o_keys = ext_keys if p2 == "OpenAI" else None
                         bilingual = st.session_state.get("tcnl_bilingual", False)
                         files_by_source = st.session_state.get("tcnl_files_by_source", {})
                         
@@ -481,8 +537,14 @@ KẾT QUẢ: Trả về JSON Array:
                             aud_res_text = call_ai_engine(
                                 audit_prompt,
                                 f"Kiểm toán tài liệu {src_label} tìm chỉ tiêu sót",
-                                p2, m2, g_keys, o_keys, is_json=True, temperature=0.0, files=f_data,
+                                p2, m2, g_keys, o_keys, is_json=True,
+                                temperature=exec_ext.get("temperature", 0.0),
+                                files=f_data,
+                                thinking_level=exec_ext.get("thinking_level"),
+                                max_output_tokens=exec_ext.get("max_output_tokens"),
                                 task_tier="extraction",
+                                fallback_models=exec_ext.get("fallback_models"),
+                                task_label="Quét bù chỉ tiêu TCNL",
                             )
                             if aud_res_text:
                                 aud_list = safe_json_loads(aud_res_text, expected_type="list") or []
@@ -1221,13 +1283,13 @@ KẾT QUẢ: Trả về JSON Array:
                     draw_node(ph_node, "running", "Node 3: Sinh Phương Pháp KN", f"AI đang viết SOP cho {len(ai_criteria)} chỉ tiêu...")
                     
                     try:
-                        p3 = st.session_state.tcnl_p3
-                        m3 = st.session_state.tcnl_m3
+                        exec_ext = resolve_task_execution("extraction", active_providers=get_active_providers())
+                        p3 = exec_ext["provider"]
+                        m3 = exec_ext["model"]
                         c_size = st.session_state.get("tcnl_chunk_size", 5)
                         m_workers = st.session_state.get("tcnl_max_workers", 3)
                         all_files = st.session_state.tcnl_all_files
 
-                        from core.key_manager import get_active_keys
                         active_keys_3 = get_active_keys(p3, m3)
                         g_keys_3 = active_keys_3 if p3 == "Google API" else None
                         o_keys_3 = active_keys_3 if p3 == "OpenAI" else None
@@ -1238,7 +1300,13 @@ KẾT QUẢ: Trả về JSON Array:
                             chunk_size=c_size,
                             max_workers=m_workers,
                             bilingual=st.session_state.tcnl_bilingual_toggle,
-                            files_data=st.session_state.get("tcnl_all_files_data")  # Tái dùng files đã encode
+                            files_data=st.session_state.get("tcnl_all_files_data"),  # Tái dùng files đã encode
+                            thinking_level=exec_ext.get("thinking_level"),
+                            max_output_tokens=exec_ext.get("max_output_tokens"),
+                            temperature=exec_ext.get("temperature", 0.0),
+                            task_tier="extraction",
+                            task_label="Sinh phương pháp TCNL",
+                            fallback_models=exec_ext.get("fallback_models"),
                         )
                         methods_result.update(ai_methods)
                         draw_node(ph_node, "success", "Node 3: Hoàn tất sinh phương pháp", f"Đã sinh xong phương pháp cho tất cả chỉ tiêu.")
@@ -1264,50 +1332,6 @@ def render_tcnl_phase_draft():
     st.divider()
     st.markdown("<h3 style='color: #0071e3;'>📝 Bản Nháp Tiêu Chuẩn Nguyên Liệu</h3>", unsafe_allow_html=True)
     st.info("Kiểm tra và chỉnh sửa nội dung bên dưới. Sau khi hoàn tất, nhấn nút cuối trang để xuất file Word.")
-
-    with st.expander("⚙️ Đổi mô hình AI xử lý / dịch cho Bước 3 (Tùy chọn)", expanded=False):
-        _mc_t3 = load_model_config()
-        _provs_t3 = list(_mc_t3.keys())
-        if _provs_t3:
-            def _on_tcnl_draft_model_override():
-                _np = st.session_state.get("tcnl_draft_p3")
-                _nm = st.session_state.get("tcnl_draft_m3")
-                _opts = _mc_t3.get(_np, [])
-                if _opts and _nm not in _opts:
-                    _, _dm = get_default_model_for_task("fast", provider_preference=_np)
-                    _nm = _dm if _dm in _opts else _opts[0]
-                    st.session_state["tcnl_draft_m3"] = _nm
-                st.session_state["tcnl_p3"] = _np
-                st.session_state["tcnl_m3"] = _nm
-                st.session_state["tcnl_sel_p3"] = _np
-                st.session_state["tcnl_sel_m3"] = _nm
-                st.session_state["_tcnl_manual_p3_override"] = True
-
-            _cur_tp3 = st.session_state.get("tcnl_p3") or st.session_state.get("tcnl_sel_p3")
-            if _cur_tp3 not in _provs_t3:
-                _cur_tp3 = _provs_t3[0]
-            if not st.session_state.get("_tcnl_manual_p3_override", False) or st.session_state.get("tcnl_draft_p3") not in _provs_t3:
-                st.session_state["tcnl_draft_p3"] = _cur_tp3
-            _td1, _td2 = st.columns(2)
-            _sel_tdp = _td1.selectbox(
-                "Provider Bước 3",
-                _provs_t3,
-                key="tcnl_draft_p3",
-                on_change=_on_tcnl_draft_model_override,
-            )
-            _td_opts = _mc_t3.get(_sel_tdp, ["(Chưa có mô hình)"])
-            _cur_tm3 = st.session_state.get("tcnl_m3") or st.session_state.get("tcnl_sel_m3")
-            if _td_opts and (
-                not st.session_state.get("_tcnl_manual_p3_override", False)
-                or st.session_state.get("tcnl_draft_m3") not in _td_opts
-            ):
-                st.session_state["tcnl_draft_m3"] = _cur_tm3 if _cur_tm3 in _td_opts else _td_opts[0]
-            _td2.selectbox(
-                "Model Bước 3",
-                _td_opts,
-                key="tcnl_draft_m3",
-                on_change=_on_tcnl_draft_model_override,
-            )
     
     # Thông tin hành chính tóm tắt (lấy động từ widgets)
     with st.container(border=True):
@@ -1334,17 +1358,26 @@ def render_tcnl_phase_draft():
         st.markdown("#### 📋 Danh sách chỉ tiêu (tối đa 50):")
     with c_trans_col:
         if st.button(_tcnl_btn_label, type="secondary", width="stretch", help=_tcnl_btn_help):
-            _def_p3, _def_m3 = get_default_model_for_task("fast", provider_preference=st.session_state.get("tcnl_p3"))
-            p3 = st.session_state.get("tcnl_p3") or _def_p3
-            m3 = st.session_state.get("tcnl_m3") or _def_m3
+            exec_fast = resolve_task_execution("fast", active_providers=get_active_providers())
+            p3 = exec_fast["provider"]
+            m3 = exec_fast["model"]
+            _tl = exec_fast.get("thinking_level")
+            _mot = exec_fast.get("max_output_tokens")
+            _temp = exec_fast.get("temperature", 0.0)
             _do_bilingual = st.session_state.get("tcnl_bilingual_toggle", True)
 
             # Chọn hàm dịch phù hợp
             def _tcnl_translate(txt, ctx_type):
                 if _do_bilingual:
-                    return translate_text_to_bilingual(txt, p3, m3, ctx_type)
+                    return translate_text_to_bilingual(
+                        txt, p3, m3, ctx_type,
+                        thinking_level=_tl, max_output_tokens=_mot, temperature=_temp, task_label="Dịch thuật"
+                    )
                 else:
-                    return translate_text_to_vietnamese_only(txt, p3, m3, ctx_type)
+                    return translate_text_to_vietnamese_only(
+                        txt, p3, m3, ctx_type,
+                        thinking_level=_tl, max_output_tokens=_mot, temperature=_temp, task_label="Dịch thuật"
+                    )
 
             progress_bar = st.progress(0.0)
             status_text = st.empty()
@@ -1585,7 +1618,7 @@ def render_tcnl_phase_download():
             with c_cf_yes:
                 if st.button("✅ Xác nhận làm mới", key="btn_tcnl_confirm_reset_yes", type="primary", width="stretch"):
                     for key in list(st.session_state.keys()):
-                        if key.startswith("tcnl_") or key.startswith("chk_crit_card_") or key.startswith("txt_crit_final_") or key == "_tcnl_manual_p3_override":
+                        if key.startswith("tcnl_") or key.startswith("chk_crit_card_") or key.startswith("txt_crit_final_"):
                             del st.session_state[key]
                     st.toast("🔄 Đã làm mới phiên làm việc!")
                     st.rerun()
@@ -1628,90 +1661,16 @@ def render_tcnl():
     with st.expander("🧭 Tiến trình 4 bước lập Tiêu Chuẩn Nguyên Liệu", expanded=True):
         st.markdown(render_stepper_html(_tc_steps, _tc_step_idx), unsafe_allow_html=True)
 
-    # ─── CẤU HÌNH AI ─────────────────────────────────────────────────
-    model_config = load_model_config()
-    providers = list(model_config.keys())
-
-    def _ensure_tcnl_sel_defaults(prov_key: str, model_key: str, tier: str):
-        if not providers:
-            return
-        def_p, _ = get_default_model_for_task(tier)
-        if st.session_state.get(prov_key) not in providers:
-            st.session_state[prov_key] = def_p if def_p in providers else providers[0]
-        cur_p = st.session_state[prov_key]
-        opts = model_config.get(cur_p, [])
-        if opts and st.session_state.get(model_key) not in opts:
-            _, def_m_for_p = get_default_model_for_task(tier, provider_preference=cur_p)
-            st.session_state[model_key] = def_m_for_p if def_m_for_p in opts else opts[0]
-
-    _ensure_tcnl_sel_defaults("tcnl_sel_p2", "tcnl_sel_m2", "extraction")
-    if not st.session_state.get("_tcnl_manual_p3_override", False):
-        if st.session_state.get("tcnl_sel_p2") in providers:
-            st.session_state["tcnl_sel_p3"] = st.session_state["tcnl_sel_p2"]
-            _tp3_opts = model_config.get(st.session_state["tcnl_sel_p3"], [])
-            if st.session_state.get("tcnl_sel_m2") in _tp3_opts:
-                st.session_state["tcnl_sel_m3"] = st.session_state["tcnl_sel_m2"]
-    _ensure_tcnl_sel_defaults("tcnl_sel_p3", "tcnl_sel_m3", "extraction")
-
-    if not st.session_state.get("_tcnl_manual_p3_override", False):
-        st.session_state["tcnl_p3"] = st.session_state.get("tcnl_sel_p3")
-        st.session_state["tcnl_m3"] = st.session_state.get("tcnl_sel_m3")
-        st.session_state["tcnl_draft_p3"] = st.session_state.get("tcnl_p3")
-        st.session_state["tcnl_draft_m3"] = st.session_state.get("tcnl_m3")
-
-    def _on_tcnl_p2_change():
-        if st.session_state.get("_tcnl_manual_p3_override", False):
-            return
-        new_p2 = st.session_state.get("tcnl_sel_p2")
-        new_m2 = st.session_state.get("tcnl_sel_m2")
-        if new_p2 in providers:
-            st.session_state["tcnl_sel_p3"] = new_p2
-            opts3 = model_config.get(new_p2, [])
-            if opts3:
-                if new_m2 in opts3:
-                    st.session_state["tcnl_sel_m3"] = new_m2
-                else:
-                    _, dm3 = get_default_model_for_task("extraction", provider_preference=new_p2)
-                    st.session_state["tcnl_sel_m3"] = dm3 if dm3 in opts3 else opts3[0]
-            st.session_state["tcnl_p3"] = st.session_state.get("tcnl_sel_p3")
-            st.session_state["tcnl_m3"] = st.session_state.get("tcnl_sel_m3")
-            st.session_state["tcnl_draft_p3"] = st.session_state.get("tcnl_p3")
-            st.session_state["tcnl_draft_m3"] = st.session_state.get("tcnl_m3")
-
-    def _on_tcnl_p3_override_change():
-        st.session_state["_tcnl_manual_p3_override"] = True
-        new_p3 = st.session_state.get("tcnl_sel_p3")
-        opts3 = model_config.get(new_p3, [])
-        if opts3 and st.session_state.get("tcnl_sel_m3") not in opts3:
-            _, dm3 = get_default_model_for_task("extraction", provider_preference=new_p3)
-            st.session_state["tcnl_sel_m3"] = dm3 if dm3 in opts3 else opts3[0]
-        st.session_state["tcnl_p3"] = new_p3
-        st.session_state["tcnl_m3"] = st.session_state.get("tcnl_sel_m3")
+    _render_tcnl_ai_monitor()
 
     # Bước 1 luôn hiển thị đầy đủ
     st.markdown("<h3 style='color: #0071e3;'>📋 Bước 1: Thông Tin & Tài Liệu Đầu Vào</h3>", unsafe_allow_html=True)
     with st.container(border=True):
-        st.markdown("<h4 style='margin-top: 10px; color: #1d1d1f !important; font-weight: 600;'>Cấu hình AI</h4>", unsafe_allow_html=True)
-        c1_2, c2_2, c3_2 = st.columns([1.5, 1, 1])
-        c1_2.markdown("🌐 **AI Scanner:** Quét chỉ tiêu + giới hạn")
-        p2 = c2_2.selectbox("Provider Scan", providers, key="tcnl_sel_p2", label_visibility="collapsed", on_change=_on_tcnl_p2_change)
-        m2_options = model_config.get(p2, ["(Chưa có mô hình)"])
-        if m2_options and st.session_state.get("tcnl_sel_m2") not in m2_options:
-            _, _def_m2 = get_default_model_for_task("extraction", provider_preference=p2)
-            st.session_state["tcnl_sel_m2"] = _def_m2 if _def_m2 in m2_options else m2_options[0]
-            if not st.session_state.get("_tcnl_manual_p3_override", False):
-                st.session_state["tcnl_sel_m3"] = st.session_state["tcnl_sel_m2"]
-                st.session_state["tcnl_m3"] = st.session_state["tcnl_sel_m2"]
-        m2 = c3_2.selectbox("Model Scan", m2_options, key="tcnl_sel_m2", label_visibility="collapsed", on_change=_on_tcnl_p2_change)
-
-        c1_3, c2_3, c3_3 = st.columns([1.5, 1, 1])
-        c1_3.markdown("🧩 **AI Method:** Sinh phương pháp KN")
-        p3 = c2_3.selectbox("Provider Method", providers, key="tcnl_sel_p3", label_visibility="collapsed", on_change=_on_tcnl_p3_override_change)
-        m3_options = model_config.get(p3, ["(Chưa có mô hình)"])
-        if m3_options and st.session_state.get("tcnl_sel_m3") not in m3_options:
-            _, _def_m3 = get_default_model_for_task("extraction", provider_preference=p3)
-            st.session_state["tcnl_sel_m3"] = _def_m3 if _def_m3 in m3_options else m3_options[0]
-        m3 = c3_3.selectbox("Model Method", m3_options, key="tcnl_sel_m3", label_visibility="collapsed", on_change=_on_tcnl_p3_override_change)
+        st.markdown("<h4 style='margin-top: 10px; color: #1d1d1f !important; font-weight: 600;'>Cấu hình AI & Tùy chọn</h4>", unsafe_allow_html=True)
+        st.markdown(
+            render_routing_overview_html(active_providers=get_active_providers()),
+            unsafe_allow_html=True,
+        )
 
         c1_4, c2_4, c3_4 = st.columns([1.5, 1, 1])
         c1_4.markdown("⚡ **Tốc độ:** Cấu hình song song")
@@ -1794,12 +1753,15 @@ def render_tcnl():
             ph_node = st.empty()
             draw_progress(ph_progress, 5, "Kiểm tra API key...")
 
-            # Kiểm tra API key trước khi bắt đầu scan
-            from core.key_manager import get_active_keys
-            test_keys = get_active_keys(p2, m2)
-            if not test_keys:
+            # Kiểm tra API key theo định tuyến thực tế trước khi bắt đầu scan
+            active_provs = get_active_providers()
+            exec_ext = resolve_task_execution("extraction", active_providers=active_provs)
+            ext_prov = exec_ext["provider"]
+            ext_model = exec_ext["model"]
+            ext_keys = get_active_keys(ext_prov, ext_model)
+            if not active_provs or not ext_keys:
                 st.error(
-                    f"❌ Không có API Key nào đang kích hoạt cho model **{m2}** (Provider: **{p2}**).\n\n"
+                    f"❌ Không có API Key nào đang kích hoạt cho model **{ext_model}** (Provider: **{ext_prov}**).\n\n"
                     f"Vui lòng vào **🔑 Quản Lý API Keys & Cấu hình** bên thanh trái để thêm và kích hoạt API key."
                 )
                 st.stop()
@@ -1824,15 +1786,29 @@ def render_tcnl():
                     bucket_files_data[label] = fd
                     all_files_data.extend(fd)
                 
-                # Trích xuất tên chuyên luận từ Dược điển
+                # Trích xuất tên chuyên luận từ Dược điển (Tier 3: fast)
                 draw_progress(ph_progress, 10, "Đang trích xuất tên chuyên luận...")
                 monograph_name = ""
                 if dd_files and "Dược điển" in bucket_files_data:
                     draw_node(ph_node, "running", "Node 0: Trích xuất tên chuyên luận", "AI đang đọc tên nguyên liệu...")
                     try:
+                        exec_fast = resolve_task_execution("fast", active_providers=active_provs)
+                        fast_prov = exec_fast["provider"]
+                        fast_model = exec_fast["model"]
+                        fast_keys = get_active_keys(fast_prov, fast_model)
                         monograph_name = tcnl_extract_monograph_name(
-                            None, p2, m2, None, None,
-                            files_data=bucket_files_data["Dược điển"]
+                            None,
+                            fast_prov,
+                            fast_model,
+                            fast_keys if fast_prov == "Google API" else None,
+                            fast_keys if fast_prov == "OpenAI" else None,
+                            files_data=bucket_files_data["Dược điển"],
+                            thinking_level=exec_fast.get("thinking_level"),
+                            max_output_tokens=exec_fast.get("max_output_tokens"),
+                            temperature=exec_fast.get("temperature", 0.0),
+                            task_tier="fast",
+                            task_label="Nhận diện chuyên luận TCNL",
+                            fallback_models=exec_fast.get("fallback_models"),
                         )
                     except Exception as e:
                         st.warning(f"⚠️ Lỗi trích xuất tên chuyên luận: {str(e)}")
@@ -1848,14 +1824,20 @@ def render_tcnl():
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(source_buckets)) as executor:
                     future_map = {}
                     for label in source_buckets.keys():
-                        g_keys = test_keys if p2 == "Google API" else None
-                        o_keys = test_keys if p2 == "OpenAI" else None
+                        g_keys = ext_keys if ext_prov == "Google API" else None
+                        o_keys = ext_keys if ext_prov == "OpenAI" else None
                         future = executor.submit(
                             tcnl_scan_criteria_and_limits,
-                            None, label, p2, m2, g_keys, o_keys,
+                            None, label, ext_prov, ext_model, g_keys, o_keys,
                             st.session_state.tcnl_bilingual_toggle,
                             bucket_files_data[label],
-                            monograph_name=st.session_state.get("tcnl_monograph_name", ten_nl)
+                            monograph_name=st.session_state.get("tcnl_monograph_name", ten_nl),
+                            thinking_level=exec_ext.get("thinking_level"),
+                            max_output_tokens=exec_ext.get("max_output_tokens"),
+                            temperature=exec_ext.get("temperature", 0.0),
+                            task_tier="extraction",
+                            task_label="Quét chỉ tiêu TCNL",
+                            fallback_models=exec_ext.get("fallback_models"),
                         )
                         future_map[future] = label
                     
@@ -1874,17 +1856,31 @@ def render_tcnl():
                 st.session_state.tcnl_raw_docs_text = extract_raw_docs_pages(source_buckets)
                 st.session_state.tcnl_raw_docs_images = _extract_raw_docs_images(source_buckets)
 
-                # ── GỌI MODULE HỢP NHẤT NGỮ NGHĨA BẰNG AI (AI SEMANTIC RECONCILIATION) ──
+                # ── GỌI MODULE HỢP NHẤT NGỮ NGHĨA BẰNG AI (Tier 1: reasoning) ──
                 from core.doc_processor import tcnl_ai_semantic_reconciliation
-                g_keys = test_keys if p2 == "Google API" else None
-                o_keys = test_keys if p2 == "OpenAI" else None
+                exec_rec = resolve_task_execution("reasoning", active_providers=get_active_providers())
+                rec_prov = exec_rec["provider"]
+                rec_model = exec_rec["model"]
+                rec_keys = get_active_keys(rec_prov, rec_model)
+                rec_g_keys = rec_keys if rec_prov == "Google API" else None
+                rec_o_keys = rec_keys if rec_prov == "OpenAI" else None
                 source_labels = list(source_buckets.keys())
 
                 ai_reconciled = []
                 try:
                     ai_reconciled = tcnl_ai_semantic_reconciliation(
-                        source_results, p2, m2, g_keys, o_keys,
-                        bilingual=st.session_state.tcnl_bilingual_toggle
+                        source_results,
+                        rec_prov,
+                        rec_model,
+                        rec_g_keys,
+                        rec_o_keys,
+                        bilingual=st.session_state.tcnl_bilingual_toggle,
+                        thinking_level=exec_rec.get("thinking_level"),
+                        max_output_tokens=exec_rec.get("max_output_tokens"),
+                        temperature=exec_rec.get("temperature", 0.0),
+                        task_tier="reasoning",
+                        task_label="Đối chiếu pháp quy TCNL",
+                        fallback_models=exec_rec.get("fallback_models"),
                     )
                 except Exception as e:
                     st.warning(f"⚠️ Lỗi kết nối AI Semantic Reconciliation: {str(e)}")
@@ -1977,8 +1973,6 @@ def render_tcnl():
                 st.session_state.tcnl_reviewed_row_ids = []
                 st.session_state.tcnl_exception_cursor = 0
                 st.session_state.tcnl_exception_filter = "Tất cả"
-                st.session_state.tcnl_p3 = p3
-                st.session_state.tcnl_m3 = m3
                 st.session_state.tcnl_chunk_size = chunk_size
                 st.session_state.tcnl_max_workers = max_workers
                 st.session_state.tcnl_template_file = template_file

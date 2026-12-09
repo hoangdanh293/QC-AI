@@ -277,27 +277,79 @@ def save_api_keys(data: dict, fernet: Fernet | None = None):
     atomic_write_json(API_KEY_FILE, data_to_write, indent=4)
 
 
-def get_active_keys(provider: str, model: str, fernet: Fernet | None = None) -> list[str]:
+def _is_usable_key_string(ks: object) -> bool:
+    return (
+        isinstance(ks, str)
+        and bool(ks.strip())
+        and ks != "[GIẢI MÃ THẤT BẠI]"
+        and not is_encrypted(ks)
+    )
+
+
+def get_active_providers(fernet: Fernet | None = None) -> set[str]:
+    """Return the set of providers that have at least one active, usable API key."""
+    data = load_api_keys(fernet=fernet)
+    providers: set[str] = set()
+    for item in data.get("keys", []):
+        if not isinstance(item, dict) or item.get("is_active") is not True:
+            continue
+        prov = str(item.get("provider") or "").strip()
+        if prov and _is_usable_key_string(item.get("key_string", "")):
+            providers.add(prov)
+    return providers
+
+
+def has_active_keys_for_provider(provider: str, fernet: Fernet | None = None) -> bool:
+    """Return True if provider has at least one active, decrypted, usable API key (regardless of model)."""
+    target_prov = str(provider or "").strip()
+    if not target_prov:
+        return False
+    data = load_api_keys(fernet=fernet)
+    for item in data.get("keys", []):
+        if not isinstance(item, dict) or item.get("is_active") is not True:
+            continue
+        if str(item.get("provider") or "").strip() != target_prov:
+            continue
+        if _is_usable_key_string(item.get("key_string", "")):
+            return True
+    return False
+
+
+def get_active_keys(provider: str, model: str = "*", fernet: Fernet | None = None) -> list[str]:
     """
-    Return a list of decrypted, active key strings matching provider + model.
-    Resolves both requested model and stored key model through resolve_model_alias()
-    so legacy model IDs (e.g. gemini-3.7-flash, gemini-3.1-pro) remain compatible.
+    Return ALL active, usable decrypted key strings belonging to `provider`.
+    Priority tier 1: keys with `model == "*"` or alias-matched `target_model` (when `model != "*"`).
+    Priority tier 2: all other active usable keys of `provider`.
+    Deduplicated by key_string preserving order.
     """
     data = load_api_keys(fernet=fernet)
-    target_model = resolve_model_alias(model)
+    raw_req_model = str(model or "*").strip() or "*"
+    target_model = "*" if raw_req_model == "*" else resolve_model_alias(raw_req_model)
 
-    active = []
+    tier1: list[str] = []
+    tier2: list[str] = []
     for item in data.get("keys", []):
-        item_model = resolve_model_alias(item.get("model"))
-        if (
-            item.get("provider") == provider
-            and item_model == target_model
-            and item.get("is_active") is True
-        ):
-            ks = item.get("key_string", "")
-            if ks and ks != "[GIẢI MÃ THẤT BẠI]" and not is_encrypted(ks):
-                active.append(ks)
-    return active
+        if not isinstance(item, dict) or item.get("is_active") is not True:
+            continue
+        if item.get("provider") != provider:
+            continue
+        ks = item.get("key_string", "")
+        if not _is_usable_key_string(ks):
+            continue
+        item_raw_model = str(item.get("model") or "").strip()
+        item_model = "*" if item_raw_model == "*" else resolve_model_alias(item_raw_model)
+        if item_model == "*" or (target_model != "*" and item_model == target_model):
+            tier1.append(ks)
+        else:
+            tier2.append(ks)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for ks in tier1 + tier2:
+        if ks not in seen:
+            seen.add(ks)
+            deduped.append(ks)
+    return deduped
 
 
 def get_default_model_for_task(
@@ -307,8 +359,8 @@ def get_default_model_for_task(
     """
     Resolve (provider, canonical_model) for a task tier
     ('reasoning', 'extraction', 'fast', 'fallback_open_weight')
-    using device routing config (`model_routing_config.json`), `model_config.json`,
-    and active `api_key.json` entries.
+    using device routing config (`model_routing_config.json`) and provider-level
+    active `api_key.json` entries.
     Unknown task_tier values safely default to 'extraction'.
     """
     tier_key = (task_tier or "").strip().lower()
@@ -360,37 +412,19 @@ def get_default_model_for_task(
         if not isinstance(raw_list, list) or not raw_list:
             raw_list = DEFAULT_MODELS.get(prov, [])
         seen: set[str] = set()
-        deduped: list[str] = []
+        deduped_cfg: list[str] = []
         for m in raw_list:
             canon = resolve_model_alias(m) if prov == "Google API" else str(m or "").strip()
             if canon and canon not in seen:
                 seen.add(canon)
-                deduped.append(canon)
-        normalized_config[prov] = deduped or list(DEFAULT_MODELS.get(prov, []))
+                deduped_cfg.append(canon)
+        normalized_config[prov] = deduped_cfg or list(DEFAULT_MODELS.get(prov, []))
 
     try:
-        key_data = load_api_keys()
-        if not isinstance(key_data, dict):
-            key_data = {}
+        active_providers = get_active_providers()
     except Exception as exc:
         logger.warning("Failed loading api_key.json: %s", exc)
-        key_data = {}
-
-    active_model_keys: set[tuple[str, str]] = set()
-    active_providers: set[str] = set()
-    for item in key_data.get("keys", []):
-        if not isinstance(item, dict) or item.get("is_active") is not True:
-            continue
-        ks = item.get("key_string", "")
-        if not ks or ks == "[GIẢI MÃ THẤT BẠI]" or is_encrypted(ks):
-            continue
-        prov = item.get("provider")
-        raw_m = item.get("model")
-        canon_model = resolve_model_alias(raw_m) if prov == "Google API" else str(raw_m or "").strip()
-        if prov:
-            active_providers.add(prov)
-            if canon_model:
-                active_model_keys.add((prov, canon_model))
+        active_providers = set()
 
     def _candidates_for_provider(prov: str) -> list[str]:
         ordered: list[str] = []
@@ -404,29 +438,19 @@ def get_default_model_for_task(
         return ordered
 
     def _pick_for_provider(prov: str) -> tuple[str, str]:
-        config_models = normalized_config.get(prov, [])
-        config_set = set(config_models)
         candidates = _candidates_for_provider(prov)
-        for candidate in candidates:
-            if candidate in config_set and (prov, candidate) in active_model_keys:
-                return (prov, candidate)
-        first_in_config = next((c for c in candidates if c in config_set), None)
-        if not first_in_config:
-            if config_models:
-                first_in_config = config_models[0]
-            elif candidates:
-                first_in_config = candidates[0]
-            else:
-                first_in_config = ""
-        return (prov, first_in_config)
+        if candidates:
+            return (prov, candidates[0])
+        config_models = normalized_config.get(prov, [])
+        return (prov, config_models[0] if config_models else "")
 
     pref = (provider_preference or "").strip() or None
     if pref and pref in normalized_config:
         return _pick_for_provider(pref)
 
-    # 1. Exact routing chain order when an active key matches a configured model
+    # 1. Exact routing chain order at provider level (matches resolve_task_execution 1-to-1)
     for r_prov, r_model in routing_chain:
-        if r_model in normalized_config.get(r_prov, []) and (r_prov, r_model) in active_model_keys:
+        if r_prov in active_providers and r_model:
             return (r_prov, r_model)
 
     # 2. Primary provider (if active or no keys configured at all)

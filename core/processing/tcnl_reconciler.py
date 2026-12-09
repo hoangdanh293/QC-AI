@@ -38,6 +38,12 @@ def tcnl_ai_semantic_reconciliation(
     google_keys,
     openai_keys,
     bilingual=True,
+    thinking_level=None,
+    max_output_tokens=None,
+    temperature=None,
+    task_tier=None,
+    task_label=None,
+    fallback_models=None,
 ):
     """
     AI Semantic Alignment & Cross-Document Reconciliation Engine.
@@ -52,8 +58,12 @@ def tcnl_ai_semantic_reconciliation(
     try:
         ai_text = call_ai_engine_compat(
             system_prompt, prompt, provider, model, google_keys, openai_keys,
-            is_json=True, temperature=0.0,
-            task_tier="reasoning",
+            is_json=True, temperature=temperature,
+            thinking_level=thinking_level,
+            max_output_tokens=max_output_tokens,
+            task_tier=task_tier or "reasoning",
+            task_label=task_label or "Đối chiếu pháp quy TCNL",
+            fallback_models=fallback_models,
         )
         reconciled_list = []
         if ai_text:
@@ -392,6 +402,12 @@ def tcnl_generate_methods(
     max_workers=None,
     bilingual=True,
     files_data=None,
+    thinking_level=None,
+    max_output_tokens=None,
+    temperature=None,
+    task_tier=None,
+    task_label=None,
+    fallback_models=None,
 ):
     """Nhận danh sách chỉ tiêu đã chốt (tên + giới hạn), gọi AI sinh phương pháp kiểm nghiệm SOP chi tiết."""
     if not criteria_list:
@@ -488,8 +504,12 @@ def tcnl_generate_methods(
                 system_prompt,
                 "Sinh phuong phap kiem nghiem chi tiet.",
                 provider, model, google_keys, openai_keys,
-                is_json=True, temperature=0.0, files=files_data,
-                task_tier="extraction",
+                is_json=True, temperature=temperature, files=files_data,
+                thinking_level=thinking_level,
+                max_output_tokens=max_output_tokens,
+                task_tier=task_tier or "extraction",
+                task_label=task_label or "Sinh phương pháp TCNL",
+                fallback_models=fallback_models,
             )
             if ai_text and "gemma" in model.lower():
                 stripped_m = ai_text.strip()
@@ -518,8 +538,12 @@ def tcnl_generate_methods(
                         retry_prompt,
                         "Generate test methods.",
                         provider, model, google_keys, openai_keys,
-                        is_json=True, temperature=0.0, files=files_data,
-                        task_tier="extraction",
+                        is_json=True, temperature=temperature, files=files_data,
+                        thinking_level=thinking_level,
+                        max_output_tokens=max_output_tokens,
+                        task_tier=task_tier or "extraction",
+                        task_label=task_label or "Sinh phương pháp TCNL",
+                        fallback_models=fallback_models,
                     )
                     if retry_text:
                         rt_stripped = retry_text.strip()
@@ -566,6 +590,12 @@ def tcnl_extract_monograph_name(
     google_keys,
     openai_keys,
     files_data=None,
+    thinking_level=None,
+    max_output_tokens=None,
+    temperature=None,
+    task_tier=None,
+    task_label=None,
+    fallback_models=None,
 ):
     """Quét tài liệu Dược điển để trích xuất tên chuyên luận gốc."""
     if files_data is None:
@@ -599,8 +629,12 @@ def tcnl_extract_monograph_name(
             system_prompt,
             "Trích xuất tên chuyên luận từ Dược điển.",
             provider, model, google_keys, openai_keys,
-            is_json=False, temperature=0.0, files=truncated_files_data,
-            task_tier="fast",
+            is_json=False, temperature=temperature, files=truncated_files_data,
+            thinking_level=thinking_level,
+            max_output_tokens=max_output_tokens,
+            task_tier=task_tier or "fast",
+            task_label=task_label or "Nhận diện chuyên luận TCNL",
+            fallback_models=fallback_models,
         )
         if res:
             val = res.strip().replace('"', "").replace("'", "")

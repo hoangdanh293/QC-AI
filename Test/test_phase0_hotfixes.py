@@ -737,9 +737,13 @@ class Test09GoogleModelsAndKeyRotation(unittest.TestCase):
                 key_manager.save_api_keys(seed)
                 flash_keys = key_manager.get_active_keys("Google API", "gemini-3.8-flash")
                 pro_keys = key_manager.get_active_keys("Google API", "gemini-3.1-pro-preview")
+                neon_keys = key_manager.get_active_keys("Google API", "gemini-4-neon")
 
-            self.assertEqual(flash_keys, ["KEY_LEGACY_FLASH"])
-            self.assertEqual(pro_keys, ["KEY_LEGACY_PRO"])
+            self.assertEqual(flash_keys[0], "KEY_LEGACY_FLASH")
+            self.assertIn("KEY_LEGACY_PRO", flash_keys)
+            self.assertEqual(pro_keys[0], "KEY_LEGACY_PRO")
+            self.assertIn("KEY_LEGACY_FLASH", pro_keys)
+            self.assertEqual(set(neon_keys), {"KEY_LEGACY_FLASH", "KEY_LEGACY_PRO"})
 
     def test_call_ai_engine_and_stream_rotate_keys_on_429_and_402(self):
         from core import ai_handler, key_manager
@@ -835,17 +839,18 @@ class Test10TaskTierModelResolver(unittest.TestCase):
                 {"id": "2", "provider": "Google API", "model": "gemini-3.1-pro", "key_string": "G2", "is_active": True},
             ]
         )
-        self.assertEqual(res["reasoning"], ("Google API", "gemini-3.1-pro-preview"))
+        self.assertEqual(res["reasoning"], ("Google API", "gemini-4-neon"))
         self.assertEqual(res["extraction"], ("Google API", "gemini-3.8-flash"))
-        self.assertEqual(res["fast"], ("Google API", "gemini-3.8-flash"))
+        self.assertEqual(res["fast"], ("Google API", "gemini-3.5-flash-lite"))
         self.assertEqual(res["unknown"], ("Google API", "gemini-3.8-flash"))
 
-        # With only a pro key active, "fast" falls back to tier-top gemini-3.5-flash-lite via step 4b
+        # With only a legacy pro key active, provider-level availability still resolves canonical Tier primaries
         res_pro_only = self._run_resolver_with_keys(
             [
                 {"id": "2", "provider": "Google API", "model": "gemini-3.1-pro", "key_string": "G2", "is_active": True},
             ]
         )
+        self.assertEqual(res_pro_only["reasoning"], ("Google API", "gemini-4-neon"))
         self.assertEqual(res_pro_only["fast"], ("Google API", "gemini-3.5-flash-lite"))
 
     def test_resolver_with_openai_only_keys(self):

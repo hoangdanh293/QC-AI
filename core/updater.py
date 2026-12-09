@@ -13,13 +13,15 @@ import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
-from typing import Callable
+from typing import Any, Callable
 
 import requests
 
@@ -55,6 +57,7 @@ PROTECTED_EXACT = {
     "render_state.dat",
     "streamlit_run.log",
     "restart.txt",
+    ".restart_flag",
     "shutdown.txt",
     "desktop.ini",
 }
@@ -97,6 +100,7 @@ RUNTIME_SKIP_IF_MISSING = {
     "render_state.dat",
     "streamlit_run.log",
     "restart.txt",
+    ".restart_flag",
     "shutdown.txt",
     "pending_pip_install.flag",
     "desktop.ini",
@@ -112,6 +116,10 @@ SMART_MERGE_DICT_JSON = {
 }
 
 MODEL_CONFIG_FILE = "model_config.json"
+
+_BG_CHECK_LOCK = threading.Lock()
+_BG_CHECK_IN_FLIGHT: set[str] = set()
+_BG_CHECK_RESULTS: dict[str, dict[str, Any]] = {}
 
 
 def _abs_path(base_dir: str, rel_path: str) -> str:
@@ -175,6 +183,9 @@ def _invalidate_updater_cache(base_dir: str = BASE_DIR) -> None:
             os.remove(path)
         except OSError as exc:
             logger.warning("Failed removing updater cache %s: %s", path, exc)
+    abs_base = os.path.abspath(base_dir)
+    with _BG_CHECK_LOCK:
+        _BG_CHECK_RESULTS.pop(abs_base, None)
 
 
 def load_github_token(base_dir: str = BASE_DIR) -> str:
@@ -513,12 +524,12 @@ def _format_rate_limit_error(wait_s: int, status_code: int = 429, has_token: boo
     if has_token:
         return (
             f"GitHub API đang giới hạn lượt truy cập (HTTP {status_code}). "
-            f"Vui lòng thử lại sau {wait_txt} hoặc kiểm tra GitHub Token đang cấu hình."
+            f"Vui lòng thử lại sau {wait_txt} hoặc kiểm tra Khóa truy cập GitHub (PAT) / Personal Access Token đang cấu hình."
         )
     return (
         f"GitHub API đang giới hạn lượt truy cập theo IP (HTTP {status_code}). "
         f"Vui lòng thử lại sau {wait_txt} hoặc nhập GitHub Personal Access Token "
-        f"(tăng hạn mức từ 60 lên 5.000 lượt/giờ) trong mục 'Cấu hình GitHub Token'."
+        f"(tăng hạn mức từ 60 lên 5.000 lượt/giờ) trong mục 'Khóa truy cập GitHub (PAT)'."
     )
 
 
@@ -1254,6 +1265,8 @@ def apply_update_from_archive_bytes(
             "managed_files": sorted(managed_files_set),
         }
         _save_local_version(version_payload, base_dir=base_dir)
+        with _BG_CHECK_LOCK:
+            _BG_CHECK_RESULTS.pop(os.path.abspath(base_dir), None)
 
         return {
             "ok": True,
@@ -1357,8 +1370,371 @@ def apply_update(
     )
 
 
-def trigger_restart(base_dir: str = BASE_DIR) -> None:
-    """Signal run_app.py to restart Streamlit with updated source files."""
+def start_background_update_check(
+    base_dir: str = BASE_DIR,
+    force: bool = False,
+    cache_ttl: int = 1800,
+) -> bool:
+    """Spawn a daemon thread to check for updates without blocking the caller."""
+    abs_base = os.path.abspath(base_dir)
+    with _BG_CHECK_LOCK:
+        if abs_base in _BG_CHECK_IN_FLIGHT:
+            return False
+        _BG_CHECK_IN_FLIGHT.add(abs_base)
+
+    def _worker() -> None:
+        try:
+            res = check_for_updates(base_dir=base_dir, force=force, cache_ttl=cache_ttl)
+            if isinstance(res, dict):
+                res_copy = dict(res)
+                res_copy["_checked_at"] = time.time()
+                with _BG_CHECK_LOCK:
+                    _BG_CHECK_RESULTS[abs_base] = res_copy
+        except Exception as exc:
+            logger.debug("Background update check failed for %s: %s", abs_base, exc)
+        finally:
+            with _BG_CHECK_LOCK:
+                _BG_CHECK_IN_FLIGHT.discard(abs_base)
+
+    thread = threading.Thread(
+        target=_worker,
+        name=f"qc-ai-update-check-{len(_BG_CHECK_IN_FLIGHT)}",
+        daemon=True,
+    )
+    try:
+        thread.start()
+    except Exception as exc:
+        with _BG_CHECK_LOCK:
+            _BG_CHECK_IN_FLIGHT.discard(abs_base)
+        logger.warning("Failed starting background update check thread: %s", exc)
+        return False
+    return True
+
+
+def get_update_status_nonblocking(
+    check_interval_seconds: int = 1800,
+    base_dir: str = BASE_DIR,
+) -> dict[str, Any]:
+    """
+    Return update status immediately from local version + updater cache / background results.
+    Triggers a background daemon check when cache is missing or stale; never blocks on network/git.
+    """
+    abs_base = os.path.abspath(base_dir)
+    local_info = get_local_version(base_dir=base_dir)
+    local_sha = str(local_info.get("commit_sha", "") or "").strip()
+    cache = _load_updater_cache(base_dir=base_dir)
+
+    with _BG_CHECK_LOCK:
+        bg_raw = _BG_CHECK_RESULTS.get(abs_base)
+        bg_res = dict(bg_raw) if isinstance(bg_raw, dict) else None
+
+    try:
+        cache_ts = float(cache.get("last_checked_at") or 0.0)
+    except (TypeError, ValueError):
+        cache_ts = 0.0
+
+    bg_ts = 0.0
+    if bg_res is not None:
+        try:
+            bg_ts = float(bg_res.get("_checked_at") or 0.0)
+        except (TypeError, ValueError):
+            bg_ts = 0.0
+
+    cache_sha = str(cache.get("remote_sha") or "").strip()
+    result: dict[str, Any]
+
+    if bg_res is not None and (bg_ts >= cache_ts or not cache_sha):
+        if bg_res.get("ok") and str(bg_res.get("remote_sha") or "").strip():
+            r_sha = str(bg_res.get("remote_sha") or "").strip()
+            result = _make_check_result(
+                ok=True,
+                has_update=bool(r_sha and r_sha != local_sha),
+                local_sha=local_sha,
+                remote_sha=r_sha,
+                remote_short_sha=str(bg_res.get("remote_short_sha") or r_sha[:7]),
+                commit_message=str(bg_res.get("commit_message") or ""),
+                commit_date=str(bg_res.get("commit_date") or ""),
+                author=str(bg_res.get("author") or ""),
+                source=str(bg_res.get("source") or "background"),
+                cached=True,
+            )
+        elif not bg_res.get("ok") and not cache_sha:
+            result = dict(bg_res)
+            result.pop("_checked_at", None)
+            result["local_sha"] = local_sha
+            result["has_update"] = False
+        elif cache_sha:
+            result = _make_check_result(
+                ok=True,
+                has_update=bool(cache_sha and cache_sha != local_sha),
+                local_sha=local_sha,
+                remote_sha=cache_sha,
+                remote_short_sha=str(cache.get("remote_short_sha") or cache_sha[:7]),
+                commit_message=str(cache.get("commit_message") or ""),
+                commit_date=str(cache.get("commit_date") or ""),
+                author=str(cache.get("author") or ""),
+                source=str(cache.get("source") or "cache"),
+                cached=True,
+            )
+        else:
+            result = _make_check_result(
+                ok=True,
+                has_update=False,
+                local_sha=local_sha,
+                source="none",
+                cached=True,
+            )
+    elif cache_sha:
+        result = _make_check_result(
+            ok=True,
+            has_update=bool(cache_sha and cache_sha != local_sha),
+            local_sha=local_sha,
+            remote_sha=cache_sha,
+            remote_short_sha=str(cache.get("remote_short_sha") or cache_sha[:7]),
+            commit_message=str(cache.get("commit_message") or ""),
+            commit_date=str(cache.get("commit_date") or ""),
+            author=str(cache.get("author") or ""),
+            source=str(cache.get("source") or "cache"),
+            cached=True,
+        )
+    else:
+        result = _make_check_result(
+            ok=True,
+            has_update=False,
+            local_sha=local_sha,
+            source="none",
+            cached=True,
+        )
+
+    now = time.time()
+    latest_ts = max(cache_ts, bg_ts)
+    interval = max(0, int(check_interval_seconds))
+    r_sha_now = str(result.get("remote_sha") or "").strip()
+    is_stale = (
+        latest_ts <= 0.0
+        or (now - latest_ts) >= interval
+        or (not r_sha_now and bool(result.get("ok", True)))
+    )
+    if is_stale:
+        start_background_update_check(base_dir=base_dir, force=False, cache_ttl=interval)
+
+    with _BG_CHECK_LOCK:
+        result["checking"] = abs_base in _BG_CHECK_IN_FLIGHT
+
+    return result
+
+
+def _is_running_under_streamlit() -> bool:
+    """Check safely whether execution is inside an active Streamlit server runtime."""
+    try:
+        import streamlit as st
+        runtime = getattr(st, "runtime", None)
+        if runtime is None:
+            return False
+        exists_fn = getattr(runtime, "exists", None)
+        if callable(exists_fn):
+            return bool(exists_fn())
+        return False
+    except Exception as exc:
+        logger.debug("Unable to inspect Streamlit runtime state: %s", exc)
+        return False
+
+
+def _resolve_streamlit_server_target() -> tuple[int, str]:
+    """Resolve active Streamlit server port and bind address safely."""
+    port = 2903
+    bind_addr = "127.0.0.1"
+
+    env_port = os.environ.get("QC_AI_PORT", "").strip()
+    if env_port.isdigit() and int(env_port) > 0:
+        port = int(env_port)
+    else:
+        try:
+            from streamlit import config as st_config
+            cfg_port = st_config.get_option("server.port")
+            if cfg_port is not None and int(cfg_port) > 0:
+                port = int(cfg_port)
+        except Exception as exc:
+            logger.debug("Could not read streamlit server.port option: %s", exc)
+
+    env_addr = os.environ.get("QC_AI_BIND_ADDRESS", "").strip()
+    if env_addr:
+        bind_addr = env_addr
+    else:
+        try:
+            from streamlit import config as st_config
+            cfg_addr = st_config.get_option("server.address")
+            if isinstance(cfg_addr, str) and cfg_addr.strip():
+                bind_addr = cfg_addr.strip()
+        except Exception as exc:
+            logger.debug("Could not read streamlit server.address option: %s", exc)
+
+    return port, bind_addr
+
+
+def _detached_creation_flags() -> int:
+    if os.name == "nt":
+        return (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    return 0
+
+
+def _schedule_process_exit(delay: float = 1.0) -> threading.Timer:
+    """Schedule a daemon timer to exit the current process after flushing HTTP/WS output."""
+    timer = threading.Timer(max(0.05, float(delay)), lambda: os._exit(0))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+_UNSUPERVISED_RESPAWN_SCRIPT = """
+import os, socket, subprocess, sys, time
+
+base_dir = sys.argv[1]
+port = int(sys.argv[2])
+bind_addr = sys.argv[3]
+probe_host = "127.0.0.1" if bind_addr in ("0.0.0.0", "::", "") else bind_addr
+
+def is_port_in_use(p):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex((probe_host, p)) == 0
+
+deadline = time.monotonic() + 20.0
+while is_port_in_use(port) and time.monotonic() < deadline:
+    time.sleep(0.25)
+
+no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+flag_path = os.path.join(base_dir, "pending_pip_install.flag")
+req_path = os.path.join(base_dir, "requirements.txt")
+if os.path.exists(flag_path):
+    if os.path.exists(req_path):
+        res = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-r", req_path],
+            cwd=base_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            creationflags=no_win,
+        )
+        if res.returncode == 0:
+            try:
+                os.remove(flag_path)
+            except OSError as exc:
+                sys.stderr.write(f"Could not remove pip flag: {exc}\\n")
+    else:
+        try:
+            os.remove(flag_path)
+        except OSError as exc:
+            sys.stderr.write(f"Could not remove pip flag: {exc}\\n")
+
+main_py = os.path.join(base_dir, "main.py")
+log_path = os.path.join(base_dir, "streamlit_run.log")
+log_fh = None
+try:
+    log_fh = open(log_path, "a", encoding="utf-8")
+    out_target = log_fh
+except OSError:
+    out_target = subprocess.DEVNULL
+
+popen_kwargs = {
+    "cwd": base_dir,
+    "stdin": subprocess.DEVNULL,
+    "stdout": out_target,
+    "stderr": out_target,
+    "close_fds": True,
+}
+if os.name == "nt":
+    popen_kwargs["creationflags"] = (
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        | getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    )
+else:
+    popen_kwargs["start_new_session"] = True
+
+try:
+    subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "streamlit",
+            "run",
+            main_py,
+            "--server.headless",
+            "true",
+            "--server.port",
+            str(port),
+            "--server.address",
+            bind_addr,
+        ],
+        **popen_kwargs,
+    )
+finally:
+    if log_fh is not None:
+        log_fh.close()
+""".strip()
+
+
+def trigger_restart(
+    base_dir: str = BASE_DIR,
+    target_sha: str = "",
+    auto_respawn_if_unsupervised: bool = True,
+) -> dict[str, Any]:
+    """
+    Restart Streamlit with updated source files.
+    - Under run_app.py (QC_AI_SUPERVISED=1) or outside an active Streamlit runtime:
+      atomically write restart.txt ("restart") so supervisor restarts the child cleanly.
+    - Under unsupervised `streamlit run main.py`: spawn a detached respawn helper that waits
+      for the port to close, executes pending_pip_install.flag if present, and launches a
+      fresh Streamlit server, then schedules current process exit.
+    """
+    abs_base = os.path.abspath(base_dir)
+    is_supervised = os.environ.get("QC_AI_SUPERVISED", "").strip() == "1"
+    force_unsupervised = os.environ.get("QC_AI_FORCE_UNSUPERVISED_RESPAWN", "").strip() == "1"
+
+    if not is_supervised and auto_respawn_if_unsupervised and (_is_running_under_streamlit() or force_unsupervised):
+        port, bind_addr = _resolve_streamlit_server_target()
+        log_path = os.path.join(abs_base, "streamlit_run.log")
+        log_fh = None
+        try:
+            try:
+                log_fh = open(log_path, "a", encoding="utf-8")
+                out_target: Any = log_fh
+            except OSError as exc:
+                logger.debug("Could not open %s for respawn helper; using DEVNULL: %s", log_path, exc)
+                out_target = subprocess.DEVNULL
+
+            popen_kwargs: dict[str, Any] = {
+                "cwd": abs_base,
+                "stdin": subprocess.DEVNULL,
+                "stdout": out_target,
+                "stderr": out_target,
+                "close_fds": True,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = _detached_creation_flags()
+            else:
+                popen_kwargs["start_new_session"] = True
+
+            subprocess.Popen(
+                [sys.executable, "-c", _UNSUPERVISED_RESPAWN_SCRIPT, abs_base, str(port), bind_addr],
+                **popen_kwargs,
+            )
+        finally:
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except OSError as exc:
+                    logger.debug("Could not close respawn log handle: %s", exc)
+
+        _schedule_process_exit(delay=1.0)
+        return {"ok": True, "mode": "unsupervised_respawn", "target_sha": target_sha}
+
     restart_file = os.path.abspath(os.path.join(base_dir, "restart.txt"))
     parent = os.path.dirname(restart_file)
     if parent:
@@ -1386,6 +1762,7 @@ def trigger_restart(base_dir: str = BASE_DIR) -> None:
                 except OSError as rm_exc:
                     logger.debug("Failed cleaning temp restart file %s: %s", tmp_path, rm_exc)
             raise
+    return {"ok": True, "mode": "supervised", "target_sha": target_sha}
 
 
 def _cli_main() -> int:

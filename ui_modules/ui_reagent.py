@@ -8,7 +8,9 @@ import csv
 from datetime import datetime
 from core.ai_handler import call_ai_engine
 from core.custom_components import paste_image
-from core.key_manager import load_model_config, get_default_model_for_task
+from core.key_manager import get_active_providers
+from core.model_routing import resolve_task_execution
+from core.ui_theme import render_routing_overview_html
 from core.doc_processor import prepare_file_for_ai, safe_json_loads as _core_safe_json_loads
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
@@ -587,7 +589,7 @@ def render_reagent_library():
             with c_ai_btn:
                 if st.button("✨ Dịch ngay", key="btn_ai_suggest_vi", width="stretch"):
                     if ai_en_input.strip():
-                        _p, _m = get_default_model_for_task("fast")
+                        exec_fast = resolve_task_execution("fast", active_providers=get_active_providers())
                         with st.spinner("Đang dịch..."):
                             try:
                                 vi_sug = call_ai_engine(
@@ -597,8 +599,14 @@ def render_reagent_library():
                                         "Chỉ trả về tên đã dịch, không giải thích thêm."
                                     ),
                                     user_content=f'Dịch sang tiếng Việt: "{ai_en_input.strip()}"',
-                                    provider=_p,
-                                    model=_m,
+                                    provider=exec_fast["provider"],
+                                    model=exec_fast["model"],
+                                    fallback_models=exec_fast.get("fallback_models"),
+                                    task_tier="fast",
+                                    thinking_level=exec_fast.get("thinking_level"),
+                                    max_output_tokens=exec_fast.get("max_output_tokens"),
+                                    temperature=exec_fast.get("temperature", 0.0),
+                                    task_label="Dịch thuật",
                                 )
                                 st.session_state["ai_suggested_vi"] = vi_sug.strip()
                                 st.success(f"✅ Gợi ý: **{vi_sug.strip()}**")
@@ -685,21 +693,11 @@ def render_reagent_library():
             label_visibility="collapsed",
         )
 
-        # AI provider/model config
-        model_config = load_model_config()
-        providers = list(model_config.keys())
-        _def_rg_p, _def_rg_m = get_default_model_for_task("extraction")
-        if providers and st.session_state.get("reagent_ai_provider") not in providers:
-            st.session_state["reagent_ai_provider"] = _def_rg_p if _def_rg_p in providers else providers[0]
-        cp, cm = st.columns(2)
-        with cp:
-            p_ai = st.selectbox("Provider", providers, key="reagent_ai_provider")
-        with cm:
-            _rg_models = model_config.get(p_ai, [])
-            if _rg_models and st.session_state.get("reagent_ai_model") not in _rg_models:
-                _, _def_m_for_p = get_default_model_for_task("extraction", provider_preference=p_ai)
-                st.session_state["reagent_ai_model"] = _def_m_for_p if _def_m_for_p in _rg_models else _rg_models[0]
-            m_ai = st.selectbox("Model", _rg_models, key="reagent_ai_model")
+        # Cấu hình định tuyến AI hiện hành (chỉ đọc)
+        st.markdown(
+            render_routing_overview_html(active_providers=get_active_providers()),
+            unsafe_allow_html=True,
+        )
 
         # Scan button
         if st.button("🚀 Quét & Dịch Bằng AI", type="primary", width="stretch"):
@@ -750,13 +748,20 @@ def render_reagent_library():
                     if pasted_text.strip():
                         user_prompt += f'\n\nVăn bản dán vào:\n"""\n{pasted_text.strip()}\n"""'
 
+                    exec_ext = resolve_task_execution("extraction", active_providers=get_active_providers())
                     response_text = call_ai_engine(
                         system_instruction=system_instruction,
                         user_content=user_prompt,
-                        provider=p_ai,
-                        model=m_ai,
+                        provider=exec_ext["provider"],
+                        model=exec_ext["model"],
                         is_json=True,
                         files=files_data,
+                        fallback_models=exec_ext.get("fallback_models"),
+                        task_tier="extraction",
+                        thinking_level=exec_ext.get("thinking_level"),
+                        max_output_tokens=exec_ext.get("max_output_tokens"),
+                        temperature=exec_ext.get("temperature", 0.0),
+                        task_label="Quét thuốc thử",
                     )
 
                     # ── Bước 3: Phân tích JSON và hiển thị kết quả ─────────

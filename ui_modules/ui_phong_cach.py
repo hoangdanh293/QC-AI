@@ -4,7 +4,8 @@ import json
 import os
 from datetime import datetime
 from core.doc_processor import invalidate_instruction_cache
-from core.key_manager import get_default_model_for_task
+from core.key_manager import get_active_providers
+from core.model_routing import resolve_task_execution
 from core.processing.docx_omml_parser import extract_docx_rich_html
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
@@ -360,15 +361,20 @@ Hãy phân tích KỸ LƯỠNG và rút ra phong cách trình bày chuyên nghi�
 
 Trả về DUY NHẤT JSON object trên, không giải thích."""
 
-            _rs_p, _rs_m = get_default_model_for_task("reasoning")
+            exec_rs = resolve_task_execution("reasoning", active_providers=get_active_providers())
             result = call_ai_engine(
                 "Bạn là chuyên gia QA/QC Dược phẩm với 10 năm kinh nghiệm viết và phê duyệt hồ sơ kiểm nghiệm. "
                 "Hãy phân tích chính xác và chi tiết phong cách từ các ví dụ thực tế được cung cấp.",
                 prompt,
-                _rs_p,
-                _rs_m,
+                exec_rs["provider"],
+                exec_rs["model"],
                 is_json=True,
-                temperature=0.0
+                fallback_models=exec_rs.get("fallback_models"),
+                task_tier="reasoning",
+                thinking_level=exec_rs.get("thinking_level"),
+                max_output_tokens=exec_rs.get("max_output_tokens"),
+                temperature=exec_rs.get("temperature", 0.0),
+                task_label="Phân tích phong cách",
             )
 
             analyzed = _parse_ai_json(result, "dict")
@@ -552,7 +558,7 @@ def _ai_extract_all_criteria(noi_dung_text: str, ten_nl: str):
     criteria_master = _load_criteria_master_safe()
 
     # Chuẩn bị tasks song song
-    _ext_p, _ext_m = get_default_model_for_task("extraction")
+    exec_ext = resolve_task_execution("extraction", active_providers=get_active_providers())
     tasks = [
         {
             "index": i,
@@ -563,10 +569,15 @@ def _ai_extract_all_criteria(noi_dung_text: str, ten_nl: str):
                 tong_chunk=tong_chunk,
                 noi_dung=chunk
             ),
-            "provider": _ext_p,
-            "model": _ext_m,
+            "provider": exec_ext["provider"],
+            "model": exec_ext["model"],
             "is_json": True,
-            "temperature": 0.0
+            "temperature": exec_ext.get("temperature", 0.0),
+            "thinking_level": exec_ext.get("thinking_level"),
+            "max_output_tokens": exec_ext.get("max_output_tokens"),
+            "task_tier": "extraction",
+            "fallback_models": exec_ext.get("fallback_models"),
+            "task_label": "Phân tích phong cách",
         }
         for i, chunk in enumerate(chunks)
     ]
@@ -582,13 +593,19 @@ def _ai_extract_all_criteria(noi_dung_text: str, ten_nl: str):
         for err_idx, err_msg in errors_map.items():
             progress_placeholder.warning(f"⚠️ Đoạn {err_idx+1} lỗi lần 1 ({err_msg[:80]}...), đang retry...")
             try:
+                exec_retry = resolve_task_execution("extraction", active_providers=get_active_providers())
                 retry_result = call_ai_engine(
                     SYSTEM_PROMPT_EXTRACT,
                     tasks[err_idx]["user_content"],
-                    _ext_p,
-                    _ext_m,
+                    exec_retry["provider"],
+                    exec_retry["model"],
                     is_json=True,
-                    temperature=0.0
+                    temperature=exec_retry.get("temperature", 0.0),
+                    thinking_level=exec_retry.get("thinking_level"),
+                    max_output_tokens=exec_retry.get("max_output_tokens"),
+                    task_tier="extraction",
+                    fallback_models=exec_retry.get("fallback_models"),
+                    task_label="Phân tích phong cách",
                 )
                 results_list[err_idx] = retry_result
             except Exception as e2:
@@ -675,14 +692,19 @@ Tiêu chí đánh giá:
 
     with st.spinner("🔍 AI đang đánh giá chất lượng bóc tách..."):
         try:
-            _qa_p, _qa_m = get_default_model_for_task("reasoning")
+            exec_qa = resolve_task_execution("reasoning", active_providers=get_active_providers())
             result = call_ai_engine(
                 "Bạn là chuyên gia QA/QC kiểm tra chất lượng hồ sơ kiểm nghiệm. Trả về DUY NHẤT JSON object.",
                 prompt,
-                _qa_p,
-                _qa_m,
+                exec_qa["provider"],
+                exec_qa["model"],
                 is_json=True,
-                temperature=0.0
+                fallback_models=exec_qa.get("fallback_models"),
+                task_tier="reasoning",
+                thinking_level=exec_qa.get("thinking_level"),
+                max_output_tokens=exec_qa.get("max_output_tokens"),
+                temperature=exec_qa.get("temperature", 0.0),
+                task_label="Phân tích phong cách",
             )
             qa_data = _parse_ai_json(result, "dict")
             if not qa_data:

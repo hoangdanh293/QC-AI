@@ -704,6 +704,183 @@ div[data-testid="stVerticalBlock"] > div[data-testid="element-container"] {
     border: 1px solid rgba(220, 38, 38, 0.30);
 }
 
+/* ─── Phase 3.9–3.13: Realtime AI Monitor, Routing Overview, Update Banner & Reload Card ─── */
+.qc-rt-monitor {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.qc-rt-card {
+    background: var(--apple-surface);
+    border: 1px solid var(--apple-separator);
+    border-radius: var(--apple-radius-sm);
+    padding: 10px 12px;
+    box-shadow: var(--shadow-xs);
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--apple-text-main);
+}
+.qc-rt-card.qc-rt-compact {
+    padding: 8px 10px;
+    font-size: 12px;
+}
+.qc-rt-card.qc-rt-running {
+    border-left: 3.5px solid var(--apple-blue);
+    background: linear-gradient(135deg, #f0f7ff 0%, #ffffff 100%);
+    animation: qcPulseBorder 2s ease-in-out infinite;
+}
+.qc-rt-card.qc-rt-done {
+    border-left: 3.5px solid var(--apple-green);
+    background: var(--apple-surface);
+}
+.qc-rt-card.qc-rt-error {
+    border-left: 3.5px solid var(--apple-red);
+    background: var(--apple-red-bg);
+}
+.qc-rt-card.qc-rt-idle {
+    border-left: 3.5px solid #cbd5e1;
+    background: var(--apple-surface-2);
+    color: var(--apple-text-muted);
+}
+.qc-rt-title {
+    font-weight: 600;
+    color: var(--apple-text-main);
+    word-break: break-word;
+}
+.qc-rt-sub {
+    font-size: 11.5px;
+    color: var(--apple-text-muted);
+    margin-top: 3px;
+    word-break: break-word;
+}
+.qc-rt-fb {
+    margin-top: 4px;
+    padding: 3px 8px;
+    border-radius: var(--apple-radius-xs);
+    background: var(--apple-orange-bg);
+    color: var(--apple-orange);
+    border: 1px solid rgba(217, 119, 6, 0.28);
+    font-size: 11.5px;
+    font-weight: 600;
+    word-break: break-word;
+}
+
+.qc-routing-overview {
+    background: var(--apple-surface);
+    border: 1px solid var(--apple-separator);
+    border-radius: var(--apple-radius-md);
+    padding: 12px 14px;
+    box-shadow: var(--shadow-xs);
+    margin: 6px 0 10px 0;
+}
+.qc-routing-overview-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+.qc-routing-tier-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 8px;
+}
+.qc-routing-tier-item {
+    background: var(--apple-surface-2);
+    border: 1px solid var(--apple-separator);
+    border-radius: var(--apple-radius-sm);
+    padding: 8px 10px;
+}
+.qc-routing-tier-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--apple-text-muted);
+    margin-bottom: 2px;
+}
+.qc-routing-tier-model {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--apple-text-main);
+    word-break: break-word;
+}
+.qc-routing-note {
+    font-size: 11.5px;
+    color: var(--apple-text-muted);
+    margin-top: 8px;
+}
+
+.qc-reload-card {
+    background: linear-gradient(135deg, #f0f7ff 0%, #ffffff 100%);
+    border: 1px solid rgba(0, 113, 227, 0.25);
+    border-radius: 14px;
+    padding: 20px 22px;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: #111827;
+    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+    margin: 8px 0;
+}
+.qc-reload-title {
+    font-size: 15px;
+    font-weight: 700;
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.qc-reload-spinner {
+    width: 16px;
+    height: 16px;
+    border: 2.5px solid rgba(0, 113, 227, 0.22);
+    border-top-color: #0071e3;
+    border-radius: 50%;
+    display: inline-block;
+    animation: qcSpin 0.85s linear infinite;
+    flex-shrink: 0;
+}
+@keyframes qcSpin {
+    to { transform: rotate(360deg); }
+}
+.qc-reload-sub {
+    font-size: 13px;
+    color: #374151;
+    line-height: 1.5;
+}
+.qc-reload-fallback {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #fffbeb;
+    border: 1px solid rgba(217, 119, 6, 0.32);
+    color: #92400e;
+    font-size: 12.5px;
+    display: none;
+}
+.qc-reload-fallback-btn {
+    display: inline-block;
+    margin-top: 6px;
+    padding: 6px 14px;
+    border-radius: 980px;
+    background: #0071e3;
+    color: #ffffff !important;
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 12.5px;
+    cursor: pointer;
+}
+
+.qc-update-banner-head {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--apple-text-main);
+    margin-bottom: 4px;
+}
+.qc-update-banner-meta {
+    font-size: 12.5px;
+    color: var(--apple-text-secondary);
+    line-height: 1.45;
+}
+
 /* ─── Reduced Motion (Accessibility) ─── */
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
@@ -816,3 +993,346 @@ def render_stepper_html(steps: list[tuple[str, str]], current_idx: int) -> str:
         )
     parts.append("</div>")
     return "".join(parts)
+
+
+def _format_monitor_fallback_line(record: dict) -> str:
+    """Build escaped fallback transition notice `A → B` when `is_fallback` is True."""
+    if not isinstance(record, dict) or not record.get("is_fallback"):
+        return ""
+    req_prov = str(record.get("requested_provider") or record.get("provider") or "").strip()
+    req_model = str(record.get("requested_model") or "").strip()
+    curr_prov = str(record.get("current_provider") or record.get("provider") or "").strip()
+    curr_model = str(record.get("current_model") or record.get("actual_model") or "").strip()
+
+    fb_hist = record.get("fallback_history")
+    if isinstance(fb_hist, list) and fb_hist and isinstance(fb_hist[0], dict):
+        from_prov = str(fb_hist[0].get("from_provider") or req_prov).strip()
+        from_model = str(fb_hist[0].get("from_model") or req_model).strip()
+    else:
+        from_prov, from_model = req_prov, req_model
+
+    if from_prov and curr_prov and from_prov != curr_prov:
+        from_lbl = f"{from_prov} / {from_model}" if from_model else from_prov
+        to_lbl = f"{curr_prov} / {curr_model}" if curr_model else curr_prov
+    else:
+        from_lbl = from_model or from_prov or "?"
+        to_lbl = curr_model or curr_prov or "?"
+
+    return (
+        "<div class='qc-rt-fb'>"
+        f"⚠️ Đã chuyển dự phòng: {html.escape(from_lbl, quote=True)} → {html.escape(to_lbl, quote=True)}"
+        "</div>"
+    )
+
+
+def render_realtime_ai_monitor_html(snapshot: dict, compact: bool = False) -> str:
+    """
+    Render HTML-escaped realtime AI execution monitor from `get_runtime_snapshot()`.
+    Supports multiple concurrent active calls, fallback notices, idle last-completed state,
+    and clean empty state.
+    """
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    active_calls = [c for c in (snap.get("active_calls") or []) if isinstance(c, dict)]
+    last_completed = snap.get("last_completed") if isinstance(snap.get("last_completed"), dict) else None
+    compact_cls = " qc-rt-compact" if compact else ""
+
+    parts: list[str] = ["<div class='qc-rt-monitor'>"]
+
+    if active_calls:
+        for call in active_calls:
+            task_label = str(call.get("task_label") or call.get("task_tier") or "Tác vụ AI").strip()
+            prov = str(call.get("current_provider") or call.get("provider") or "").strip()
+            model = str(call.get("current_model") or call.get("requested_model") or "").strip()
+            target_disp = f"{prov} / {model}" if (prov and model) else (model or prov or "Đang xác định")
+            try:
+                elapsed_s = float(call.get("elapsed_s") if call.get("elapsed_s") is not None else (float(call.get("elapsed_ms") or 0) / 1000.0))
+            except (TypeError, ValueError):
+                elapsed_s = 0.0
+            elapsed_s = max(0.0, elapsed_s)
+
+            esc_label = html.escape(task_label, quote=True)
+            esc_target = html.escape(target_disp, quote=True)
+            esc_elapsed = html.escape(f"{elapsed_s:.1f}s", quote=True)
+            fb_html = _format_monitor_fallback_line(call)
+
+            parts.append(
+                f"<div class='qc-rt-card qc-rt-running{compact_cls}'>"
+                f"<div class='qc-rt-title'>⚡ Đang chạy: {esc_label} → {esc_target}</div>"
+                f"<div class='qc-rt-sub'>⏱️ Đã chạy {esc_elapsed}</div>"
+                f"{fb_html}"
+                f"</div>"
+            )
+    elif last_completed:
+        status = str(last_completed.get("status") or "success").strip().lower()
+        prov = str(last_completed.get("provider") or "").strip()
+        model = str(last_completed.get("actual_model") or last_completed.get("requested_model") or "").strip()
+        target_disp = f"{prov} / {model}" if (prov and model) else (model or prov or "AI")
+        try:
+            total_tokens = max(0, int(last_completed.get("total_tokens") or 0))
+        except (TypeError, ValueError):
+            total_tokens = 0
+        try:
+            latency_s = max(0.0, float(last_completed.get("latency_ms") or 0) / 1000.0)
+        except (TypeError, ValueError):
+            latency_s = 0.0
+        task_label = str(last_completed.get("task_label") or "").strip()
+        fb_html = _format_monitor_fallback_line(last_completed)
+
+        esc_target = html.escape(target_disp, quote=True)
+        esc_tokens = html.escape(f"{total_tokens:,}", quote=True)
+        esc_latency = html.escape(f"{latency_s:.1f}s", quote=True)
+        esc_task = html.escape(task_label, quote=True)
+
+        if status == "error":
+            raw_err = str(last_completed.get("error") or "").strip()
+            short_err = (raw_err[:117] + "...") if len(raw_err) > 120 else raw_err
+            sub_bits: list[str] = []
+            if esc_task:
+                sub_bits.append(f"Tác vụ: {esc_task}")
+            if short_err:
+                sub_bits.append(html.escape(short_err, quote=True))
+            sub_html = f"<div class='qc-rt-sub'>{' · '.join(sub_bits)}</div>" if sub_bits else ""
+            parts.append(
+                f"<div class='qc-rt-card qc-rt-error{compact_cls}'>"
+                f"<div class='qc-rt-title'>❌ Lỗi: {esc_target} · {esc_latency}</div>"
+                f"{sub_html}"
+                f"{fb_html}"
+                f"</div>"
+            )
+        elif status == "cancelled":
+            sub_html = f"<div class='qc-rt-sub'>Tác vụ: {esc_task}</div>" if esc_task else ""
+            parts.append(
+                f"<div class='qc-rt-card qc-rt-idle{compact_cls}'>"
+                f"<div class='qc-rt-title'>⏹️ Đã hủy: {esc_target} · {esc_latency}</div>"
+                f"{sub_html}"
+                f"{fb_html}"
+                f"</div>"
+            )
+        else:
+            sub_html = f"<div class='qc-rt-sub'>Tác vụ: {esc_task}</div>" if esc_task else ""
+            parts.append(
+                f"<div class='qc-rt-card qc-rt-done{compact_cls}'>"
+                f"<div class='qc-rt-title'>✅ Vừa chạy: {esc_target} · {esc_tokens} tokens · {esc_latency}</div>"
+                f"{sub_html}"
+                f"{fb_html}"
+                f"</div>"
+            )
+    else:
+        parts.append(
+            f"<div class='qc-rt-card qc-rt-idle{compact_cls}'>"
+            "<div class='qc-rt-title'>⚪ Chưa có lượt gọi AI trong phiên</div>"
+            "</div>"
+        )
+
+    parts.append("</div>")
+    return "".join(parts)
+
+
+_OVERVIEW_TIERS: tuple[tuple[str, str], ...] = (
+    ("reasoning", "Tier 1 · Đối chiếu & Suy luận"),
+    ("extraction", "Tier 2 · Bóc tách & Sinh SOP"),
+    ("fast", "Tier 3 · Dịch nhanh"),
+)
+
+
+def _resolve_tier_from_cfg_dict(
+    routing_cfg: dict,
+    tier_key: str,
+    active_set: set[str],
+    model_routing_mod,
+) -> dict[str, str]:
+    """Resolve effective provider/model for a tier from an in-memory routing_cfg dict."""
+    tier_cfg = model_routing_mod.get_tier_config(tier_key, config=routing_cfg)
+    prim = tier_cfg.get("primary") or {}
+    chosen_prov = str(prim.get("provider") or "Google API").strip()
+    chosen_model = str(prim.get("model") or "").strip()
+
+    if active_set:
+        candidates = [prim] + list(tier_cfg.get("fallbacks") or [])
+        matched = next(
+            (
+                (str(c.get("provider") or "").strip(), str(c.get("model") or "").strip())
+                for c in candidates
+                if isinstance(c, dict)
+                and str(c.get("provider") or "").strip() in active_set
+                and str(c.get("model") or "").strip()
+            ),
+            None,
+        )
+        if matched is not None:
+            chosen_prov, chosen_model = matched
+        else:
+            for fb_prov in routing_cfg.get("global_fallback_order", model_routing_mod.DEFAULT_GLOBAL_FALLBACK_ORDER):
+                if fb_prov in active_set:
+                    fb_models = model_routing_mod.CROSS_PROVIDER_FALLBACK_DEFAULTS.get(fb_prov, {}).get(tier_key, [])
+                    if fb_models:
+                        chosen_prov, chosen_model = fb_prov, fb_models[0]
+                        break
+
+    return {"provider": chosen_prov, "model": chosen_model}
+
+
+def render_routing_overview_html(
+    routing_cfg: dict | None = None,
+    active_providers: set[str] | list[str] | tuple[str, ...] | None = None,
+    tier_execs: dict[str, dict] | None = None,
+) -> str:
+    """
+    Render read-only routing overview card for Step 1 screens.
+    Resolves from `tier_execs` / `routing_cfg` / `core.model_routing` without importing `core.key_manager`.
+    """
+    from core import model_routing
+
+    active_set: set[str] = set()
+    if active_providers is not None:
+        for p in active_providers:
+            p_s = str(p or "").strip()
+            if p_s:
+                active_set.add(p_s)
+
+    cfg = routing_cfg if isinstance(routing_cfg, dict) else None
+    if cfg is None and not (isinstance(tier_execs, dict) and all(k in tier_execs for k, _ in _OVERVIEW_TIERS)):
+        cfg = model_routing.load_routing_config()
+
+    raw_preset = ""
+    if isinstance(cfg, dict) and cfg.get("preset"):
+        raw_preset = str(cfg.get("preset") or "")
+    elif isinstance(tier_execs, dict):
+        for t_info in tier_execs.values():
+            if isinstance(t_info, dict) and t_info.get("preset"):
+                raw_preset = str(t_info.get("preset") or "")
+                break
+    raw_preset_low = (raw_preset or "balanced").strip().lower()
+    preset_label = _PRESET_DISPLAY_LABELS.get(raw_preset_low, raw_preset or "Cân bằng")
+    esc_preset = html.escape(preset_label, quote=True)
+
+    tier_cards: list[str] = []
+    for tier_key, tier_title in _OVERVIEW_TIERS:
+        info = None
+        if isinstance(tier_execs, dict) and isinstance(tier_execs.get(tier_key), dict):
+            info = tier_execs[tier_key]
+        elif isinstance(cfg, dict):
+            info = _resolve_tier_from_cfg_dict(cfg, tier_key, active_set, model_routing)
+        else:
+            info = model_routing.resolve_task_execution(tier_key, active_providers=active_providers)
+
+        prov = str((info or {}).get("provider") or "").strip()
+        model = str((info or {}).get("model") or "").strip()
+        model_disp = f"{prov} / {model}" if (prov and model) else (model or prov or "Chưa cấu hình")
+        warn_badge = ""
+        if active_providers is not None and prov and prov not in active_set:
+            warn_badge = " <span class='qc-badge qc-badge-amber'>⚠️ Thiếu key</span>"
+
+        tier_cards.append(
+            "<div class='qc-routing-tier-item'>"
+            f"<div class='qc-routing-tier-label'>{html.escape(tier_title, quote=True)}</div>"
+            f"<div class='qc-routing-tier-model'>{html.escape(model_disp, quote=True)}{warn_badge}</div>"
+            "</div>"
+        )
+
+    note_txt = "Điều chỉnh tại 🔑 Quản Lý API Keys & Cấu hình → 🧭 Ưu tiên & Dự phòng"
+    return (
+        "<div class='qc-routing-overview'>"
+        "<div class='qc-routing-overview-head'>"
+        f"<span class='qc-badge qc-badge-blue'>🧭 Preset hiện hành: {esc_preset}</span>"
+        "<span class='qc-badge qc-badge-neutral'>Tự động chạy đúng mô hình đã cấu hình</span>"
+        "</div>"
+        f"<div class='qc-routing-tier-grid'>{''.join(tier_cards)}</div>"
+        f"<div class='qc-routing-note'>ℹ️ {html.escape(note_txt, quote=True)}</div>"
+        "</div>"
+    )
+
+
+def render_update_reload_html(
+    message: str = "Đã cập nhật mã nguồn mới. Hệ thống đang khởi động lại và tự nạp lại trang...",
+    target_sha: str = "",
+) -> str:
+    """
+    Return self-contained waiting card + polling script compatible with `st.html(..., unsafe_allow_javascript=True)`.
+    Polls `/_stcore/health` every 300ms and reloads only after server restart or 6s fallback, with 40s timeout.
+    """
+    import uuid
+
+    uid = uuid.uuid4().hex[:8]
+    fb_id = f"qc-reload-fb-{uid}"
+    status_id = f"qc-reload-status-{uid}"
+    esc_msg = html.escape(str(message or "Đang khởi động lại ứng dụng..."), quote=True)
+    short_sha = str(target_sha or "").strip()[:7]
+    sha_badge = (
+        f" <span style='display:inline-block;background:#e8f1fd;color:#0071e3;border-radius:980px;"
+        f"padding:2px 9px;font-size:11.5px;font-weight:600;margin-left:6px;'>{html.escape(short_sha, quote=True)}</span>"
+        if short_sha
+        else ""
+    )
+
+    return (
+        "<style>"
+        ".qc-reload-card{background:linear-gradient(135deg,#f0f7ff 0%,#ffffff 100%);"
+        "border:1px solid rgba(0,113,227,0.25);border-radius:14px;padding:18px 20px;"
+        "font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
+        "color:#111827;box-shadow:0 6px 20px rgba(15,23,42,0.08);margin:6px 0;}"
+        ".qc-reload-title{font-size:15px;font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:10px;}"
+        ".qc-reload-spinner{width:16px;height:16px;border:2.5px solid rgba(0,113,227,0.22);"
+        "border-top-color:#0071e3;border-radius:50%;display:inline-block;animation:qcSpin 0.85s linear infinite;flex-shrink:0;}"
+        "@keyframes qcSpin{to{transform:rotate(360deg);}}"
+        ".qc-reload-sub{font-size:13px;color:#374151;line-height:1.5;}"
+        ".qc-reload-fallback{margin-top:12px;padding:10px 12px;border-radius:8px;background:#fffbeb;"
+        "border:1px solid rgba(217,119,6,0.32);color:#92400e;font-size:12.5px;display:none;}"
+        ".qc-reload-fallback-btn{display:inline-block;margin-top:6px;padding:6px 14px;border-radius:980px;"
+        "background:#0071e3;color:#ffffff;text-decoration:none;font-weight:600;font-size:12.5px;cursor:pointer;}"
+        "</style>"
+        "<div class='qc-reload-card'>"
+        f"<div class='qc-reload-title'><span class='qc-reload-spinner'></span>"
+        f"<span>Đang khởi động lại và triển khai phiên bản mới...{sha_badge}</span></div>"
+        f"<div class='qc-reload-sub' id='{status_id}'>{esc_msg}</div>"
+        f"<div class='qc-reload-fallback' id='{fb_id}'>"
+        "<div>⚠️ Quá thời gian tự động nạp lại (40 giây). Vui lòng bấm nút dưới đây hoặc nhấn <b>F5 / Ctrl+R</b> để tải lại ứng dụng:</div>"
+        "<a class='qc-reload-fallback-btn' href='javascript:void(0)' "
+        "onclick='(window.top || window).location.reload(); return false;'>🔄 Tải lại trang ngay</a>"
+        "</div>"
+        "</div>"
+        "<script>"
+        "(function(){"
+        "var startTime = Date.now();"
+        "var sawDown = false;"
+        "var finished = false;"
+        "var POLL_MS = 300;"
+        "var FALLBACK_MS = 6000;"
+        "var TIMEOUT_MS = 40000;"
+        f"var fbEl = document.getElementById('{fb_id}');"
+        f"var stEl = document.getElementById('{status_id}');"
+        "function doReload(){"
+        "  try { (window.top || window).location.reload(); }"
+        "  catch(e) { window.location.reload(); }"
+        "}"
+        "var timer = setInterval(function(){"
+        "  if (finished) return;"
+        "  var elapsed = Date.now() - startTime;"
+        "  if (elapsed >= TIMEOUT_MS) {"
+        "    finished = true;"
+        "    clearInterval(timer);"
+        "    if (fbEl) fbEl.style.display = 'block';"
+        "    if (stEl) stEl.textContent = 'Máy chủ chưa phản hồi sau 40 giây. Vui lòng tải lại thủ công.';"
+        "    return;"
+        "  }"
+        "  fetch('/_stcore/health', { cache: 'no-store' })"
+        "    .then(function(resp){"
+        "      if (finished) return;"
+        "      var nowElapsed = Date.now() - startTime;"
+        "      if (!resp || !resp.ok) {"
+        "        sawDown = true;"
+        "        return;"
+        "      }"
+        "      if (sawDown || nowElapsed >= FALLBACK_MS) {"
+        "        finished = true;"
+        "        clearInterval(timer);"
+        "        doReload();"
+        "      }"
+        "    })"
+        "    .catch(function(){"
+        "      sawDown = true;"
+        "    });"
+        "}, POLL_MS);"
+        "})();"
+        "</script>"
+    )

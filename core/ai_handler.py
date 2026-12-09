@@ -9,6 +9,11 @@ import time
 from google import genai
 from google.genai import types
 import openai
+from core.ai_runtime_status import (
+    begin_ai_call,
+    finish_ai_call,
+    mark_ai_call_fallback,
+)
 from core.crypto_utils import is_encrypted
 from core.key_manager import (
     GOOGLE_MODEL_ALIASES,
@@ -790,100 +795,95 @@ def call_ai_engine(
     max_output_tokens=None,
     task_tier=None,
     fallback_models=None,
+    task_label: str | None = None,
 ):
     """
     Hàm gọi LLM đa nền tảng (Google API, DeepSeek, OpenAI).
     Lưu ý: Tham số google_keys và openai_keys được giữ lại để tương thích ngược với code cũ,
     hệ thống sẽ tự động sử dụng get_active_keys() để lấy key từ giao diện quản lý.
     """
-    (
-        resolved_primary,
-        candidates,
-        effective_temperature,
-        effective_thinking_level,
-        effective_max_output_tokens,
-    ) = _resolve_call_plan(
-        provider,
-        model,
-        temperature=temperature,
-        thinking_level=thinking_level,
-        max_output_tokens=max_output_tokens,
-        task_tier=task_tier,
-        fallback_models=fallback_models,
+    resolved_req_model = (
+        _resolve_google_model(model) if provider == "Google API" else str(model or "").strip()
     )
-
-    has_openai_family = any(p in ("OpenAI", "DeepSeek") for p, _ in candidates)
-    openai_messages_content = (
-        _build_openai_user_content(user_content, files) if has_openai_family else None
+    call_id = begin_ai_call(
+        task_tier=task_tier or "manual",
+        task_label=task_label,
+        provider=provider,
+        requested_model=resolved_req_model,
+        current_model=resolved_req_model,
+        mode="sync",
     )
-    has_image_payload = bool(
-        openai_messages_content
-        and any(isinstance(part, dict) and part.get("type") == "image_url" for part in openai_messages_content)
-    )
+    call_finished = False
+    last_cand_provider = provider
+    last_cand_model = resolved_req_model
+    call_t0 = time.perf_counter()
 
-    is_single_provider = all(p == provider for p, _ in candidates)
-    upfront_keys = None
-    if is_single_provider:
-        upfront_model = _apply_deepseek_vision_guard(provider, resolved_primary, has_image_payload)
-        upfront_keys = _get_keys_to_try(provider, upfront_model)
+    try:
+        (
+            resolved_primary,
+            candidates,
+            effective_temperature,
+            effective_thinking_level,
+            effective_max_output_tokens,
+        ) = _resolve_call_plan(
+            provider,
+            model,
+            temperature=temperature,
+            thinking_level=thinking_level,
+            max_output_tokens=max_output_tokens,
+            task_tier=task_tier,
+            fallback_models=fallback_models,
+        )
 
-    safety_settings = [
-        types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold=types.HarmBlockThreshold.BLOCK_NONE),
-        types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_HARASSMENT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
-        types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
-        types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
-    ]
-    expects_array = _expects_array_output(system_instruction, user_content) if has_openai_family else False
-    errors: list[str] = []
+        has_openai_family = any(p in ("OpenAI", "DeepSeek") for p, _ in candidates)
+        openai_messages_content = (
+            _build_openai_user_content(user_content, files) if has_openai_family else None
+        )
+        has_image_payload = bool(
+            openai_messages_content
+            and any(isinstance(part, dict) and part.get("type") == "image_url" for part in openai_messages_content)
+        )
 
-    for cand_provider, cand_model in candidates:
-        actual_model = _apply_deepseek_vision_guard(cand_provider, cand_model, has_image_payload)
-        if upfront_keys is not None:
-            keys_to_try = upfront_keys
-        else:
-            try:
-                keys_to_try = _get_keys_to_try(cand_provider, actual_model)
-            except Exception as key_err:
-                errors.append(f"{cand_provider}/{actual_model}: {key_err}")
-                continue
+        is_single_provider = all(p == provider for p, _ in candidates)
+        upfront_keys = None
+        if is_single_provider:
+            upfront_model = _apply_deepseek_vision_guard(provider, resolved_primary, has_image_payload)
+            upfront_keys = _get_keys_to_try(provider, upfront_model)
 
-        if cand_provider == "Google API":
-            for key in keys_to_try:
-                max_attempts = 2
-                hit_model_unavailable = False
-                for attempt in range(max_attempts):
-                    try:
-                        client = _build_google_client(key)
-                        cache_meta: dict = {}
-                        contents, config, is_gemma = _build_google_contents_and_config(
-                            target_model=actual_model,
-                            system_instruction=system_instruction,
-                            user_content=user_content,
-                            is_json=is_json,
-                            temperature=effective_temperature,
-                            safety_settings=safety_settings,
-                            files=files,
-                            response_schema=response_schema,
-                            thinking_level=effective_thinking_level,
-                            max_output_tokens=effective_max_output_tokens,
-                            client=client,
-                            api_key=key,
-                            cache_meta=cache_meta,
-                        )
-                        t0 = time.perf_counter()
+        safety_settings = [
+            types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold=types.HarmBlockThreshold.BLOCK_NONE),
+            types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_HARASSMENT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
+            types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
+            types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
+        ]
+        expects_array = _expects_array_output(system_instruction, user_content) if has_openai_family else False
+        errors: list[str] = []
+
+        for cand_idx, (cand_provider, cand_model) in enumerate(candidates):
+            actual_model = _apply_deepseek_vision_guard(cand_provider, cand_model, has_image_payload)
+            last_cand_provider = cand_provider
+            last_cand_model = actual_model
+            if cand_idx > 0 or actual_model != resolved_primary or cand_provider != provider:
+                reason_str = errors[-1] if errors else ("vision_guard" if actual_model != cand_model else "fallback")
+                mark_ai_call_fallback(call_id, cand_provider, actual_model, reason=reason_str)
+
+            if upfront_keys is not None:
+                keys_to_try = upfront_keys
+            else:
+                try:
+                    keys_to_try = _get_keys_to_try(cand_provider, actual_model)
+                except Exception as key_err:
+                    errors.append(f"{cand_provider}/{actual_model}: {key_err}")
+                    continue
+
+            if cand_provider == "Google API":
+                for key in keys_to_try:
+                    max_attempts = 2
+                    hit_model_unavailable = False
+                    for attempt in range(max_attempts):
                         try:
-                            response = client.models.generate_content(
-                                model=actual_model, contents=contents, config=config
-                            )
-                        except Exception as first_err:
-                            if not _is_stale_cache_error(first_err, cache_meta):
-                                raise
-                            if cache_meta.get("used_file_cache"):
-                                _evict_file_cache_keys(cache_meta.get("file_cache_keys", []))
-                            if cache_meta.get("used_explicit_cache"):
-                                _evict_context_cache_key(cache_meta.get("context_cache_key"))
-                            logger.debug("Evicted stale Google cache after error (%s), retrying", first_err)
-                            retry_meta: dict = {}
+                            client = _build_google_client(key)
+                            cache_meta: dict = {}
                             contents, config, is_gemma = _build_google_contents_and_config(
                                 target_model=actual_model,
                                 system_instruction=system_instruction,
@@ -897,23 +897,22 @@ def call_ai_engine(
                                 max_output_tokens=effective_max_output_tokens,
                                 client=client,
                                 api_key=key,
-                                allow_file_cache=True,
-                                allow_context_cache=False,
-                                force_file_reupload=bool(cache_meta.get("used_file_cache")),
-                                cache_meta=retry_meta,
+                                cache_meta=cache_meta,
                             )
+                            t0 = time.perf_counter()
                             try:
-                                t0 = time.perf_counter()
                                 response = client.models.generate_content(
                                     model=actual_model, contents=contents, config=config
                                 )
-                            except Exception as second_err:
-                                if not (
-                                    retry_meta.get("used_file_cache")
-                                    and _is_stale_cache_error(second_err, retry_meta)
-                                ):
+                            except Exception as first_err:
+                                if not _is_stale_cache_error(first_err, cache_meta):
                                     raise
-                                _evict_file_cache_keys(retry_meta.get("file_cache_keys", []))
+                                if cache_meta.get("used_file_cache"):
+                                    _evict_file_cache_keys(cache_meta.get("file_cache_keys", []))
+                                if cache_meta.get("used_explicit_cache"):
+                                    _evict_context_cache_key(cache_meta.get("context_cache_key"))
+                                logger.debug("Evicted stale Google cache after error (%s), retrying", first_err)
+                                retry_meta: dict = {}
                                 contents, config, is_gemma = _build_google_contents_and_config(
                                     target_model=actual_model,
                                     system_instruction=system_instruction,
@@ -927,91 +926,171 @@ def call_ai_engine(
                                     max_output_tokens=effective_max_output_tokens,
                                     client=client,
                                     api_key=key,
-                                    allow_file_cache=False,
+                                    allow_file_cache=True,
                                     allow_context_cache=False,
+                                    force_file_reupload=bool(cache_meta.get("used_file_cache")),
+                                    cache_meta=retry_meta,
                                 )
-                                t0 = time.perf_counter()
-                                response = client.models.generate_content(
-                                    model=actual_model, contents=contents, config=config
-                                )
-                        latency_ms = round((time.perf_counter() - t0) * 1000)
-                        _check_finish_reason_max_tokens(response, actual_model)
-                        raw_text = response.text if response.text else "{}"
-                        if is_gemma and is_json and raw_text:
-                            raw_text = _strip_gemma_json_fences(raw_text)
+                                try:
+                                    t0 = time.perf_counter()
+                                    response = client.models.generate_content(
+                                        model=actual_model, contents=contents, config=config
+                                    )
+                                except Exception as second_err:
+                                    if not (
+                                        retry_meta.get("used_file_cache")
+                                        and _is_stale_cache_error(second_err, retry_meta)
+                                    ):
+                                        raise
+                                    _evict_file_cache_keys(retry_meta.get("file_cache_keys", []))
+                                    contents, config, is_gemma = _build_google_contents_and_config(
+                                        target_model=actual_model,
+                                        system_instruction=system_instruction,
+                                        user_content=user_content,
+                                        is_json=is_json,
+                                        temperature=effective_temperature,
+                                        safety_settings=safety_settings,
+                                        files=files,
+                                        response_schema=response_schema,
+                                        thinking_level=effective_thinking_level,
+                                        max_output_tokens=effective_max_output_tokens,
+                                        client=client,
+                                        api_key=key,
+                                        allow_file_cache=False,
+                                        allow_context_cache=False,
+                                    )
+                                    t0 = time.perf_counter()
+                                    response = client.models.generate_content(
+                                        model=actual_model, contents=contents, config=config
+                                    )
+                            latency_ms = round((time.perf_counter() - t0) * 1000)
+                            _check_finish_reason_max_tokens(response, actual_model)
+                            raw_text = response.text if response.text else "{}"
+                            if is_gemma and is_json and raw_text:
+                                raw_text = _strip_gemma_json_fences(raw_text)
 
-                        usage = extract_google_usage(response)
-                        record_token_usage(
-                            provider=cand_provider,
-                            actual_model=actual_model,
-                            requested_model=resolved_primary,
-                            is_fallback=(actual_model != resolved_primary or cand_provider != provider),
-                            task_tier=task_tier,
-                            latency_ms=latency_ms,
-                            **usage,
-                        )
-                        return raw_text
-                    except Exception as e:
-                        err_kind = _classify_google_error(e)
-                        errors.append(f"{actual_model}: {e}")
-                        if err_kind == "transient" and attempt < max_attempts - 1:
-                            sleep_sec = min(10, (2 ** attempt) + random.uniform(0.2, 0.8))
-                            time.sleep(sleep_sec)
-                            continue
-                        if err_kind == "model_unavailable":
-                            hit_model_unavailable = True
-                        break
-                if hit_model_unavailable:
-                    break
-
-        elif cand_provider in ("OpenAI", "DeepSeek"):
-            if openai_messages_content is None:
-                openai_messages_content = _build_openai_user_content(user_content, files)
-            for key in keys_to_try:
-                for attempt in range(2):
-                    try:
-                        client = _build_openai_or_deepseek_client(cand_provider, key)
-                        openai_kwargs = {
-                            "model": actual_model,
-                            "messages": [
-                                {"role": "system", "content": system_instruction},
-                                {"role": "user", "content": openai_messages_content},
-                            ],
-                            "temperature": effective_temperature,
-                        }
-                        if effective_max_output_tokens is not None:
-                            openai_kwargs["max_tokens"] = effective_max_output_tokens
-                        if is_json:
-                            if not expects_array:
-                                openai_kwargs["response_format"] = {"type": "json_object"}
-                        else:
-                            openai_kwargs["response_format"] = {"type": "text"}
-
-                        t0 = time.perf_counter()
-                        response = client.chat.completions.create(**openai_kwargs)
-                        latency_ms = round((time.perf_counter() - t0) * 1000)
-
-                        usage = extract_openai_usage(response)
-                        record_token_usage(
-                            provider=cand_provider,
-                            actual_model=actual_model,
-                            requested_model=resolved_primary,
-                            is_fallback=(actual_model != resolved_primary or cand_provider != provider),
-                            task_tier=task_tier,
-                            latency_ms=latency_ms,
-                            **usage,
-                        )
-                        return response.choices[0].message.content or "{}"
-                    except Exception as e:
-                        err_msg = str(e).lower()
-                        errors.append(f"{cand_provider}/{actual_model}: {e}")
-                        if ("rate_limit" in err_msg or "429" in err_msg or "quota" in err_msg) and attempt == 0:
-                            time.sleep(2)
-                            continue
+                            usage = extract_google_usage(response)
+                            record_token_usage(
+                                provider=cand_provider,
+                                actual_model=actual_model,
+                                requested_model=resolved_primary,
+                                is_fallback=(actual_model != resolved_primary or cand_provider != provider),
+                                task_tier=task_tier,
+                                latency_ms=latency_ms,
+                                **usage,
+                            )
+                            finish_ai_call(
+                                call_id,
+                                provider=cand_provider,
+                                actual_model=actual_model,
+                                status="success",
+                                input_tokens=usage.get("input_tokens", 0),
+                                cached_tokens=usage.get("cached_input_tokens", 0),
+                                output_tokens=usage.get("output_tokens", 0),
+                                thinking_tokens=usage.get("thinking_tokens", 0),
+                                total_tokens=usage.get("total_tokens", 0),
+                                latency_ms=latency_ms,
+                                error=None,
+                            )
+                            call_finished = True
+                            return raw_text
+                        except Exception as e:
+                            err_kind = _classify_google_error(e)
+                            errors.append(f"{actual_model}: {e}")
+                            if err_kind == "transient" and attempt < max_attempts - 1:
+                                sleep_sec = min(10, (2 ** attempt) + random.uniform(0.2, 0.8))
+                                time.sleep(sleep_sec)
+                                continue
+                            if err_kind == "model_unavailable":
+                                hit_model_unavailable = True
+                            break
+                    if hit_model_unavailable:
                         break
 
-    last_error = " | ".join(errors) if errors else "Unknown error"
-    raise Exception(f"{provider} từ chối toàn bộ truy cập. Lỗi: {last_error}")
+            elif cand_provider in ("OpenAI", "DeepSeek"):
+                if openai_messages_content is None:
+                    openai_messages_content = _build_openai_user_content(user_content, files)
+                for key in keys_to_try:
+                    for attempt in range(2):
+                        try:
+                            client = _build_openai_or_deepseek_client(cand_provider, key)
+                            openai_kwargs = {
+                                "model": actual_model,
+                                "messages": [
+                                    {"role": "system", "content": system_instruction},
+                                    {"role": "user", "content": openai_messages_content},
+                                ],
+                                "temperature": effective_temperature,
+                            }
+                            if effective_max_output_tokens is not None:
+                                openai_kwargs["max_tokens"] = effective_max_output_tokens
+                            if is_json:
+                                if not expects_array:
+                                    openai_kwargs["response_format"] = {"type": "json_object"}
+                            else:
+                                openai_kwargs["response_format"] = {"type": "text"}
+
+                            t0 = time.perf_counter()
+                            response = client.chat.completions.create(**openai_kwargs)
+                            latency_ms = round((time.perf_counter() - t0) * 1000)
+
+                            usage = extract_openai_usage(response)
+                            record_token_usage(
+                                provider=cand_provider,
+                                actual_model=actual_model,
+                                requested_model=resolved_primary,
+                                is_fallback=(actual_model != resolved_primary or cand_provider != provider),
+                                task_tier=task_tier,
+                                latency_ms=latency_ms,
+                                **usage,
+                            )
+                            finish_ai_call(
+                                call_id,
+                                provider=cand_provider,
+                                actual_model=actual_model,
+                                status="success",
+                                input_tokens=usage.get("input_tokens", 0),
+                                cached_tokens=usage.get("cached_input_tokens", 0),
+                                output_tokens=usage.get("output_tokens", 0),
+                                thinking_tokens=usage.get("thinking_tokens", 0),
+                                total_tokens=usage.get("total_tokens", 0),
+                                latency_ms=latency_ms,
+                                error=None,
+                            )
+                            call_finished = True
+                            return response.choices[0].message.content or "{}"
+                        except Exception as e:
+                            err_msg = str(e).lower()
+                            errors.append(f"{cand_provider}/{actual_model}: {e}")
+                            if ("rate_limit" in err_msg or "429" in err_msg or "quota" in err_msg) and attempt == 0:
+                                time.sleep(2)
+                                continue
+                            break
+
+        last_error = " | ".join(errors) if errors else "Unknown error"
+        raise Exception(f"{provider} từ chối toàn bộ truy cập. Lỗi: {last_error}")
+    except Exception as exc:
+        if not call_finished:
+            finish_ai_call(
+                call_id,
+                provider=last_cand_provider,
+                actual_model=last_cand_model,
+                status="error",
+                latency_ms=round((time.perf_counter() - call_t0) * 1000),
+                error=str(exc),
+            )
+            call_finished = True
+        raise
+    finally:
+        if not call_finished:
+            finish_ai_call(
+                call_id,
+                provider=last_cand_provider,
+                actual_model=last_cand_model,
+                status="error",
+                latency_ms=round((time.perf_counter() - call_t0) * 1000),
+                error="Aborted",
+            )
 
 
 def call_ai_engine_stream(
@@ -1029,118 +1108,111 @@ def call_ai_engine_stream(
     max_output_tokens=None,
     task_tier=None,
     fallback_models=None,
+    task_label: str | None = None,
 ):
     """
     Hàm gọi LLM đa nền tảng có hỗ trợ STREAMING (trả về generator).
     """
-    (
-        resolved_primary,
-        candidates,
-        effective_temperature,
-        effective_thinking_level,
-        effective_max_output_tokens,
-    ) = _resolve_call_plan(
-        provider,
-        model,
-        temperature=temperature,
-        thinking_level=thinking_level,
-        max_output_tokens=max_output_tokens,
-        task_tier=task_tier,
-        fallback_models=fallback_models,
+    resolved_req_model = (
+        _resolve_google_model(model) if provider == "Google API" else str(model or "").strip()
     )
-
-    has_openai_family = any(p in ("OpenAI", "DeepSeek") for p, _ in candidates)
-    openai_messages_content = (
-        _build_openai_user_content(user_content, files)
-        if (has_openai_family and files)
-        else None
+    call_id = begin_ai_call(
+        task_tier=task_tier or "manual",
+        task_label=task_label,
+        provider=provider,
+        requested_model=resolved_req_model,
+        current_model=resolved_req_model,
+        mode="stream",
     )
-    has_image_payload = bool(
-        openai_messages_content
-        and any(isinstance(part, dict) and part.get("type") == "image_url" for part in openai_messages_content)
-    )
+    stream_finished = False
+    last_cand_provider = provider
+    last_cand_model = resolved_req_model
+    stream_t0 = time.perf_counter()
+    last_usage = {
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "total_tokens": 0,
+    }
 
-    is_single_provider = all(p == provider for p, _ in candidates)
-    upfront_keys = None
-    if is_single_provider:
-        upfront_model = _apply_deepseek_vision_guard(provider, resolved_primary, has_image_payload)
-        upfront_keys = _get_keys_to_try(provider, upfront_model)
+    try:
+        (
+            resolved_primary,
+            candidates,
+            effective_temperature,
+            effective_thinking_level,
+            effective_max_output_tokens,
+        ) = _resolve_call_plan(
+            provider,
+            model,
+            temperature=temperature,
+            thinking_level=thinking_level,
+            max_output_tokens=max_output_tokens,
+            task_tier=task_tier,
+            fallback_models=fallback_models,
+        )
 
-    safety_settings = [
-        types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold=types.HarmBlockThreshold.BLOCK_NONE),
-        types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_HARASSMENT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
-        types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
-        types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
-    ]
-    expects_array = _expects_array_output(system_instruction, user_content) if has_openai_family else False
-    errors: list[str] = []
+        has_openai_family = any(p in ("OpenAI", "DeepSeek") for p, _ in candidates)
+        openai_messages_content = (
+            _build_openai_user_content(user_content, files)
+            if (has_openai_family and files)
+            else None
+        )
+        has_image_payload = bool(
+            openai_messages_content
+            and any(isinstance(part, dict) and part.get("type") == "image_url" for part in openai_messages_content)
+        )
 
-    for cand_provider, cand_model in candidates:
-        actual_model = _apply_deepseek_vision_guard(cand_provider, cand_model, has_image_payload)
-        if upfront_keys is not None:
-            keys_to_try = upfront_keys
-        else:
-            try:
-                keys_to_try = _get_keys_to_try(cand_provider, actual_model)
-            except Exception as key_err:
-                errors.append(f"{cand_provider}/{actual_model}: {key_err}")
-                continue
+        is_single_provider = all(p == provider for p, _ in candidates)
+        upfront_keys = None
+        if is_single_provider:
+            upfront_model = _apply_deepseek_vision_guard(provider, resolved_primary, has_image_payload)
+            upfront_keys = _get_keys_to_try(provider, upfront_model)
 
-        if cand_provider == "Google API":
-            for key in keys_to_try:
-                max_attempts = 2
-                hit_model_unavailable = False
-                for attempt in range(max_attempts):
-                    yielded_any = False
-                    stream_completed = False
-                    last_usage = {
-                        "input_tokens": 0,
-                        "cached_input_tokens": 0,
-                        "output_tokens": 0,
-                        "thinking_tokens": 0,
-                        "total_tokens": 0,
-                    }
-                    try:
-                        client = _build_google_client(key)
-                        cache_meta: dict = {}
-                        contents, config, _ = _build_google_contents_and_config(
-                            target_model=actual_model,
-                            system_instruction=system_instruction,
-                            user_content=user_content,
-                            is_json=is_json,
-                            temperature=effective_temperature,
-                            safety_settings=safety_settings,
-                            files=files,
-                            response_schema=response_schema,
-                            thinking_level=effective_thinking_level,
-                            max_output_tokens=effective_max_output_tokens,
-                            client=client,
-                            api_key=key,
-                            cache_meta=cache_meta,
-                        )
-                        t0 = time.perf_counter()
+        safety_settings = [
+            types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold=types.HarmBlockThreshold.BLOCK_NONE),
+            types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_HARASSMENT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
+            types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
+            types.SafetySetting(category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold=types.HarmBlockThreshold.BLOCK_NONE),
+        ]
+        expects_array = _expects_array_output(system_instruction, user_content) if has_openai_family else False
+        errors: list[str] = []
+
+        for cand_idx, (cand_provider, cand_model) in enumerate(candidates):
+            actual_model = _apply_deepseek_vision_guard(cand_provider, cand_model, has_image_payload)
+            last_cand_provider = cand_provider
+            last_cand_model = actual_model
+            if cand_idx > 0 or actual_model != resolved_primary or cand_provider != provider:
+                reason_str = errors[-1] if errors else ("vision_guard" if actual_model != cand_model else "fallback")
+                mark_ai_call_fallback(call_id, cand_provider, actual_model, reason=reason_str)
+
+            if upfront_keys is not None:
+                keys_to_try = upfront_keys
+            else:
+                try:
+                    keys_to_try = _get_keys_to_try(cand_provider, actual_model)
+                except Exception as key_err:
+                    errors.append(f"{cand_provider}/{actual_model}: {key_err}")
+                    continue
+
+            if cand_provider == "Google API":
+                for key in keys_to_try:
+                    max_attempts = 2
+                    hit_model_unavailable = False
+                    for attempt in range(max_attempts):
+                        yielded_any = False
+                        stream_completed = False
+                        last_usage = {
+                            "input_tokens": 0,
+                            "cached_input_tokens": 0,
+                            "output_tokens": 0,
+                            "thinking_tokens": 0,
+                            "total_tokens": 0,
+                        }
                         try:
-                            response_stream = client.models.generate_content_stream(
-                                model=actual_model, contents=contents, config=config
-                            )
-                            for chunk in response_stream:
-                                chunk_usage = extract_google_usage(chunk)
-                                if any(chunk_usage.values()):
-                                    last_usage = chunk_usage
-                                _check_finish_reason_max_tokens(chunk, actual_model)
-                                chunk_text = getattr(chunk, "text", None)
-                                if chunk_text:
-                                    yielded_any = True
-                                    yield chunk_text
-                            stream_completed = True
-                        except Exception as first_err:
-                            if yielded_any or not _is_stale_cache_error(first_err, cache_meta):
-                                raise
-                            if cache_meta.get("used_file_cache"):
-                                _evict_file_cache_keys(cache_meta.get("file_cache_keys", []))
-                            if cache_meta.get("used_explicit_cache"):
-                                _evict_context_cache_key(cache_meta.get("context_cache_key"))
-                            retry_meta: dict = {}
+                            client = _build_google_client(key)
+                            cache_meta: dict = {}
                             contents, config, _ = _build_google_contents_and_config(
                                 target_model=actual_model,
                                 system_instruction=system_instruction,
@@ -1154,13 +1226,10 @@ def call_ai_engine_stream(
                                 max_output_tokens=effective_max_output_tokens,
                                 client=client,
                                 api_key=key,
-                                allow_file_cache=True,
-                                allow_context_cache=False,
-                                force_file_reupload=bool(cache_meta.get("used_file_cache")),
-                                cache_meta=retry_meta,
+                                cache_meta=cache_meta,
                             )
+                            t0 = time.perf_counter()
                             try:
-                                t0 = time.perf_counter()
                                 response_stream = client.models.generate_content_stream(
                                     model=actual_model, contents=contents, config=config
                                 )
@@ -1174,13 +1243,14 @@ def call_ai_engine_stream(
                                         yielded_any = True
                                         yield chunk_text
                                 stream_completed = True
-                            except Exception as second_err:
-                                if yielded_any or not (
-                                    retry_meta.get("used_file_cache")
-                                    and _is_stale_cache_error(second_err, retry_meta)
-                                ):
+                            except Exception as first_err:
+                                if yielded_any or not _is_stale_cache_error(first_err, cache_meta):
                                     raise
-                                _evict_file_cache_keys(retry_meta.get("file_cache_keys", []))
+                                if cache_meta.get("used_file_cache"):
+                                    _evict_file_cache_keys(cache_meta.get("file_cache_keys", []))
+                                if cache_meta.get("used_explicit_cache"):
+                                    _evict_context_cache_key(cache_meta.get("context_cache_key"))
+                                retry_meta: dict = {}
                                 contents, config, _ = _build_google_contents_and_config(
                                     target_model=actual_model,
                                     system_instruction=system_instruction,
@@ -1194,133 +1264,254 @@ def call_ai_engine_stream(
                                     max_output_tokens=effective_max_output_tokens,
                                     client=client,
                                     api_key=key,
-                                    allow_file_cache=False,
+                                    allow_file_cache=True,
                                     allow_context_cache=False,
+                                    force_file_reupload=bool(cache_meta.get("used_file_cache")),
+                                    cache_meta=retry_meta,
                                 )
-                                t0 = time.perf_counter()
-                                response_stream = client.models.generate_content_stream(
-                                    model=actual_model, contents=contents, config=config
-                                )
-                                for chunk in response_stream:
-                                    chunk_usage = extract_google_usage(chunk)
-                                    if any(chunk_usage.values()):
-                                        last_usage = chunk_usage
-                                    _check_finish_reason_max_tokens(chunk, actual_model)
-                                    chunk_text = getattr(chunk, "text", None)
-                                    if chunk_text:
-                                        yielded_any = True
-                                        yield chunk_text
-                                stream_completed = True
+                                try:
+                                    t0 = time.perf_counter()
+                                    response_stream = client.models.generate_content_stream(
+                                        model=actual_model, contents=contents, config=config
+                                    )
+                                    for chunk in response_stream:
+                                        chunk_usage = extract_google_usage(chunk)
+                                        if any(chunk_usage.values()):
+                                            last_usage = chunk_usage
+                                        _check_finish_reason_max_tokens(chunk, actual_model)
+                                        chunk_text = getattr(chunk, "text", None)
+                                        if chunk_text:
+                                            yielded_any = True
+                                            yield chunk_text
+                                    stream_completed = True
+                                except Exception as second_err:
+                                    if yielded_any or not (
+                                        retry_meta.get("used_file_cache")
+                                        and _is_stale_cache_error(second_err, retry_meta)
+                                    ):
+                                        raise
+                                    _evict_file_cache_keys(retry_meta.get("file_cache_keys", []))
+                                    contents, config, _ = _build_google_contents_and_config(
+                                        target_model=actual_model,
+                                        system_instruction=system_instruction,
+                                        user_content=user_content,
+                                        is_json=is_json,
+                                        temperature=effective_temperature,
+                                        safety_settings=safety_settings,
+                                        files=files,
+                                        response_schema=response_schema,
+                                        thinking_level=effective_thinking_level,
+                                        max_output_tokens=effective_max_output_tokens,
+                                        client=client,
+                                        api_key=key,
+                                        allow_file_cache=False,
+                                        allow_context_cache=False,
+                                    )
+                                    t0 = time.perf_counter()
+                                    response_stream = client.models.generate_content_stream(
+                                        model=actual_model, contents=contents, config=config
+                                    )
+                                    for chunk in response_stream:
+                                        chunk_usage = extract_google_usage(chunk)
+                                        if any(chunk_usage.values()):
+                                            last_usage = chunk_usage
+                                        _check_finish_reason_max_tokens(chunk, actual_model)
+                                        chunk_text = getattr(chunk, "text", None)
+                                        if chunk_text:
+                                            yielded_any = True
+                                            yield chunk_text
+                                    stream_completed = True
 
-                        if stream_completed:
-                            latency_ms = round((time.perf_counter() - t0) * 1000)
-                            record_token_usage(
-                                provider=cand_provider,
-                                actual_model=actual_model,
-                                requested_model=resolved_primary,
-                                is_fallback=(actual_model != resolved_primary or cand_provider != provider),
-                                task_tier=task_tier,
-                                latency_ms=latency_ms,
-                                **last_usage,
-                            )
-                        return
-                    except Exception as e:
-                        if yielded_any:
+                            if stream_completed:
+                                latency_ms = round((time.perf_counter() - t0) * 1000)
+                                record_token_usage(
+                                    provider=cand_provider,
+                                    actual_model=actual_model,
+                                    requested_model=resolved_primary,
+                                    is_fallback=(actual_model != resolved_primary or cand_provider != provider),
+                                    task_tier=task_tier,
+                                    latency_ms=latency_ms,
+                                    **last_usage,
+                                )
+                                finish_ai_call(
+                                    call_id,
+                                    provider=cand_provider,
+                                    actual_model=actual_model,
+                                    status="success",
+                                    input_tokens=last_usage.get("input_tokens", 0),
+                                    cached_tokens=last_usage.get("cached_input_tokens", 0),
+                                    output_tokens=last_usage.get("output_tokens", 0),
+                                    thinking_tokens=last_usage.get("thinking_tokens", 0),
+                                    total_tokens=last_usage.get("total_tokens", 0),
+                                    latency_ms=latency_ms,
+                                    error=None,
+                                )
+                                stream_finished = True
+                            return
+                        except GeneratorExit:
                             raise
-                        err_kind = _classify_google_error(e)
-                        errors.append(f"{actual_model}: {e}")
-                        if err_kind == "transient" and attempt < max_attempts - 1:
-                            sleep_sec = min(10, (2 ** attempt) + random.uniform(0.2, 0.8))
-                            time.sleep(sleep_sec)
-                            continue
-                        if err_kind == "model_unavailable":
-                            hit_model_unavailable = True
-                        break
-                if hit_model_unavailable:
-                    break
-
-        elif cand_provider in ("OpenAI", "DeepSeek"):
-            if files and openai_messages_content is None:
-                openai_messages_content = _build_openai_user_content(user_content, files)
-            user_msg = openai_messages_content if files else user_content
-            for key in keys_to_try:
-                for attempt in range(2):
-                    yielded_any = False
-                    stream_completed = False
-                    last_usage = {
-                        "input_tokens": 0,
-                        "cached_input_tokens": 0,
-                        "output_tokens": 0,
-                        "thinking_tokens": 0,
-                        "total_tokens": 0,
-                    }
-                    try:
-                        client = _build_openai_or_deepseek_client(cand_provider, key)
-                        openai_kwargs = {
-                            "model": actual_model,
-                            "messages": [
-                                {"role": "system", "content": system_instruction},
-                                {"role": "user", "content": user_msg},
-                            ],
-                            "temperature": effective_temperature,
-                            "stream": True,
-                            "stream_options": {"include_usage": True},
-                        }
-                        if effective_max_output_tokens is not None:
-                            openai_kwargs["max_tokens"] = effective_max_output_tokens
-                        if is_json and not expects_array:
-                            openai_kwargs["response_format"] = {"type": "json_object"}
-
-                        t0 = time.perf_counter()
-                        try:
-                            response_stream = client.chat.completions.create(**openai_kwargs)
-                        except Exception as create_err:
-                            if "stream_options" in openai_kwargs and (
-                                isinstance(create_err, TypeError)
-                                or "stream_options" in str(create_err).lower()
-                            ):
-                                retry_kwargs = dict(openai_kwargs)
-                                retry_kwargs.pop("stream_options", None)
-                                response_stream = client.chat.completions.create(**retry_kwargs)
-                            else:
+                        except Exception as e:
+                            if yielded_any:
                                 raise
-
-                        for chunk in response_stream:
-                            chunk_usage = extract_openai_usage(chunk)
-                            if any(chunk_usage.values()):
-                                last_usage = chunk_usage
-                            choices = getattr(chunk, "choices", None)
-                            if choices:
-                                delta = getattr(choices[0], "delta", None)
-                                delta_content = getattr(delta, "content", None)
-                                if delta_content:
-                                    yielded_any = True
-                                    yield delta_content
-                        stream_completed = True
-                        if stream_completed:
-                            latency_ms = round((time.perf_counter() - t0) * 1000)
-                            record_token_usage(
-                                provider=cand_provider,
-                                actual_model=actual_model,
-                                requested_model=resolved_primary,
-                                is_fallback=(actual_model != resolved_primary or cand_provider != provider),
-                                task_tier=task_tier,
-                                latency_ms=latency_ms,
-                                **last_usage,
-                            )
-                        return
-                    except Exception as e:
-                        if yielded_any:
-                            raise
-                        err_msg = str(e).lower()
-                        errors.append(f"{cand_provider}/{actual_model}: {e}")
-                        if ("rate_limit" in err_msg or "429" in err_msg or "quota" in err_msg) and attempt == 0:
-                            time.sleep(2)
-                            continue
+                            err_kind = _classify_google_error(e)
+                            errors.append(f"{actual_model}: {e}")
+                            if err_kind == "transient" and attempt < max_attempts - 1:
+                                sleep_sec = min(10, (2 ** attempt) + random.uniform(0.2, 0.8))
+                                time.sleep(sleep_sec)
+                                continue
+                            if err_kind == "model_unavailable":
+                                hit_model_unavailable = True
+                            break
+                    if hit_model_unavailable:
                         break
 
-    last_error = " | ".join(errors) if errors else "Unknown error"
-    raise Exception(f"{provider} từ chối toàn bộ truy cập. Lỗi: {last_error}")
+            elif cand_provider in ("OpenAI", "DeepSeek"):
+                if files and openai_messages_content is None:
+                    openai_messages_content = _build_openai_user_content(user_content, files)
+                user_msg = openai_messages_content if files else user_content
+                for key in keys_to_try:
+                    for attempt in range(2):
+                        yielded_any = False
+                        stream_completed = False
+                        last_usage = {
+                            "input_tokens": 0,
+                            "cached_input_tokens": 0,
+                            "output_tokens": 0,
+                            "thinking_tokens": 0,
+                            "total_tokens": 0,
+                        }
+                        try:
+                            client = _build_openai_or_deepseek_client(cand_provider, key)
+                            openai_kwargs = {
+                                "model": actual_model,
+                                "messages": [
+                                    {"role": "system", "content": system_instruction},
+                                    {"role": "user", "content": user_msg},
+                                ],
+                                "temperature": effective_temperature,
+                                "stream": True,
+                                "stream_options": {"include_usage": True},
+                            }
+                            if effective_max_output_tokens is not None:
+                                openai_kwargs["max_tokens"] = effective_max_output_tokens
+                            if is_json and not expects_array:
+                                openai_kwargs["response_format"] = {"type": "json_object"}
+
+                            t0 = time.perf_counter()
+                            try:
+                                response_stream = client.chat.completions.create(**openai_kwargs)
+                            except Exception as create_err:
+                                if "stream_options" in openai_kwargs and (
+                                    isinstance(create_err, TypeError)
+                                    or "stream_options" in str(create_err).lower()
+                                ):
+                                    retry_kwargs = dict(openai_kwargs)
+                                    retry_kwargs.pop("stream_options", None)
+                                    response_stream = client.chat.completions.create(**retry_kwargs)
+                                else:
+                                    raise
+
+                            for chunk in response_stream:
+                                chunk_usage = extract_openai_usage(chunk)
+                                if any(chunk_usage.values()):
+                                    last_usage = chunk_usage
+                                choices = getattr(chunk, "choices", None)
+                                if choices:
+                                    delta = getattr(choices[0], "delta", None)
+                                    delta_content = getattr(delta, "content", None)
+                                    if delta_content:
+                                        yielded_any = True
+                                        yield delta_content
+                            stream_completed = True
+                            if stream_completed:
+                                latency_ms = round((time.perf_counter() - t0) * 1000)
+                                record_token_usage(
+                                    provider=cand_provider,
+                                    actual_model=actual_model,
+                                    requested_model=resolved_primary,
+                                    is_fallback=(actual_model != resolved_primary or cand_provider != provider),
+                                    task_tier=task_tier,
+                                    latency_ms=latency_ms,
+                                    **last_usage,
+                                )
+                                finish_ai_call(
+                                    call_id,
+                                    provider=cand_provider,
+                                    actual_model=actual_model,
+                                    status="success",
+                                    input_tokens=last_usage.get("input_tokens", 0),
+                                    cached_tokens=last_usage.get("cached_input_tokens", 0),
+                                    output_tokens=last_usage.get("output_tokens", 0),
+                                    thinking_tokens=last_usage.get("thinking_tokens", 0),
+                                    total_tokens=last_usage.get("total_tokens", 0),
+                                    latency_ms=latency_ms,
+                                    error=None,
+                                )
+                                stream_finished = True
+                            return
+                        except GeneratorExit:
+                            raise
+                        except Exception as e:
+                            if yielded_any:
+                                raise
+                            err_msg = str(e).lower()
+                            errors.append(f"{cand_provider}/{actual_model}: {e}")
+                            if ("rate_limit" in err_msg or "429" in err_msg or "quota" in err_msg) and attempt == 0:
+                                time.sleep(2)
+                                continue
+                            break
+
+        last_error = " | ".join(errors) if errors else "Unknown error"
+        raise Exception(f"{provider} từ chối toàn bộ truy cập. Lỗi: {last_error}")
+    except GeneratorExit:
+        if not stream_finished:
+            finish_ai_call(
+                call_id,
+                provider=last_cand_provider,
+                actual_model=last_cand_model,
+                status="cancelled",
+                input_tokens=last_usage.get("input_tokens", 0),
+                cached_tokens=last_usage.get("cached_input_tokens", 0),
+                output_tokens=last_usage.get("output_tokens", 0),
+                thinking_tokens=last_usage.get("thinking_tokens", 0),
+                total_tokens=last_usage.get("total_tokens", 0),
+                latency_ms=round((time.perf_counter() - stream_t0) * 1000),
+                error="Stream closed by caller",
+            )
+            stream_finished = True
+        raise
+    except Exception as exc:
+        if not stream_finished:
+            finish_ai_call(
+                call_id,
+                provider=last_cand_provider,
+                actual_model=last_cand_model,
+                status="error",
+                input_tokens=last_usage.get("input_tokens", 0),
+                cached_tokens=last_usage.get("cached_input_tokens", 0),
+                output_tokens=last_usage.get("output_tokens", 0),
+                thinking_tokens=last_usage.get("thinking_tokens", 0),
+                total_tokens=last_usage.get("total_tokens", 0),
+                latency_ms=round((time.perf_counter() - stream_t0) * 1000),
+                error=str(exc),
+            )
+            stream_finished = True
+        raise
+    finally:
+        if not stream_finished:
+            finish_ai_call(
+                call_id,
+                provider=last_cand_provider,
+                actual_model=last_cand_model,
+                status="cancelled",
+                input_tokens=last_usage.get("input_tokens", 0),
+                cached_tokens=last_usage.get("cached_input_tokens", 0),
+                output_tokens=last_usage.get("output_tokens", 0),
+                thinking_tokens=last_usage.get("thinking_tokens", 0),
+                total_tokens=last_usage.get("total_tokens", 0),
+                latency_ms=round((time.perf_counter() - stream_t0) * 1000),
+                error="Stream terminated",
+            )
 
 
 def clean_translation_prefix(text):
@@ -1365,7 +1556,16 @@ def clean_translation_prefix(text):
     return "\n".join(cleaned_lines)
 
 
-def translate_text_to_bilingual(text, provider, model, context_type="sop"):
+def translate_text_to_bilingual(
+    text,
+    provider,
+    model,
+    context_type="sop",
+    thinking_level=None,
+    max_output_tokens=None,
+    temperature=0.0,
+    task_label="Dịch thuật",
+):
     """
     Dịch văn bản sang song ngữ Việt - Anh.
     context_type: 'sop' (cho quy trình kiểm nghiệm), 'criteria' (cho tên chỉ tiêu), 'limit' (cho giới hạn)
@@ -1413,13 +1613,25 @@ def translate_text_to_bilingual(text, provider, model, context_type="sop"):
         user_content=user_content,
         provider=provider,
         model=model,
-        temperature=0.0,
+        temperature=temperature,
+        thinking_level=thinking_level,
+        max_output_tokens=max_output_tokens,
         task_tier="fast",
+        task_label=task_label,
     )
     return clean_translation_prefix(response.strip())
 
 
-def translate_text_to_vietnamese_only(text, provider, model, context_type="sop"):
+def translate_text_to_vietnamese_only(
+    text,
+    provider,
+    model,
+    context_type="sop",
+    thinking_level=None,
+    max_output_tokens=None,
+    temperature=0.0,
+    task_label="Dịch thuật",
+):
     """
     Dịch văn bản sang tiếng Việt thuần túy (KHÔNG song ngữ).
     Dùng khi người dùng tắt chế độ song ngữ.
@@ -1467,8 +1679,11 @@ def translate_text_to_vietnamese_only(text, provider, model, context_type="sop")
         user_content=user_content,
         provider=provider,
         model=model,
-        temperature=0.0,
+        temperature=temperature,
+        thinking_level=thinking_level,
+        max_output_tokens=max_output_tokens,
         task_tier="fast",
+        task_label=task_label,
     )
     return clean_translation_prefix(response.strip())
 
@@ -1508,6 +1723,7 @@ def call_ai_engine_parallel(tasks, max_workers=4):
                 max_output_tokens=task.get("max_output_tokens"),
                 task_tier=task.get("task_tier"),
                 fallback_models=task.get("fallback_models"),
+                task_label=task.get("task_label"),
             )
             return (idx, result, None)
         except Exception as e:

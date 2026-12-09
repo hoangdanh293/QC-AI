@@ -4,10 +4,11 @@ import os
 import re
 import streamlit as st
 from core.ai_handler import call_ai_engine_stream, clean_translation_prefix
-from core.key_manager import get_default_model_for_task
-from core.model_routing import load_routing_config
+from core.ai_runtime_status import get_runtime_snapshot
+from core.key_manager import get_active_providers
+from core.model_routing import load_routing_config, resolve_task_execution
 from core.token_tracker import get_session_token_total
-from core.ui_theme import render_routing_session_badge
+from core.ui_theme import render_realtime_ai_monitor_html, render_routing_session_badge
 
 # ─── Đường dẫn thư viện ───────────────────────────────────────────────────────
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -705,6 +706,31 @@ def _render_assistant_fragment() -> None:
             _tl_preset = "balanced"
         _tl_badge = render_routing_session_badge(_tl_preset, get_session_token_total())
         st.markdown(f"<div style='margin-bottom:6px;'>{_tl_badge}</div>", unsafe_allow_html=True)
+        _rt_snap = get_runtime_snapshot()
+        st.markdown(render_realtime_ai_monitor_html(_rt_snap, compact=True), unsafe_allow_html=True)
+        _rt_recent = _rt_snap.get("recent_session_calls") or []
+        with st.expander(f"📋 Nhật ký AI phiên ({min(len(_rt_recent), 10)}/10)", expanded=False):
+            if not _rt_recent:
+                st.caption("Chưa có lượt gọi AI nào hoàn tất trong phiên này.")
+            else:
+                _rt_rows: list[str] = []
+                for _rec in _rt_recent[:10]:
+                    _st = str(_rec.get("status") or "success").lower()
+                    _ic = "✅" if _st == "success" else ("❌" if _st == "error" else "⏹️")
+                    _pv = html.escape(str(_rec.get("provider") or ""), quote=True)
+                    _md = html.escape(str(_rec.get("actual_model") or _rec.get("requested_model") or ""), quote=True)
+                    _tl = html.escape(str(_rec.get("task_label") or _rec.get("task_tier") or "AI"), quote=True)
+                    _tk = int(_rec.get("total_tokens") or 0)
+                    _ls = max(0.0, float(_rec.get("latency_ms") or 0) / 1000.0)
+                    _fb = " · ⚠️ Fallback" if _rec.get("is_fallback") else ""
+                    _rt_rows.append(
+                        "<div style='padding:4px 0;border-bottom:1px solid rgba(15,23,42,0.08);font-size:11.5px;'>"
+                        f"<div><b>{_ic} {_tl}</b></div>"
+                        f"<div style='color:#374151;'>{_pv} / {_md}{html.escape(_fb, quote=True)}</div>"
+                        f"<div style='color:#525866;'>{_tk:,} tok · {_ls:.1f}s</div>"
+                        "</div>"
+                    )
+                st.markdown("".join(_rt_rows), unsafe_allow_html=True)
 
         # ── Vùng chat ─────────────────────────────────────────────────────────
         chat_container = st.container(height=chat_height)
@@ -776,14 +802,18 @@ def _render_assistant_fragment() -> None:
                     cleaned_response = "❌ Lỗi không xác định."
                     try:
                         resp_placeholder = st.empty()
-                        _ast_p, _ast_m = get_default_model_for_task("fast")
+                        exec_fast = resolve_task_execution("fast", active_providers=get_active_providers())
                         stream_gen = call_ai_engine_stream(
                             system_instruction=system_prompt,
                             user_content=user_content,
-                            provider=_ast_p,
-                            model=_ast_m,
-                            temperature=0.1,
+                            provider=exec_fast["provider"],
+                            model=exec_fast["model"],
+                            fallback_models=exec_fast.get("fallback_models"),
                             task_tier="fast",
+                            thinking_level=exec_fast.get("thinking_level"),
+                            max_output_tokens=exec_fast.get("max_output_tokens"),
+                            temperature=exec_fast.get("temperature", 0.0),
+                            task_label="Trợ lý AI",
                         )
                         full_response = resp_placeholder.write_stream(stream_gen)
                         cleaned_response = clean_translation_prefix(str(full_response).strip())

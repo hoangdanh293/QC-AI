@@ -560,3 +560,79 @@ def get_fallback_chain_for_task(
                     chain.append({"provider": prov, "model": canon_m})
 
     return chain
+
+
+def resolve_task_execution(
+    task_tier: str,
+    *,
+    active_providers: set[str] | list[str] | tuple[str, ...] | None = None,
+    config_path: str | os.PathLike | None = None,
+) -> dict[str, Any]:
+    """
+    Resolve effective execution parameters for a task tier from local routing config
+    and an optional set/sequence of active providers (never imports core.key_manager).
+    """
+    tier_key = str(task_tier or "").strip().lower()
+    if tier_key not in TIER_ORDER:
+        tier_key = "extraction"
+
+    cfg = load_routing_config(config_path=config_path)
+    tier_cfg = get_tier_config(tier_key, config=cfg)
+
+    candidates: list[tuple[str, str]] = []
+    seen_candidates: set[tuple[str, str]] = set()
+    for raw_item in [tier_cfg["primary"]] + list(tier_cfg.get("fallbacks", [])):
+        if not isinstance(raw_item, dict):
+            continue
+        prov = str(raw_item.get("provider") or "").strip()
+        model = _normalize_model_id(prov, raw_item.get("model"))
+        if prov and model and (prov, model) not in seen_candidates:
+            seen_candidates.add((prov, model))
+            candidates.append((prov, model))
+
+    active_set: set[str] = set()
+    if active_providers is not None:
+        for p in active_providers:
+            p_str = str(p or "").strip()
+            if p_str:
+                active_set.add(p_str)
+
+    chosen_prov = str(tier_cfg["primary"].get("provider") or "Google API").strip()
+    chosen_model = _normalize_model_id(chosen_prov, tier_cfg["primary"].get("model"))
+
+    if active_set:
+        matched = next(((p, m) for p, m in candidates if p in active_set), None)
+        if matched is not None:
+            chosen_prov, chosen_model = matched
+        else:
+            fallback_matched = None
+            for fb_prov in cfg.get("global_fallback_order", DEFAULT_GLOBAL_FALLBACK_ORDER):
+                if fb_prov in active_set:
+                    fb_models = CROSS_PROVIDER_FALLBACK_DEFAULTS.get(fb_prov, {}).get(tier_key, [])
+                    if fb_models:
+                        cand_m = _normalize_model_id(fb_prov, fb_models[0])
+                        if cand_m:
+                            fallback_matched = (fb_prov, cand_m)
+                            break
+            if fallback_matched is not None:
+                chosen_prov, chosen_model = fallback_matched
+
+    fallback_models = get_fallback_chain_for_task(
+        tier_key,
+        chosen_prov,
+        chosen_model,
+        config=cfg,
+    )
+
+    return {
+        "task_tier": tier_key,
+        "preset": cfg.get("preset", "balanced"),
+        "provider": chosen_prov,
+        "model": chosen_model,
+        "fallback_models": fallback_models,
+        "thinking_level": tier_cfg.get("thinking_level"),
+        "temperature": tier_cfg.get("temperature", 0.0),
+        "max_output_tokens": tier_cfg.get("max_output_tokens"),
+        "enable_auto_fallback": bool(cfg.get("enable_auto_fallback", True)),
+        "allow_cross_provider_fallback": bool(cfg.get("allow_cross_provider_fallback", False)),
+    }

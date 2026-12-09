@@ -173,6 +173,12 @@ def tcnl_scan_criteria_and_limits(
     files_data=None,
     monograph_name=None,
     enable_second_pass_audit: bool = False,
+    thinking_level=None,
+    max_output_tokens=None,
+    temperature=None,
+    task_tier=None,
+    task_label=None,
+    fallback_models=None,
 ):
     """Quét 1 rổ tài liệu (Dược điển, COA, MOA, TCCS), trả về [{ten_chi_tieu, gioi_han}]."""
     if files_data is None:
@@ -189,13 +195,20 @@ def tcnl_scan_criteria_and_limits(
         monograph_name=monograph_name,
     )
 
+    eff_tier = task_tier or "extraction"
+    eff_label = task_label or "Quét chỉ tiêu TCNL"
+
     try:
         ai_text = call_ai_engine_compat(
             system_prompt,
             f"Quét tất cả chỉ tiêu và giới hạn từ tài liệu {source_label}.",
             provider, model, google_keys, openai_keys,
-            is_json=True, temperature=0.0, files=files_data,
-            task_tier="extraction",
+            is_json=True, temperature=temperature, files=files_data,
+            thinking_level=thinking_level,
+            max_output_tokens=max_output_tokens,
+            task_tier=eff_tier,
+            task_label=eff_label,
+            fallback_models=fallback_models,
         )
         if not ai_text:
             return []
@@ -238,8 +251,12 @@ def tcnl_scan_criteria_and_limits(
                     audit_system_prompt,
                     f"Kiểm toán lại tài liệu {source_label} để tìm các chỉ tiêu bị bỏ sót.",
                     provider, model, google_keys, openai_keys,
-                    is_json=True, temperature=0.0, files=files_data,
-                    task_tier="extraction",
+                    is_json=True, temperature=temperature, files=files_data,
+                    thinking_level=thinking_level,
+                    max_output_tokens=max_output_tokens,
+                    task_tier=eff_tier,
+                    task_label=eff_label,
+                    fallback_models=fallback_models,
                 )
                 if audit_ai_text:
                     if "gemma" in model.lower():

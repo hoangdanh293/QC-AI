@@ -190,6 +190,7 @@ def main(no_dialog: bool = False) -> None:
     base_dir = os.path.dirname(os.path.abspath(__file__))
     script_path = os.path.join(base_dir, "main.py")
     restart_file = os.path.join(base_dir, "restart.txt")
+    restart_alt_file = os.path.join(base_dir, ".restart_flag")
     shutdown_file = os.path.join(base_dir, "shutdown.txt")
     log_path = os.path.join(base_dir, "streamlit_run.log")
 
@@ -199,8 +200,10 @@ def main(no_dialog: bool = False) -> None:
         sys.exit(0)
 
     # Xoá các file điều hướng cũ
-    for nav_file in (restart_file, shutdown_file):
+    for nav_file in (restart_file, restart_alt_file, shutdown_file):
         _safe_remove_file(nav_file)
+
+    browser_opened = False
 
     while True:
         # Hoàn tất cài đặt thư viện còn tồn đọng trước khi Streamlit khóa .pyd/.dll
@@ -214,6 +217,7 @@ def main(no_dialog: bool = False) -> None:
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
+        env["QC_AI_SUPERVISED"] = "1"
 
         log_file = open(log_path, "a", encoding="utf-8")
         try:
@@ -238,7 +242,9 @@ def main(no_dialog: bool = False) -> None:
                 sys.exit(early_ret)
 
             if port_ready:
-                webbrowser.open(f"http://localhost:{port}")
+                if not browser_opened:
+                    webbrowser.open(f"http://localhost:{port}")
+                    browser_opened = True
             else:
                 logger.warning("Port %s did not open within 20s; continuing process supervision.", port)
 
@@ -250,8 +256,9 @@ def main(no_dialog: bool = False) -> None:
                     sys.exit(0)
 
                 # Kiểm tra yêu cầu Cập nhật / Tải lại hệ thống
-                if os.path.exists(restart_file):
+                if os.path.exists(restart_file) or os.path.exists(restart_alt_file):
                     _safe_remove_file(restart_file)
+                    _safe_remove_file(restart_alt_file)
                     _terminate_proc(proc)
                     wait_for_port_close(port, timeout=15.0)
                     break  # Thoát ra ngoài vòng lặp để đóng log_file và khởi chạy lại Streamlit

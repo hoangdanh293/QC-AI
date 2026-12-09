@@ -2,28 +2,77 @@ import streamlit as st
 import os
 from core.ai_handler import translate_text_to_bilingual
 from core.custom_components import _drag_drop_reorder
-from core.key_manager import load_model_config
+from core.key_manager import get_active_providers
+from core.model_routing import resolve_task_execution
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
+from core.ui_theme import render_routing_overview_html
 
 
 # Callbacks for SOP library translation to avoid StreamlitAPIException
 def translate_edit_sop_callback(sop_id):
-    p_trans = st.session_state[f"edit_sop_p_{sop_id}"]
-    m_trans = st.session_state[f"edit_sop_m_{sop_id}"]
-    name = st.session_state[f"edit_sop_name_{sop_id}"]
-    content = st.session_state[f"edit_sop_content_{sop_id}"]
-    if name or content:
-        st.session_state[f"edit_sop_name_{sop_id}"] = translate_text_to_bilingual(name, p_trans, m_trans, "criteria")
-        st.session_state[f"edit_sop_content_{sop_id}"] = translate_text_to_bilingual(content, p_trans, m_trans, "sop")
+    exec_fast = resolve_task_execution("fast", active_providers=get_active_providers())
+    p_trans = exec_fast["provider"]
+    m_trans = exec_fast["model"]
+    thinking_lvl = exec_fast.get("thinking_level")
+    max_out = exec_fast.get("max_output_tokens")
+    temp = exec_fast.get("temperature", 0.0)
+    name = st.session_state.get(f"edit_sop_name_{sop_id}", "")
+    content = st.session_state.get(f"edit_sop_content_{sop_id}", "")
+    if name:
+        st.session_state[f"edit_sop_name_{sop_id}"] = translate_text_to_bilingual(
+            name,
+            p_trans,
+            m_trans,
+            "criteria",
+            thinking_level=thinking_lvl,
+            max_output_tokens=max_out,
+            temperature=temp,
+            task_label="Dịch thuật",
+        )
+    if content:
+        st.session_state[f"edit_sop_content_{sop_id}"] = translate_text_to_bilingual(
+            content,
+            p_trans,
+            m_trans,
+            "sop",
+            thinking_level=thinking_lvl,
+            max_output_tokens=max_out,
+            temperature=temp,
+            task_label="Dịch thuật",
+        )
+
 
 def translate_add_sop_callback():
-    p_trans = st.session_state["add_sop_p"]
-    m_trans = st.session_state["add_sop_m"]
-    name = st.session_state["add_sop_name"]
-    content = st.session_state["add_sop_content"]
-    if name or content:
-        st.session_state["add_sop_name"] = translate_text_to_bilingual(name, p_trans, m_trans, "criteria")
-        st.session_state["add_sop_content"] = translate_text_to_bilingual(content, p_trans, m_trans, "sop")
+    exec_fast = resolve_task_execution("fast", active_providers=get_active_providers())
+    p_trans = exec_fast["provider"]
+    m_trans = exec_fast["model"]
+    thinking_lvl = exec_fast.get("thinking_level")
+    max_out = exec_fast.get("max_output_tokens")
+    temp = exec_fast.get("temperature", 0.0)
+    name = st.session_state.get("add_sop_name", "")
+    content = st.session_state.get("add_sop_content", "")
+    if name:
+        st.session_state["add_sop_name"] = translate_text_to_bilingual(
+            name,
+            p_trans,
+            m_trans,
+            "criteria",
+            thinking_level=thinking_lvl,
+            max_output_tokens=max_out,
+            temperature=temp,
+            task_label="Dịch thuật",
+        )
+    if content:
+        st.session_state["add_sop_content"] = translate_text_to_bilingual(
+            content,
+            p_trans,
+            m_trans,
+            "sop",
+            thinking_level=thinking_lvl,
+            max_output_tokens=max_out,
+            temperature=temp,
+            task_label="Dịch thuật",
+        )
 
 def save_add_sop_callback():
     ma_moi = st.session_state.get("add_sop_id", "").strip()
@@ -134,14 +183,11 @@ def render_sop_library():
                 edit_kws = st.text_input("Từ khóa tự động nhận diện (cách nhau bởi dấu phẩy)", key=f"edit_sop_kws_{editing_id}", value=", ".join(v.get('tu_khoa_khoi_tao', [])))
                 edit_content = st.text_area("Nội dung phương pháp SOP*", key=f"edit_sop_content_{editing_id}", value=v.get('noi_dung_sop', ''), height=250)
                 
-                # Cấu hình mô hình dịch
-                model_config = load_model_config()
-                providers = list(model_config.keys())
-                c_sel_1, c_sel_2 = st.columns(2)
-                with c_sel_1:
-                    p_trans = st.selectbox("Nhà cung cấp dịch", providers, key=f"edit_sop_p_{editing_id}")
-                with c_sel_2:
-                    m_trans = st.selectbox("Mô hình dịch", model_config.get(p_trans, []), key=f"edit_sop_m_{editing_id}")
+                # Cấu hình định tuyến dịch AI (chỉ đọc)
+                st.markdown(
+                    render_routing_overview_html(active_providers=get_active_providers()),
+                    unsafe_allow_html=True,
+                )
                 
                 c_save, c_trans = st.columns([1, 1])
                 with c_save:
@@ -261,14 +307,11 @@ def render_sop_library():
             tk_khoi_tao = st.text_input("Từ khóa nhận diện tự động (cách nhau bởi dấu phẩy)", placeholder="ph, acidity or alkalinity, giới hạn acid - kiềm", key="add_sop_kws")
             noi_dung_sop_moi = st.text_area("Nội dung phương pháp SOP mẫu*", placeholder="Nhập quy trình chi tiết (Tiếng Việt / English)...", height=250, key="add_sop_content")
             
-            # Cấu hình mô hình dịch
-            model_config = load_model_config()
-            providers = list(model_config.keys())
-            c_sel_1, c_sel_2 = st.columns(2)
-            with c_sel_1:
-                p_trans = st.selectbox("Nhà cung cấp dịch", providers, key="add_sop_p")
-            with c_sel_2:
-                m_trans = st.selectbox("Mô hình dịch", model_config.get(p_trans, []), key="add_sop_m")
+            # Cấu hình định tuyến dịch AI (chỉ đọc)
+            st.markdown(
+                render_routing_overview_html(active_providers=get_active_providers()),
+                unsafe_allow_html=True,
+            )
             
             c_save, c_trans = st.columns([1, 1])
             with c_save:

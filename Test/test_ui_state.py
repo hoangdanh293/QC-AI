@@ -302,18 +302,38 @@ class TestUiChiTieuReagentAndApiKey(unittest.TestCase):
                 ui_api_key._render_manager()
 
         with tempfile.TemporaryDirectory() as tmpdir:
+            api_path = os.path.join(tmpdir, "api_key.json")
             at = AppTest.from_function(run_api_key_page)
             at.session_state["_ak_tmpdir"] = tmpdir
             at.run()
 
-            prov_sb = at.selectbox(key="add_key_provider")
-            model_sb = at.selectbox(key="add_key_model")
-            self.assertIn("gemini-4-neon", model_sb.options)
+            self.assertFalse(at.exception, f"Unexpected AppTest exception: {at.exception}")
+            sb_keys = [getattr(sb, "key", None) for sb in at.selectbox]
+            self.assertNotIn("add_key_model", sb_keys)
 
-            # Switch provider outside form -> model selectbox immediately updates to OpenAI models
+            prov_sb = at.selectbox(key="add_key_provider")
+            self.assertEqual(prov_sb.options, ["Google API", "DeepSeek", "OpenAI"])
+
+            # Switch provider outside form cleanly without model dropdown
             prov_sb.select("OpenAI").run()
-            model_sb_after = at.selectbox(key="add_key_model")
-            self.assertEqual(model_sb_after.options, ["gpt-4o", "gpt-4o-mini"])
+            self.assertFalse(at.exception)
+            self.assertNotIn("add_key_model", [getattr(sb, "key", None) for sb in at.selectbox])
+
+            # Submit add_key_form -> stores "model": "*" and renders "Dùng cho mọi mô hình" without legacy model names
+            at.text_input[0].set_value("QA_OpenAI")
+            at.text_input[1].set_value("sk-openai-test-123")
+            at.button(key="FormSubmitter:add_key_form-💾 Lưu API Key").click().run()
+            self.assertFalse(at.exception, f"Form submit failed: {at.exception}")
+
+            with open(api_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(len(saved["keys"]), 1)
+            self.assertEqual(saved["keys"][0]["provider"], "OpenAI")
+            self.assertEqual(saved["keys"][0]["model"], "*")
+
+            expander_labels = [getattr(ex, "label", "") for ex in at.expander]
+            self.assertTrue(any("Dùng cho mọi mô hình" in lbl for lbl in expander_labels))
+            self.assertFalse(any("gemini-3.7-flash" in lbl for lbl in expander_labels))
 
     def test_ui_api_key_render_manager_auto_migrates_legacy_enc_without_decrypt_failure(self):
         from core import crypto_utils, key_manager
@@ -632,10 +652,25 @@ class TestPhase3UiEnhancements(unittest.TestCase):
             self.assertIn("🧭 Ưu tiên & Dự phòng", tab_labels)
             self.assertIn("📊 Thống kê Token", tab_labels)
 
-            # 2. DeepSeek provider selection updates models immediately
+            # 2. DeepSeek provider selection works cleanly without add_key_model and saves "model": "*"
+            self.assertNotIn("add_key_model", [getattr(sb, "key", None) for sb in at.selectbox])
             at.selectbox(key="add_key_provider").select("DeepSeek").run()
             self.assertFalse(at.exception)
-            self.assertEqual(at.selectbox(key="add_key_model").options, ["deepseek-flash", "deepseek-v4-pro"])
+            self.assertNotIn("add_key_model", [getattr(sb, "key", None) for sb in at.selectbox])
+            info_txt = " ".join(getattr(i, "value", "") for i in at.info)
+            self.assertIn("DeepSeek", info_txt)
+
+            at.text_input[0].set_value("QA_DeepSeek")
+            at.text_input[1].set_value("sk-ds-test-999")
+            at.button(key="FormSubmitter:add_key_form-💾 Lưu API Key").click().run()
+            self.assertFalse(at.exception)
+            with open(os.path.join(tmpdir, "api_key.json"), "r", encoding="utf-8") as f:
+                saved_ak = json.load(f)
+            self.assertEqual(saved_ak["keys"][0]["provider"], "DeepSeek")
+            self.assertEqual(saved_ak["keys"][0]["model"], "*")
+            exp_labels = [getattr(ex, "label", "") for ex in at.expander]
+            self.assertTrue(any("Dùng cho mọi mô hình" in lbl for lbl in exp_labels))
+            self.assertFalse(any("gemini-3.7-flash" in lbl for lbl in exp_labels))
 
             # 3. 1-click preset switch saves routing config in isolated tmpdir
             at.button(key="btn_preset_economy").click().run()
@@ -692,6 +727,8 @@ class TestPhase3UiEnhancements(unittest.TestCase):
         self.assertIs(sys.stdout, orig_stdout)
 
     def test_regression_tab3_save_preserves_tab4_monthly_token_limits(self):
+        from core import model_routing
+
         def run_manager_fn():
             import os
             import streamlit as st
@@ -709,21 +746,26 @@ class TestPhase3UiEnhancements(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             rt_path = os.path.join(tmpdir, "model_routing_config.json")
+            seed_cfg = model_routing.default_routing_config()
+            seed_cfg["monthly_token_limits"] = {"gemini-4-neon": 250000}
+            model_routing.save_routing_config(seed_cfg, rt_path)
+
             at = AppTest.from_function(run_manager_fn)
             at.session_state["_reg_tmpdir"] = tmpdir
             at.run()
             self.assertFalse(at.exception)
 
-            target_model = at.selectbox(key="tok_limit_model_sel").value
-            at.number_input(key="tok_limit_val_inp").set_value(250000).run()
-            at.button(key="btn_save_tok_limit").click().run()
-            self.assertFalse(at.exception)
+            # Monthly token limit widgets are removed from Tab 4 (3.8)
+            self.assertNotIn("tok_limit_model_sel", [getattr(w, "key", None) for w in at.selectbox])
+            self.assertNotIn("tok_limit_val_inp", [getattr(w, "key", None) for w in at.number_input])
+            self.assertNotIn("btn_save_tok_limit", [getattr(w, "key", None) for w in at.button])
 
+            # Saving Tab 3 routing still preserves monthly_token_limits on disk
             at.button(key="btn_save_routing_cfg").click().run()
             self.assertFalse(at.exception)
             with open(rt_path, "r", encoding="utf-8") as f:
                 saved = json.load(f)
-            self.assertEqual(saved.get("monthly_token_limits", {}).get(target_model), 250000)
+            self.assertEqual(saved.get("monthly_token_limits", {}).get("gemini-4-neon"), 250000)
 
     def test_regression_standalone_download_phases_without_final_io(self):
         def run_hs_p3():

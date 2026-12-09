@@ -174,9 +174,9 @@ class TestTaskTierResolverWithRouting(unittest.TestCase):
              patch.object(key_manager, "MODEL_CONFIG_FILE", self.mc_path):
             key_manager.save_api_keys({"last_cleared_month": "2026-12", "keys": keys})
 
-            # Missing model_routing_config.json -> balanced defaults pick active gemini-4-hydrogen in reasoning fallback
+            # Missing model_routing_config.json -> balanced defaults pick canonical primary for active Google API provider
             self.assertFalse(os.path.exists(self.rt_path))
-            self.assertEqual(key_manager.get_default_model_for_task("reasoning"), ("Google API", "gemini-4-hydrogen"))
+            self.assertEqual(key_manager.get_default_model_for_task("reasoning"), ("Google API", "gemini-4-neon"))
             self.assertEqual(key_manager.get_default_model_for_task("reasoning", provider_preference="DeepSeek"), ("DeepSeek", "deepseek-v4-pro"))
             self.assertEqual(key_manager.get_default_model_for_task("extraction", provider_preference="DeepSeek"), ("DeepSeek", "deepseek-flash"))
             self.assertEqual(key_manager.get_default_model_for_task("reasoning", provider_preference="OpenAI"), ("OpenAI", "gpt-4o"))
