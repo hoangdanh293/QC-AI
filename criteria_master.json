@@ -822,5 +822,296 @@
                 "ket_qua_mong_muon": "Tính thích hợp hệ thống: Dung dịch đối chiếu (b)"
             }
         ]
+    },
+    "kim_loai_chi": {
+        "ten_hien_thi": "Giới hạn Chì (Pb)",
+        "tu_dien_dich": "\"Lead\" hoặc \"Pb\" BẮT BUỘC dịch là \"Chì (Pb)\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Chì (Pb) / Elemental Impurities (Pb).",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "kim_loai_cadmi": {
+        "ten_hien_thi": "Giới hạn Cadmi (Cd)",
+        "tu_dien_dich": "\"Cadmium\" hoặc \"Cd\" BẮT BUỘC dịch là \"Cadmi (Cd)\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Cadmi (Cd).",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "kim_loai_thuy_ngan": {
+        "ten_hien_thi": "Giới hạn Thủy ngân (Hg)",
+        "tu_dien_dich": "\"Mercury\" hoặc \"Hg\" BẮT BUỘC dịch là \"Thủy ngân (Hg)\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Thủy ngân (Hg).",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "kim_loai_cobalt": {
+        "ten_hien_thi": "Giới hạn Cobalt (Co)",
+        "tu_dien_dich": "\"Cobalt\" hoặc \"Co\" BẮT BUỘC dịch là \"Cobalt (Co)\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Cobalt (Co).",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "kim_loai_nickel": {
+        "ten_hien_thi": "Giới hạn Nickel (Ni)",
+        "tu_dien_dich": "\"Nickel\" hoặc \"Ni\" BẮT BUỘC dịch là \"Nickel (Ni)\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Nickel (Ni).",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "kim_loai_vanadi": {
+        "ten_hien_thi": "Giới hạn Vanadi (V)",
+        "tu_dien_dich": "\"Vanadium\" hoặc \"V\" BẮT BUỘC dịch là \"Vanadi (V)\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Vanadi (V).",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "kim_loai_dong": {
+        "ten_hien_thi": "Giới hạn Đồng (Cu)",
+        "tu_dien_dich": "\"Copper\" hoặc \"Cu\" BẮT BUỘC dịch là \"Đồng (Cu)\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Giới hạn Đồng (Cu).",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "dung_moi_ton_du": {
+        "ten_hien_thi": "Dung môi tồn dư",
+        "tu_dien_dich": "\"Residual solvents\" BẮT BUỘC dịch là \"Dung môi tồn dư\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Dung môi tồn dư (Residual solvents / USP <467> / EP 2.4.24).",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung",
+            "dinh_luong_hplc"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "noi_doc_to_vi_khuan": {
+        "ten_hien_thi": "Nội độc tố vi khuẩn",
+        "tu_dien_dich": "\"Bacterial endotoxins\" BẮT BUỘC dịch là \"Nội độc tố vi khuẩn\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Nội độc tố vi khuẩn (Bacterial endotoxins / LAL).",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "do_vo_khuan": {
+        "ten_hien_thi": "Độ vô khuẩn",
+        "tu_dien_dich": "\"Sterility\" BẮT BUỘC dịch là \"Độ vô khuẩn\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Độ vô khuẩn (Sterility).",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "do_dan_dien": {
+        "ten_hien_thi": "Độ dẫn điện",
+        "tu_dien_dich": "\"Conductivity\" BẮT BUỘC dịch là \"Độ dẫn điện\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Độ dẫn điện (Conductivity).",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "nhiet_do_nong_chay": {
+        "ten_hien_thi": "Nhiệt độ nóng chảy",
+        "tu_dien_dich": "\"Melting point\" hoặc \"Melting range\" BẮT BUỘC dịch là \"Nhiệt độ nóng chảy\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Nhiệt độ nóng chảy.",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "chi_so_khuc_xa": {
+        "ten_hien_thi": "Chỉ số khúc xạ",
+        "tu_dien_dich": "\"Refractive index\" BẮT BUỘC dịch là \"Chỉ số khúc xạ\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Chỉ số khúc xạ.",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "do_tinh_khiet_quang_hoc": {
+        "ten_hien_thi": "Độ tinh khiết quang học",
+        "tu_dien_dich": "\"Enantiomeric purity\" BẮT BUỘC dịch là \"Độ tinh khiết quang học\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Độ tinh khiết quang học / Chiral / Đồng phân quang học.",
+        "phuong_phap_ap_dung": [
+            "dinh_luong_hplc",
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "tap_chat_nitrosamine": {
+        "ten_hien_thi": "Tạp chất Nitrosamine",
+        "tu_dien_dich": "\"Nitrosamines\" BẮT BUỘC dịch là \"Tạp chất Nitrosamine\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Tạp chất Nitrosamine.",
+        "phuong_phap_ap_dung": [
+            "dinh_luong_hplc",
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
+    },
+    "kich_thuoc_tieu_phan": {
+        "ten_hien_thi": "Kích thước tiểu phân",
+        "tu_dien_dich": "\"Particle size\" BẮT BUỘC dịch là \"Kích thước tiểu phân\"",
+        "loai_khai_bao": "Chỉ tiêu",
+        "cap_do_phan_muc": 2,
+        "lenh_ai_trich_xuat": "COPY NGUYÊN VĂN 100% mọi nội dung về Kích thước tiểu phân (Particle size).",
+        "phuong_phap_ap_dung": [
+            "phuong_phap_chung"
+        ],
+        "quy_tac_ngu_canh": {
+            "Dạy AI (Training)": "",
+            "COA": "",
+            "Dược điển": "",
+            "MOA": ""
+        },
+        "vi_du_mau": [],
+        "bang_di_kem": ""
     }
 }

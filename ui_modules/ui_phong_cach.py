@@ -3,10 +3,15 @@ import html
 import json
 import os
 from datetime import datetime
-from core.doc_processor import invalidate_instruction_cache
+from core.doc_processor import invalidate_instruction_cache, safe_json_loads
 from core.key_manager import get_active_providers
 from core.model_routing import resolve_task_execution
 from core.processing.docx_omml_parser import extract_docx_rich_html
+from core.processing.schemas import (
+    STYLE_ANALYSIS_SCHEMA,
+    STYLE_EXTRACT_SCHEMA,
+    STYLE_QA_SCHEMA,
+)
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
 STYLE_LIB_FILE = resolve_repo_path("style_examples_library.json")
@@ -72,29 +77,30 @@ def _gen_entry_id(ten_nguyen_lieu):
 
 def _parse_ai_json(result, expected_type="dict"):
     """
-    Phân tích JSON từ kết quả AI một cách an toàn.
-    Tự động tìm và cắt phần JSON trong kết quả kể cả khi có text thừa.
+    Phân tích JSON từ kết quả AI một cách an toàn qua core.doc_processor.safe_json_loads.
+    Hỗ trợ bóc tách wrapper {"items": [...]} khi expected_type == 'array'.
     expected_type: 'dict' hoặc 'array'
     """
-    if not result or not result.strip():
+    if not result or not str(result).strip():
         return None
 
-    result_clean = result.strip()
+    exp = "list" if expected_type == "array" else "dict"
+    parsed = safe_json_loads(str(result), expected_type=exp, strict_type=False)
+    if parsed is None:
+        return None
 
     if expected_type == "array":
-        start = result_clean.find('[')
-        end = result_clean.rfind(']')
-    else:
-        start = result_clean.find('{')
-        end = result_clean.rfind('}')
-
-    if start != -1 and end != -1 and end > start:
-        result_clean = result_clean[start:end + 1]
-
-    try:
-        return json.loads(result_clean)
-    except json.JSONDecodeError:
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict):
+            if isinstance(parsed.get("items"), list):
+                return parsed["items"]
+            for _v in parsed.values():
+                if isinstance(_v, list):
+                    return _v
         return None
+
+    return parsed if isinstance(parsed, dict) else None
 
 
 # =============================
@@ -369,6 +375,7 @@ Trả về DUY NHẤT JSON object trên, không giải thích."""
                 exec_rs["provider"],
                 exec_rs["model"],
                 is_json=True,
+                response_schema=STYLE_ANALYSIS_SCHEMA,
                 fallback_models=exec_rs.get("fallback_models"),
                 task_tier="reasoning",
                 thinking_level=exec_rs.get("thinking_level"),
@@ -437,7 +444,7 @@ QUY TẮC TRÌNH BÀY NỘI DUNG BẮT BUỘC (áp dụng cho trường noi_dung
 
 SYSTEM_PROMPT_EXTRACT = """Bạn là chuyên gia QA/QC Dược có kinh nghiệm phân tích và viết hồ sơ kiểm nghiệm.
 Nhiệm vụ: Bóc tách nội dung SOP đầy đủ của TỪNG VÀ TẤT CẢ chỉ tiêu kiểm nghiệm có trong hồ sơ thực tế.
-Trả về DUY NHẤT JSON array. Không giải thích, không thêm text ngoài JSON.
+Trả về DUY NHẤT JSON object theo cấu trúc {"items": [...]}. Không giải thích, không thêm text ngoài JSON.
 """ + _SOP_RULES_FOR_EXTRACT
 
 PROMPT_EXTRACT_TEMPLATE = """Dưới đây là nội dung hồ sơ kiểm nghiệm của {ten_nl} (đoạn {chunk_so}/{tong_chunk}):
@@ -465,15 +472,17 @@ PROMPT_EXTRACT_TEMPLATE = """Dưới đây là nội dung hồ sơ kiểm nghi�
    - Trích xuất TOÀN BỘ nội dung: phương pháp thử, cách chuẩn bị hóa chất/thiết bị, cách pha dung dịch, bước tiến hành thực nghiệm, yêu cầu kỹ thuật và công thức tính toán.
    - Không bỏ sót bất kỳ chỉ tiêu nào có trong bảng hoặc nội dung tài liệu mẫu.
 
-4. FORMAT TRẢ VỀ (DUY NHẤT JSON array, không text thừa):
-[
-  {{"ten_chi_tieu": "Định tính", "noi_dung_mau": "A. Phổ hấp thụ IR...\\nB. Thêm vào..."}},
-  {{"ten_chi_tieu": "Cảm quan", "noi_dung_mau": "Kiểm tra bằng mắt thường...\\nBột trắng..."}},
-  {{"ten_chi_tieu": "Giới hạn nhiễm khuẩn", "noi_dung_mau": "Theo DĐVN – 13.6\\nYêu cầu:\\n1. Tổng số VSV đếm được < 100 CFU/g\\n2. Tổng số nấm men...\\n3. Không có vi khuẩn..."}},
-  {{"ten_chi_tieu": "Định lượng", "noi_dung_mau": "Theo chuyên luận...\\n$\\\\displaystyle ...$"}}
-]
+4. FORMAT TRẢ VỀ (DUY NHẤT JSON object, không text thừa):
+{{
+  "items": [
+    {{"ten_chi_tieu": "Định tính", "noi_dung_mau": "A. Phổ hấp thụ IR...\\nB. Thêm vào..."}},
+    {{"ten_chi_tieu": "Cảm quan", "noi_dung_mau": "Kiểm tra bằng mắt thường...\\nBột trắng..."}},
+    {{"ten_chi_tieu": "Giới hạn nhiễm khuẩn", "noi_dung_mau": "Theo DĐVN – 13.6\\nYêu cầu:\\n1. Tổng số VSV đếm được < 100 CFU/g\\n2. Tổng số nấm men...\\n3. Không có vi khuẩn..."}},
+    {{"ten_chi_tieu": "Định lượng", "noi_dung_mau": "Theo chuyên luận...\\n$\\\\displaystyle ...$"}}
+  ]
+}}
 
-Nếu đoạn này không có chỉ tiêu nào phù hợp, trả về: []"""
+Nếu đoạn này không có chỉ tiêu nào phù hợp, trả về: {{"items": []}}"""
 
 
 def _merge_results(all_results, seen_names, parsed_items, criteria_master):
@@ -572,6 +581,7 @@ def _ai_extract_all_criteria(noi_dung_text: str, ten_nl: str):
             "provider": exec_ext["provider"],
             "model": exec_ext["model"],
             "is_json": True,
+            "response_schema": STYLE_EXTRACT_SCHEMA,
             "temperature": exec_ext.get("temperature", 0.0),
             "thinking_level": exec_ext.get("thinking_level"),
             "max_output_tokens": exec_ext.get("max_output_tokens"),
@@ -600,6 +610,7 @@ def _ai_extract_all_criteria(noi_dung_text: str, ten_nl: str):
                     exec_retry["provider"],
                     exec_retry["model"],
                     is_json=True,
+                    response_schema=STYLE_EXTRACT_SCHEMA,
                     temperature=exec_retry.get("temperature", 0.0),
                     thinking_level=exec_retry.get("thinking_level"),
                     max_output_tokens=exec_retry.get("max_output_tokens"),
@@ -699,6 +710,7 @@ Tiêu chí đánh giá:
                 exec_qa["provider"],
                 exec_qa["model"],
                 is_json=True,
+                response_schema=STYLE_QA_SCHEMA,
                 fallback_models=exec_qa.get("fallback_models"),
                 task_tier="reasoning",
                 thinking_level=exec_qa.get("thinking_level"),

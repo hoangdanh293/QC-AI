@@ -190,16 +190,99 @@ def extract_openai_usage(obj: Any) -> dict[str, int]:
         return empty
 
 
+def is_deepseek_peak_hour_utc(dt: datetime.datetime | None = None) -> bool:
+    """Return True if UTC time falls in DeepSeek peak window (00:30–08:30 UTC)."""
+    if dt is None:
+        utc_dt = datetime.datetime.now(datetime.timezone.utc)
+    elif dt.tzinfo is not None:
+        utc_dt = dt.astimezone(datetime.timezone.utc)
+    else:
+        utc_dt = dt
+    t = utc_dt.time()
+    return datetime.time(0, 30) <= t <= datetime.time(8, 30)
+
+
+def _coerce_timestamp_and_date(
+    timestamp: datetime.datetime | datetime.date | str | None,
+) -> tuple[datetime.date, datetime.datetime | None]:
+    if timestamp is None:
+        return datetime.date.today(), None
+    if isinstance(timestamp, datetime.datetime):
+        return timestamp.date(), timestamp
+    if isinstance(timestamp, datetime.date):
+        return timestamp, None
+    if isinstance(timestamp, str) and timestamp.strip():
+        raw = timestamp.strip()
+        try:
+            dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return dt.date(), dt
+        except ValueError:
+            try:
+                d = datetime.date.fromisoformat(raw[:10])
+                return d, None
+            except ValueError:
+                pass
+    return datetime.date.today(), None
+
+
+def get_model_pricing(
+    model: str,
+    *,
+    timestamp: datetime.datetime | datetime.date | str | None = None,
+    is_deepseek_peak_hour: bool | None = None,
+    apply_peak_multiplier: bool = True,
+) -> dict[str, float] | None:
+    """
+    Return effective per-1M-token USD pricing for `model`:
+    - On/after `2027-01-01`, `gemini-3.8-flash` rises 2x to `$1.50 / $0.15 / $7.50`.
+    - For `deepseek-*`, applies `2x` multiplier during DeepSeek peak UTC window when requested.
+    """
+    canon = resolve_model_alias(model)
+    base_rates = MODEL_PRICING_PER_1M_USD.get(canon)
+    if not base_rates:
+        return None
+    rates = dict(base_rates)
+
+    eff_date, eff_dt = _coerce_timestamp_and_date(timestamp)
+    if canon == "gemini-3.8-flash" and eff_date >= datetime.date(2027, 1, 1):
+        rates = {"input": 1.50, "cached_input": 0.15, "output": 7.50}
+
+    if canon.startswith("deepseek-"):
+        if is_deepseek_peak_hour is True:
+            peak = True
+        elif is_deepseek_peak_hour is False:
+            peak = False
+        else:
+            if not apply_peak_multiplier:
+                peak = False
+            elif eff_dt is not None:
+                peak = is_deepseek_peak_hour_utc(eff_dt)
+            elif timestamp is None:
+                peak = is_deepseek_peak_hour_utc(None)
+            else:
+                peak = False
+        if peak:
+            rates = {k: round(v * 2.0, 6) for k, v in rates.items()}
+
+    return rates
+
+
 def estimate_cost_usd(
     model: str,
     input_tokens: int,
     cached_input_tokens: int,
     output_tokens: int,
     thinking_tokens: int = 0,
+    *,
+    timestamp: datetime.datetime | datetime.date | str | None = None,
+    apply_peak_multiplier: bool = False,
 ) -> float:
-    """Estimate USD cost using `MODEL_PRICING_PER_1M_USD` (0.0 for unknown models)."""
-    canon = resolve_model_alias(model)
-    rates = MODEL_PRICING_PER_1M_USD.get(canon)
+    """Estimate USD cost using `get_model_pricing` (0.0 for unknown models)."""
+    rates = get_model_pricing(
+        model,
+        timestamp=timestamp,
+        apply_peak_multiplier=apply_peak_multiplier,
+    )
     if not rates:
         return 0.0
     inp = _safe_int_token(input_tokens)
@@ -213,6 +296,51 @@ def estimate_cost_usd(
         + (out + think) * rates["output"]
     ) / 1_000_000.0
     return round(cost, 8)
+
+
+def build_gemini_batch_request(
+    requests_list: list[dict[str, Any]],
+    *,
+    model: str = "gemini-4-hydrogen",
+    display_name: str = "qc_ai_batch",
+) -> dict[str, Any]:
+    """Build a Gemini Batch API payload descriptor (50% cost reduction for large async batches)."""
+    canon_model = resolve_model_alias(model)
+    formatted_requests: list[dict[str, Any]] = []
+    for idx, req in enumerate(requests_list or []):
+        if not isinstance(req, dict):
+            continue
+        custom_id = str(req.get("custom_id") or f"req_{idx}")
+        contents = req.get("contents")
+        if contents is None:
+            user_txt = str(req.get("user_content") or "")
+            contents = [{"role": "user", "parts": [{"text": user_txt}]}]
+        item: dict[str, Any] = {
+            "key": custom_id,
+            "request": {
+                "contents": contents,
+            },
+        }
+        sys_inst = str(req.get("system_instruction") or "").strip()
+        if sys_inst:
+            item["request"]["system_instruction"] = {"parts": [{"text": sys_inst}]}
+        gen_cfg: dict[str, Any] = {}
+        if req.get("temperature") is not None:
+            gen_cfg["temperature"] = req["temperature"]
+        if req.get("response_mime_type"):
+            gen_cfg["response_mime_type"] = req["response_mime_type"]
+        if req.get("response_schema") is not None:
+            gen_cfg["response_schema"] = req["response_schema"]
+        if gen_cfg:
+            item["request"]["generation_config"] = gen_cfg
+        formatted_requests.append(item)
+
+    return {
+        "model": f"models/{canon_model}" if not canon_model.startswith("models/") else canon_model,
+        "display_name": str(display_name or "qc_ai_batch"),
+        "requests": formatted_requests,
+        "discount_factor": 0.5,
+    }
 
 
 def get_session_token_stats() -> dict[str, Any]:

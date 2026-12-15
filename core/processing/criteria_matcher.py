@@ -20,6 +20,18 @@ ALIASES_EXACT: dict[str, str] = {
     "định tính d": "dinh_tinh_d",
     "định tính e": "dinh_tinh_e",
     "định tính f": "dinh_tinh_f",
+    "identification a": "dinh_tinh_a",
+    "identification b": "dinh_tinh_b",
+    "identification c": "dinh_tinh_c",
+    "identification d": "dinh_tinh_d",
+    "identification e": "dinh_tinh_e",
+    "identification f": "dinh_tinh_f",
+    "identification test a": "dinh_tinh_a",
+    "identification test b": "dinh_tinh_b",
+    "identification test c": "dinh_tinh_c",
+    "identification test d": "dinh_tinh_d",
+    "identification test e": "dinh_tinh_e",
+    "identification test f": "dinh_tinh_f",
     "cảm quan": "cam_quan",
     "appearance": "cam_quan",
     "description": "cam_quan",
@@ -45,6 +57,13 @@ ALIASES_EXACT: dict[str, str] = {
     "giới hạn acid-kiềm": "acid_kiem",
     "acid hoặc kiềm": "acid_kiem",
     "acid-kiềm": "acid_kiem",
+    "độ kiềm": "acid_kiem",
+    "tính kiềm": "acid_kiem",
+    "độ acid": "acid_kiem",
+    "tính acid": "acid_kiem",
+    "tính acid và base": "acid_kiem",
+    "alkalinity": "acid_kiem",
+    "acidity": "acid_kiem",
     "acidity or alkalinity": "acid_kiem",
     "acidity/alkalinity": "acid_kiem",
     "kim loại nặng": "kim_loai_nang",
@@ -149,6 +168,8 @@ ALIASES_EXACT: dict[str, str] = {
     "chất không xà phòng hóa": "chat_khong_xa_phong_hoa",
     "unsaponifiable matter": "chat_khong_xa_phong_hoa",
     "chất không tan trong nước": "chat_khong_tan_trong_nuoc",
+    "water insoluble matter": "chat_khong_tan_trong_nuoc",
+    "water-insoluble matter": "chat_khong_tan_trong_nuoc",
     "insoluble matter": "chat_khong_tan_trong_nuoc",
     "chất có thể chiết bằng ether": "chat_co_the_chiet_bang_ether",
     "ether extractable matter": "chat_co_the_chiet_bang_ether",
@@ -161,6 +182,44 @@ ALIASES_EXACT: dict[str, str] = {
     "nhiễm khuẩn": "gioi_han_nhiem_khuan",
     "microbial limit": "gioi_han_nhiem_khuan",
     "microbiological examination": "gioi_han_nhiem_khuan",
+    "giới hạn chì": "kim_loai_chi",
+    "chì": "kim_loai_chi",
+    "lead": "kim_loai_chi",
+    "elemental lead": "kim_loai_chi",
+    "giới hạn cadmi": "kim_loai_cadmi",
+    "cadmium": "kim_loai_cadmi",
+    "giới hạn thủy ngân": "kim_loai_thuy_ngan",
+    "mercury": "kim_loai_thuy_ngan",
+    "giới hạn cobalt": "kim_loai_cobalt",
+    "cobalt": "kim_loai_cobalt",
+    "giới hạn nickel": "kim_loai_nickel",
+    "nickel": "kim_loai_nickel",
+    "giới hạn vanadi": "kim_loai_vanadi",
+    "vanadium": "kim_loai_vanadi",
+    "giới hạn đồng": "kim_loai_dong",
+    "copper": "kim_loai_dong",
+    "dung môi tồn dư": "dung_moi_ton_du",
+    "tồn dư dung môi": "dung_moi_ton_du",
+    "residual solvents": "dung_moi_ton_du",
+    "organic volatile impurities": "dung_moi_ton_du",
+    "nội độc tố vi khuẩn": "noi_doc_to_vi_khuan",
+    "bacterial endotoxins": "noi_doc_to_vi_khuan",
+    "endotoxins": "noi_doc_to_vi_khuan",
+    "độ vô khuẩn": "do_vo_khuan",
+    "sterility": "do_vo_khuan",
+    "độ dẫn điện": "do_dan_dien",
+    "conductivity": "do_dan_dien",
+    "nhiệt độ nóng chảy": "nhiet_do_nong_chay",
+    "melting point": "nhiet_do_nong_chay",
+    "melting range": "nhiet_do_nong_chay",
+    "chỉ số khúc xạ": "chi_so_khuc_xa",
+    "refractive index": "chi_so_khuc_xa",
+    "độ tinh khiết quang học": "do_tinh_khiet_quang_hoc",
+    "enantiomeric purity": "do_tinh_khiet_quang_hoc",
+    "tạp chất nitrosamine": "tap_chat_nitrosamine",
+    "nitrosamines": "tap_chat_nitrosamine",
+    "kích thước tiểu phân": "kich_thuoc_tieu_phan",
+    "particle size": "kich_thuoc_tieu_phan",
 }
 
 _SEARCH_SYNONYMS: dict[str, str] = {
@@ -188,6 +247,10 @@ _SEARCH_SYNONYMS: dict[str, str] = {
     "iod": "iodide",
     "acidity or alkalinity": "gioi han acid kiem",
     "acid kiem": "gioi han acid kiem",
+    "do kiem": "gioi han acid kiem",
+    "tinh kiem": "gioi han acid kiem",
+    "alkalinity": "gioi han acid kiem",
+    "tinh acid va base": "gioi han acid kiem",
     "iron": "sat",
     "aluminium": "nhom",
     "appearance": "tinh chat",
@@ -262,9 +325,7 @@ def normalize_search_name(s) -> str:
     s_clean = re.sub(r"[^a-z0-9 ]", "", s_clean)
     s_clean = re.sub(r"\s+", " ", s_clean).strip()
 
-    for syn_key, syn_val in sorted(_SEARCH_SYNONYMS.items(), key=lambda x: len(x[0]), reverse=True):
-        if syn_key in s_clean:
-            s_clean = s_clean.replace(syn_key, syn_val)
+    s_clean = _SYNONYM_RE.sub(lambda m: _SEARCH_SYNONYMS[m.group(0)], s_clean)
 
     return s_clean.strip()
 
@@ -365,6 +426,19 @@ def fuzzy_match(name1: str, name2: str) -> bool:
     return fuzzy_match_single(name1, name2)
 
 
+_SALT_ESTER_ACID_RE = re.compile(
+    r"\b(?:[a-z]{4,}(?:ate|oate|ide|ite)|hydrochloride|hcl|clorid|sulfat|bromid|iodid|"
+    r"phosphat|nitrat|carbonat|hydroxyd|sorbat|benzoat|citrat|lactat|acetat|stearat|"
+    r"aspartat|acid|ester|muoi|salt|hoat\s+chat)\b"
+)
+
+_SYNONYM_RE = re.compile(
+    r"(?<!\w)(?:"
+    + "|".join(re.escape(k) for k in sorted(_SEARCH_SYNONYMS.keys(), key=len, reverse=True))
+    + r")(?!\w)"
+)
+
+
 class CriteriaMatcher:
     """
     Unified matcher consolidating all 4 criteria matchers:
@@ -396,10 +470,36 @@ class CriteriaMatcher:
 
     @staticmethod
     def _is_ion_content_name(norm_search: str) -> bool:
+        has_assay_kw = any(
+            _contains_whole_phrase(norm_search, k)
+            for k in ("ham luong", "dinh luong", "content of", "assay", "content")
+        )
+        has_ion = any(_contains_whole_phrase(norm_search, ion) for ion in _ION_KEYWORDS)
+        has_salt_or_compound = bool(_SALT_ESTER_ACID_RE.search(norm_search)) or ("hoat chat" in norm_search)
+        return has_assay_kw and has_ion and not has_salt_or_compound
+
+    @staticmethod
+    def _is_salt_main_assay(norm_search: str, is_ion_content: bool) -> bool:
+        if is_ion_content:
+            return False
+        _PURE_ANION_WORDS = {
+            "clorid", "clorua", "chloride", "chlorides", "sulfat", "sulfate", "sulfates",
+            "bromid", "bromide", "bromides", "iodid", "iodide", "iodides",
+            "phosphat", "phosphate", "phosphates", "nitrit", "nitrite", "nitrites",
+            "amoni", "ammonium", "ferrocyanide", "ferrocyanides",
+        }
+        norm_words = set(norm_search.split())
+        has_cation = bool(norm_words & {"potassium", "kali", "sodium", "natri", "calcium", "calci", "magnesium", "magnesi", "zinc", "kem"})
+        has_compound_salt = (
+            (has_cation and bool(_SALT_ESTER_ACID_RE.search(norm_search)))
+            or bool(norm_words & {"sorbate", "sorbat", "benzoate", "benzoat", "hydrochloride", "hcl", "aspartate", "aspartat"})
+            or ("hoat chat" in norm_search)
+        )
         return (
-            any(k in norm_search for k in ("ham luong", "dinh luong", "content of"))
-            and any(ion in norm_search for ion in _ION_KEYWORDS)
-            and not ("sorbate" in norm_search or "sorbat" in norm_search or "hoat chat" in norm_search)
+            has_compound_salt
+            and any(_contains_whole_phrase(norm_search, k) for k in ("ham luong", "dinh luong", "content of", "assay"))
+            and not any(w in norm_search for w in ("tap chat", "impurity", "impurities", "related"))
+            and not (not has_cation and bool(norm_words & _PURE_ANION_WORDS))
         )
 
     def match_id(self, name: str, criteria_master: dict | None = None) -> str | None:
@@ -413,8 +513,18 @@ class CriteriaMatcher:
         norm_nfc = _normalize_name(name)
         norm_search = normalize_search_name(name)
 
-        # 0. Preserve ion content separation (never map e.g. "Hàm lượng Kali" to dinh_luong)
+        # 0. Preserve ion content separation vs main-substance salt/ester assay
         is_ion_content = self._is_ion_content_name(norm_search)
+        if self._is_salt_main_assay(norm_search, is_ion_content):
+            return "dinh_luong_hplc" if ("hplc" in norm_search and "dinh_luong_hplc" in master) else "dinh_luong"
+
+        # 0b. Identification A..F before generic identification
+        m_dt_sub = re.search(r"(?:^|\b)(?:dinh tinh|identification(?:\s+test)?)\s+([a-f])\b", norm_search)
+        if m_dt_sub:
+            dt_key = f"dinh_tinh_{m_dt_sub.group(1)}"
+            if dt_key in master:
+                return dt_key
+            return dt_key
 
         # 1. Exact match against eligible master keys or ten_hien_thi (including '/' split)
         for k, v in master.items():
@@ -435,26 +545,41 @@ class CriteriaMatcher:
         if name_clean in ALIASES_EXACT:
             return ALIASES_EXACT[name_clean]
 
-        # 3. Substring / whole-phrase matching (only len > 4 to avoid "ph" matching "phosphate")
+        # 3. Whole-phrase matching (longest alias first; >= 4 chars covers "lead", "iron", "zinc", "odor")
         has_ash_scanned = any(w in norm_nfc.split() or w in norm_search.split() for w in _ASH_WORDS)
-        if len(name_clean) > 4:
-            for alias_name, target_id in ALIASES_EXACT.items():
+        is_insoluble_scanned = any(tok in norm_search for tok in ("insoluble", "khong tan"))
+        if len(name_clean) >= 4:
+            for alias_name, target_id in sorted(ALIASES_EXACT.items(), key=lambda x: len(x[0]), reverse=True):
                 if is_ion_content and target_id in ("dinh_luong", "dinh_luong_hplc"):
                     continue
-                if len(alias_name) > 4 and (alias_name in name_clean or name_clean in alias_name):
-                    has_ash_alias = any(w in alias_name for w in _ASH_WORDS)
+                if is_insoluble_scanned and target_id == "ham_luong_nuoc":
+                    continue
+                if len(alias_name) >= 4 and (
+                    _contains_whole_phrase(name_clean, alias_name)
+                    or _contains_whole_phrase(alias_name, name_clean)
+                ):
+                    has_ash_alias = any(w in alias_name.split() for w in _ASH_WORDS)
                     if has_ash_scanned != has_ash_alias:
                         continue
                     return target_id
 
+            for short_tok, short_id in (("chì", "kim_loai_chi"), ("sắt", "gioi_han_sat")):
+                if _contains_whole_phrase(norm_nfc, short_tok) and short_id in master:
+                    return short_id
+
             for k, v in master.items():
                 if is_ion_content and k in ("dinh_luong", "dinh_luong_hplc"):
+                    continue
+                if is_insoluble_scanned and k == "ham_luong_nuoc":
                     continue
                 ten_hien_thi = v.get("ten_hien_thi", "")
                 ten_clean = ten_hien_thi.lower().strip()
                 norm_master = _normalize_name(ten_hien_thi)
-                if len(ten_clean) > 4 and (ten_clean in name_clean or name_clean in ten_clean):
-                    has_ash_master = any(w in norm_master for w in _ASH_WORDS)
+                if len(ten_clean) >= 4 and (
+                    _contains_whole_phrase(name_clean, ten_clean)
+                    or _contains_whole_phrase(ten_clean, name_clean)
+                ):
+                    has_ash_master = any(w in norm_master.split() for w in _ASH_WORDS)
                     if has_ash_scanned != has_ash_master:
                         continue
                     return k
@@ -466,8 +591,10 @@ class CriteriaMatcher:
             for alias_name, target_id in ALIASES_EXACT.items():
                 if is_ion_content and target_id in ("dinh_luong", "dinh_luong_hplc"):
                     continue
+                if is_insoluble_scanned and target_id == "ham_luong_nuoc":
+                    continue
                 if len(alias_name) > 6:
-                    has_ash_alias = any(w in alias_name for w in _ASH_WORDS)
+                    has_ash_alias = any(w in alias_name.split() for w in _ASH_WORDS)
                     if has_ash_scanned != has_ash_alias:
                         continue
                     score = SequenceMatcher(None, name_clean, alias_name).ratio()
@@ -477,9 +604,11 @@ class CriteriaMatcher:
             for k, v in master.items():
                 if is_ion_content and k in ("dinh_luong", "dinh_luong_hplc"):
                     continue
+                if is_insoluble_scanned and k == "ham_luong_nuoc":
+                    continue
                 ten_clean = v.get("ten_hien_thi", "").lower().strip()
                 if len(ten_clean) > 6:
-                    has_ash_master = any(w in ten_clean for w in _ASH_WORDS)
+                    has_ash_master = any(w in ten_clean.split() for w in _ASH_WORDS)
                     if has_ash_scanned != has_ash_master:
                         continue
                     score = SequenceMatcher(None, name_clean, ten_clean).ratio()
@@ -502,6 +631,14 @@ class CriteriaMatcher:
         )
         norm_name = normalize_search_name(name)
 
+        # Ion-content & salt-compound main-assay guards
+        is_ion_content = self._is_ion_content_name(norm_name)
+        if self._is_salt_main_assay(norm_name, is_ion_content):
+            dl_key = "dinh_luong_hplc" if ("hplc" in norm_name and "dinh_luong_hplc" in master) else "dinh_luong"
+            if dl_key in master:
+                return dl_key, master[dl_key].get("ten_hien_thi", "Định lượng")
+            return dl_key, "Định lượng"
+
         # 1. Exact normalized match with ten_hien_thi or key
         for ma_id, config in master.items():
             ten_hien_thi = config.get("ten_hien_thi", "")
@@ -514,17 +651,25 @@ class CriteriaMatcher:
                 return "do_pH", master["do_pH"].get("ten_hien_thi", "Độ pH")
             return "do_pH", "Độ pH"
 
-        if "dinh tinh" in norm_name or "identification" in norm_name:
+        m_dt_sub = re.search(r"(?:^|\b)(?:dinh tinh|identification(?:\s+test)?)\s+([a-f])\b", norm_name)
+        if m_dt_sub:
+            dt_key = f"dinh_tinh_{m_dt_sub.group(1)}"
+            if dt_key in master:
+                return dt_key, master[dt_key].get("ten_hien_thi", f"Định tính {m_dt_sub.group(1).upper()}")
+            return dt_key, f"Định tính {m_dt_sub.group(1).upper()}"
+
+        if _contains_whole_phrase(norm_name, "dinh tinh") or _contains_whole_phrase(norm_name, "identification"):
             return "dinh_tinh", master.get("dinh_tinh", {}).get("ten_hien_thi", "Định tính (Nhóm I, II / Chung)")
 
-        # Ion-content guard: do not collapse "Hàm lượng Kali" into dinh_luong
-        is_ion_content = self._is_ion_content_name(norm_name)
+        is_insoluble_scanned = any(tok in norm_name for tok in ("insoluble", "khong tan"))
 
         # 3. Whole-word / whole-phrase match
         name_words = set(norm_name.split())
         has_ash_scanned = bool(name_words & _ASH_WORDS)
         for ma_id, config in master.items():
             if is_ion_content and ma_id in ("dinh_luong", "dinh_luong_hplc"):
+                continue
+            if is_insoluble_scanned and ma_id == "ham_luong_nuoc":
                 continue
             ten_hien_thi = config.get("ten_hien_thi", "")
             norm_master = normalize_search_name(ten_hien_thi)
@@ -537,10 +682,19 @@ class CriteriaMatcher:
                     continue
                 return ma_id, ten_hien_thi
 
-        # 4. Fuzzy match
+        # 4. Alias / match_id fallback (covers English aliases like "Water insoluble matter", "Nitrosamines", etc.)
+        alias_hit = self.match_id(name, criteria_master=master)
+        if alias_hit and alias_hit in master:
+            if not (is_ion_content and alias_hit in ("dinh_luong", "dinh_luong_hplc")):
+                if not (is_insoluble_scanned and alias_hit == "ham_luong_nuoc"):
+                    return alias_hit, master[alias_hit].get("ten_hien_thi", alias_hit)
+
+        # 5. Fuzzy match
         if len(norm_name) > 2:
             for ma_id, config in master.items():
                 if is_ion_content and ma_id in ("dinh_luong", "dinh_luong_hplc"):
+                    continue
+                if is_insoluble_scanned and ma_id == "ham_luong_nuoc":
                     continue
                 ten_hien_thi = config.get("ten_hien_thi", "")
                 if fuzzy_match(name, ten_hien_thi):
@@ -562,6 +716,8 @@ class CriteriaMatcher:
         # 1. Pharma QC Synonym Thesaurus
         if norm_name in ("ph", "do ph", "acidity ph", "ph 2 2 3", "tinh acid ph", "do acid ph", "tinh acid va kiem ph"):
             return "Độ pH / pH"
+        if norm_name in ("gioi han acid kiem", "acid hoac kiem", "do kiem", "tinh kiem", "alkalinity", "acidity", "do acid", "tinh acid", "tinh acid va base"):
+            return "Giới hạn acid - kiềm / Acidity or alkalinity"
         if norm_name in ("mp", "melting point", "melting range", "nhiet do nong chay", "diem chay", "diem nong chay", "khoang nong chay"):
             return "Nhiệt độ nóng chảy / Melting point"
         if norm_name in ("appearance", "description", "mo ta", "cam quan", "tinh chat", "ngoai quan"):
@@ -570,23 +726,29 @@ class CriteriaMatcher:
             return "Độ tan / Solubility"
         if norm_name in ("loss on drying", "mat khoi luong do lam kho", "mat khoi luong do say", "do giam khoi luong do say"):
             return "Mất khối lượng do làm khô / Loss on drying"
-        if norm_name in ("sulfated ash", "residue on ignition", "tro sulfat", "can nung", "tro sunfat"):
+        if norm_name in ("sulfated ash", "sulphated ash", "tro sulfat", "tro sunfat"):
             return "Tro sulfat / Sulfated ash"
-        if norm_name in ("related substances", "impurities", "organic volatile impurities", "tap chat lien quan", "tap chat", "tap chat huu co"):
+        if norm_name in ("residue on ignition", "can sau nung", "can nung"):
+            return "Cắn sau nung / Residue on ignition"
+        if norm_name in ("related substances", "impurities", "tap chat lien quan", "tap chat", "tap chat huu co"):
             return "Tạp chất liên quan / Related substances"
-        if norm_name in ("residual solvents", "dung moi ton du", "dung moi"):
+        if norm_name in ("residual solvents", "organic volatile impurities", "dung moi ton du", "ton du dung moi", "dung moi"):
             return "Dung môi tồn dư / Residual solvents"
-        if norm_name in ("microbial limits", "microbiological purity", "gioi han nhiem khuan", "gioi han vi sinh", "do nhiem khuan"):
+        if norm_name in ("microbial limits", "microbiological purity", "gioi han nhiem khuan", "gioi han vi sinh", "do nhiem khuan", "gioi han nhiem khuan vi sinh"):
             return "Giới hạn nhiễm khuẩn / Microbial limits"
 
         # 2. Ion / trace element content stays independent
         if self._is_ion_content_name(norm_name):
             return name
 
-        # 3. Main Assay
-        if norm_name in ("dinh luong", "assay") or (
-            any(a in norm_name for a in ("dinh luong", "assay", "content of"))
-            and any(s in norm_name for s in ("sorbat", "sorbate", "hoat chat", "potassium sorbate"))
+        # 3. Main Assay (general salt/ester/acid compound assay guard, excluding impurity/ion assays)
+        is_impurity_assay = any(w in norm_name for w in ("tap chat", "impurity", "impurities", "related"))
+        if not is_impurity_assay and (
+            norm_name in ("dinh luong", "assay")
+            or (
+                any(_contains_whole_phrase(norm_name, a) for a in ("dinh luong", "assay", "content of"))
+                and (_SALT_ESTER_ACID_RE.search(norm_name) or "hoat chat" in norm_name)
+            )
         ):
             if "hplc" not in norm_name and "quang pho" not in norm_name:
                 if "dinh_luong" in master:
@@ -607,9 +769,12 @@ class CriteriaMatcher:
         has_ash_scanned = any(w in norm_name.split() for w in _ASH_WORDS)
         words_scanned = set(norm_name.split())
         subs_scanned = words_scanned & _SUBSTANCE_TOKENS
+        is_insoluble_scanned = any(tok in norm_name for tok in ("insoluble", "khong tan"))
 
         if len(words_scanned) >= 2:
             for ma_id, config in master.items():
+                if is_insoluble_scanned and ma_id == "ham_luong_nuoc":
+                    continue
                 ten_hien_thi = config.get("ten_hien_thi", "")
                 norm_master = normalize_search_name(ten_hien_thi)
                 words_master = set(norm_master.split())
@@ -635,6 +800,8 @@ class CriteriaMatcher:
         # 6. Fuzzy matching
         if len(words_scanned) >= 2:
             for ma_id, config in master.items():
+                if is_insoluble_scanned and ma_id == "ham_luong_nuoc":
+                    continue
                 ten_hien_thi = config.get("ten_hien_thi", "")
                 if fuzzy_match(name, ten_hien_thi):
                     return ten_hien_thi

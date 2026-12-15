@@ -30,6 +30,10 @@ from core.model_routing import (
     reset_routing_config,
     save_routing_config,
 )
+from core.processing.extraction_cache import (
+    clear_extraction_cache,
+    get_extraction_cache_stats,
+)
 from core.storage import BASE_DIR, resolve_repo_path
 from core.token_tracker import (
     export_usage_csv,
@@ -77,6 +81,17 @@ def _resolve_ui_usage_path() -> str | None:
     cur_tok = os.path.normcase(os.path.abspath(os.fspath(token_tracker.TOKEN_USAGE_FILE)))
     if cur_api != default_api and cur_tok == default_tok:
         return str(Path(os.path.abspath(os.fspath(key_manager.API_KEY_FILE))).with_name("token_usage.json"))
+    return None
+
+
+def _resolve_ui_extraction_cache_path() -> str | None:
+    """Keep tests patching key_manager.API_KEY_FILE isolated from workstation extraction_cache.db."""
+    if os.environ.get("QC_AI_EXTRACTION_CACHE_DB", "").strip():
+        return None
+    default_api = os.path.normcase(resolve_repo_path("api_key.json", BASE_DIR))
+    cur_api = os.path.normcase(os.path.abspath(os.fspath(key_manager.API_KEY_FILE)))
+    if cur_api != default_api:
+        return str(Path(os.path.abspath(os.fspath(key_manager.API_KEY_FILE))).with_name("extraction_cache.db"))
     return None
 
 
@@ -243,8 +258,23 @@ def _clear_routing_draft_state() -> None:
     st.session_state.pop("_routing_draft", None)
     prefixes = ("rt_prim_p_", "rt_prim_m_", "rt_tl_", "rt_temp_", "rt_maxtok_", "rt_fb_add_p_", "rt_fb_add_m_")
     for k in list(st.session_state.keys()):
-        if k.startswith(prefixes) or k in ("rt_enable_auto_fallback", "rt_allow_cross_provider", "rt_global_fb_order"):
+        if k.startswith(prefixes) or k in (
+            "rt_enable_auto_fallback",
+            "rt_allow_cross_provider",
+            "rt_enable_auto_smart_routing",
+            "rt_optimize_bilingual_via_tier3",
+            "rt_global_fb_order",
+        ):
             st.session_state.pop(k, None)
+
+
+def _persist_routing_flag_callback(flag_key: str, widget_key: str, routing_path: str | None) -> None:
+    new_val = bool(st.session_state.get(widget_key, True))
+    cfg = load_routing_config(config_path=routing_path)
+    cfg[flag_key] = new_val
+    save_routing_config(cfg, config_path=routing_path)
+    if isinstance(st.session_state.get("_routing_draft"), dict):
+        st.session_state["_routing_draft"][flag_key] = new_val
 
 
 def _render_routing_tab(model_config: dict, key_data: dict) -> None:
@@ -312,6 +342,28 @@ def _render_routing_tab(model_config: dict, key_data: dict) -> None:
                 help="Khi bật, nếu toàn bộ mô hình của nhà cung cấp chính lỗi, hệ thống sẽ thử tiếp nhà cung cấp có API Key đang bật.",
             )
             draft["allow_cross_provider_fallback"] = cross_fb
+
+        c_g3, c_g4 = st.columns(2)
+        with c_g3:
+            smart_rt = st.checkbox(
+                "🧠 Tự động Smart Routing (hạ tầng nhanh cho tá dược đơn giản)",
+                value=bool(draft.get("enable_auto_smart_routing", True)),
+                key="rt_enable_auto_smart_routing",
+                on_change=_persist_routing_flag_callback,
+                args=("enable_auto_smart_routing", "rt_enable_auto_smart_routing", routing_path),
+                help="Tự động dùng tầng Nhanh (Fast) cho nguyên liệu đơn giản (Score <= 2); giữ nguyên tầng chuẩn cho chuyên luận có tu chính USP hoặc HPLC phức tạp.",
+            )
+            draft["enable_auto_smart_routing"] = smart_rt
+        with c_g4:
+            opt_bi = st.checkbox(
+                "🌐 Tối ưu dịch song ngữ qua Tier 3 (tiết kiệm token Tier 2)",
+                value=bool(draft.get("optimize_bilingual_via_tier3", True)),
+                key="rt_optimize_bilingual_via_tier3",
+                on_change=_persist_routing_flag_callback,
+                args=("optimize_bilingual_via_tier3", "rt_optimize_bilingual_via_tier3", routing_path),
+                help="Sinh SOP tiếng Việt trên Tier 2 trước rồi dịch song ngữ hàng loạt 1 lượt qua Tier 3 khi Tier 2 có đơn giá đầu ra cao.",
+            )
+            draft["optimize_bilingual_via_tier3"] = opt_bi
 
         cur_order = [p for p in (draft.get("global_fallback_order") or providers_list) if p in providers_list]
         for p in providers_list:
@@ -501,6 +553,28 @@ def _render_routing_tab(model_config: dict, key_data: dict) -> None:
             reset_routing_config(config_path=routing_path)
             _clear_routing_draft_state()
             st.session_state["_routing_flash_notice"] = "↩️ Đã khôi phục cấu hình mặc định (Cân bằng)!"
+            st.rerun()
+
+    st.markdown("")
+    cache_db_path = _resolve_ui_extraction_cache_path()
+    cache_stats = get_extraction_cache_stats(db_path=cache_db_path)
+    with st.expander("🗄️ Bộ nhớ đệm bóc tách bền vững (Extraction Cache — 0 token)", expanded=False):
+        entries_cnt = int(cache_stats.get("entries", 0) or 0)
+        size_kb = float(cache_stats.get("size_bytes", 0) or 0) / 1024.0
+        by_kind = cache_stats.get("by_kind") or {}
+        kind_str = ", ".join(f"{k}: {v}" for k, v in sorted(by_kind.items())) if by_kind else "Chưa có dữ liệu"
+        st.caption(
+            f"Trạng thái: **{'Đang hoạt động' if cache_stats.get('exists') else 'Chưa khởi tạo'}** · "
+            f"Số mục đã lưu: **{entries_cnt:,}** · Dung lượng: **{size_kb:.1f} KB** · "
+            f"Phân loại: `{kind_str}`"
+        )
+        if st.button(
+            "🗑️ Xóa bộ nhớ đệm bóc tách",
+            key="btn_clear_extraction_cache",
+            disabled=(entries_cnt == 0 and not cache_stats.get("exists")),
+        ):
+            removed = clear_extraction_cache(db_path=cache_db_path)
+            st.session_state["_routing_flash_notice"] = f"🗑️ Đã xóa {removed} mục khỏi bộ nhớ đệm bóc tách!"
             st.rerun()
 
 

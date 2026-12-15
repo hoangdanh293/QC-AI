@@ -2,9 +2,10 @@ import streamlit as st
 import json
 import os
 from core.custom_components import _drag_drop_reorder
-from core.doc_processor import invalidate_instruction_cache
+from core.doc_processor import invalidate_instruction_cache, safe_json_loads
 from core.key_manager import get_active_providers
 from core.model_routing import resolve_task_execution
+from core.processing.schemas import METHOD_TAGS_SUGGEST_SCHEMA
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
 METHOD_FILE = resolve_repo_path("method_library.json")
@@ -135,14 +136,15 @@ def render_thu_vien():
                         if edit_name.strip():
                             with st.spinner("AI đang gợi ý thuộc tính..."):
                                 from core.ai_handler import call_ai_engine
-                                prompt = f"Hãy gợi ý danh sách các mã thuộc tính (Tag) và mô tả nhiệm vụ trích xuất tương ứng cho phương pháp '{edit_name.strip()}' (ID '{editing_id}'). Các mã thuộc tính bắt buộc phải chọn trong các từ khóa sau: {', '.join(criteria_keys)}.\nTrả về dạng JSON array của các object có 2 trường: ma_thuoc_tinh, mo_ta."
+                                prompt = f"Hãy gợi ý danh sách các mã thuộc tính (Tag) và mô tả nhiệm vụ trích xuất tương ứng cho phương pháp '{edit_name.strip()}' (ID '{editing_id}'). Các mã thuộc tính bắt buộc phải chọn trong các từ khóa sau: {', '.join(criteria_keys)}.\nTrả về JSON object {{\"items\": [{{\"ma_thuoc_tinh\": \"...\", \"mo_ta\": \"...\"}}]}}."
                                 exec_fast = resolve_task_execution("fast", active_providers=get_active_providers())
                                 suggestion = call_ai_engine(
-                                    "Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT JSON array.",
+                                    "Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT JSON object theo schema items.",
                                     prompt,
                                     exec_fast["provider"],
                                     exec_fast["model"],
                                     is_json=True,
+                                    response_schema=METHOD_TAGS_SUGGEST_SCHEMA,
                                     fallback_models=exec_fast.get("fallback_models"),
                                     task_tier="fast",
                                     thinking_level=exec_fast.get("thinking_level"),
@@ -150,12 +152,18 @@ def render_thu_vien():
                                     temperature=exec_fast.get("temperature", 0.0),
                                     task_label="Gợi ý phương pháp",
                                 )
-                                try:
-                                    import json
-                                    tags_json = json.loads(suggestion)
-                                    if isinstance(tags_json, list):
-                                        st.session_state[f"edit_tags_val_{editing_id}"] = [t for t in tags_json if t.get("ma_thuoc_tinh") in criteria_keys]
-                                except Exception:
+                                parsed_tags = safe_json_loads(suggestion, expected_type="dict")
+                                tags_json = (
+                                    parsed_tags.get("items")
+                                    if isinstance(parsed_tags, dict) and isinstance(parsed_tags.get("items"), list)
+                                    else (parsed_tags if isinstance(parsed_tags, list) else None)
+                                )
+                                if isinstance(tags_json, list):
+                                    st.session_state[f"edit_tags_val_{editing_id}"] = [
+                                        t for t in tags_json
+                                        if isinstance(t, dict) and t.get("ma_thuoc_tinh") in criteria_keys
+                                    ]
+                                else:
                                     st.error("❌ Lỗi phân tích cú pháp JSON từ AI.")
                                 st.rerun()
                         else:
@@ -331,14 +339,15 @@ def render_thu_vien():
                     if ten_moi.strip():
                         with st.spinner("AI đang gợi ý thuộc tính..."):
                             from core.ai_handler import call_ai_engine
-                            prompt = f"Hãy gợi ý danh sách các mã thuộc tính (Tag) và mô tả nhiệm vụ trích xuất tương ứng cho phương pháp '{ten_moi.strip()}' (ID '{ma_moi}'). Các mã thuộc tính bắt buộc phải chọn trong các từ khóa sau: {', '.join(criteria_keys)}.\nTrả về dạng JSON array của các object có 2 trường: ma_thuoc_tinh, mo_ta."
+                            prompt = f"Hãy gợi ý danh sách các mã thuộc tính (Tag) và mô tả nhiệm vụ trích xuất tương ứng cho phương pháp '{ten_moi.strip()}' (ID '{ma_moi}'). Các mã thuộc tính bắt buộc phải chọn trong các từ khóa sau: {', '.join(criteria_keys)}.\nTrả về JSON object {{\"items\": [{{\"ma_thuoc_tinh\": \"...\", \"mo_ta\": \"...\"}}]}}."
                             exec_fast = resolve_task_execution("fast", active_providers=get_active_providers())
                             suggestion = call_ai_engine(
-                                "Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT JSON array.",
+                                "Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT JSON object theo schema items.",
                                 prompt,
                                 exec_fast["provider"],
                                 exec_fast["model"],
                                 is_json=True,
+                                response_schema=METHOD_TAGS_SUGGEST_SCHEMA,
                                 fallback_models=exec_fast.get("fallback_models"),
                                 task_tier="fast",
                                 thinking_level=exec_fast.get("thinking_level"),
@@ -346,12 +355,18 @@ def render_thu_vien():
                                 temperature=exec_fast.get("temperature", 0.0),
                                 task_label="Gợi ý phương pháp",
                             )
-                            try:
-                                import json
-                                tags_json = json.loads(suggestion)
-                                if isinstance(tags_json, list):
-                                    st.session_state.add_tags_val = [t for t in tags_json if t.get("ma_thuoc_tinh") in criteria_keys]
-                            except Exception:
+                            parsed_tags = safe_json_loads(suggestion, expected_type="dict")
+                            tags_json = (
+                                parsed_tags.get("items")
+                                if isinstance(parsed_tags, dict) and isinstance(parsed_tags.get("items"), list)
+                                else (parsed_tags if isinstance(parsed_tags, list) else None)
+                            )
+                            if isinstance(tags_json, list):
+                                st.session_state.add_tags_val = [
+                                    t for t in tags_json
+                                    if isinstance(t, dict) and t.get("ma_thuoc_tinh") in criteria_keys
+                                ]
+                            else:
                                 st.error("❌ Lỗi phân tích cú pháp JSON từ AI.")
                             st.rerun()
                     else:

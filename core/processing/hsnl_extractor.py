@@ -5,14 +5,25 @@ metadata scan, deep per-source/parallel extraction, and bilingual slash cleanup.
 """
 
 import ast
+import base64
 import concurrent.futures
 import json
 import logging
 import re
 
+from core import ai_handler
 from core.processing._ai_bridge import call_ai_engine_compat, clean_translation_prefix_compat
+from core.processing.criteria_matcher import match_criteria_id_by_name, normalize_search_name
+from core.processing.extraction_cache import (
+    get_cached_extraction,
+    make_scan_cache_key,
+    make_sop_cache_key,
+    set_cached_extraction,
+)
 from core.processing.file_ingestion import prepare_file_for_ai
+from core.processing.general_chapters_kb import format_general_chapters_context
 from core.processing.json_repair import safe_json_loads
+from core.processing.pharmacopoeia_parser import parse_pharmacopoeia_text, slice_monograph_for_batch
 from core.processing.prompt_builders import (
     build_deep_extract_prompt,
     build_extract_from_source_prompt,
@@ -20,14 +31,300 @@ from core.processing.prompt_builders import (
     build_extract_other_criteria_prompt,
     build_phase_1_scan_metadata_prompt,
 )
+from core.processing.schemas import (
+    HSNL_OTHER_CRITERIA_SCHEMA,
+    HSNL_SCAN_METADATA_SCHEMA,
+    build_hsnl_deep_extract_schema,
+    build_hsnl_extract_from_source_schema,
+)
 from core.processing.style_cache import (
-    get_dynamic_method_instructions,
     get_personal_style_instructions,
     get_relevant_method_instructions,
     get_relevant_style_examples,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _prepare_files_compat(uploaded_files, pdf_mode: str | None = "auto_layout") -> list[dict]:
+    if not uploaded_files:
+        return []
+    if pdf_mode is None:
+        return prepare_file_for_ai(uploaded_files)
+    try:
+        return prepare_file_for_ai(uploaded_files, pdf_mode=pdf_mode)
+    except TypeError:
+        return prepare_file_for_ai(uploaded_files)
+
+
+def _preprocess_pharma_payloads(
+    files_data: list[dict] | None,
+    *,
+    source_label: str = "Dược điển",
+    monograph_name: str | None = None,
+    criteria_names: list[str] | None = None,
+) -> tuple[list[dict], str]:
+    """
+    Strip 'Delete the following:' & auxiliary boilerplate from text/plain pharmacopoeia payloads
+    via `pharmacopoeia_parser`, and build compact General Chapters KB context.
+    """
+    if not files_data:
+        return [], ""
+    is_pharma = any(
+        kw in str(source_label or "")
+        for kw in ("Dược điển", "Pharmacopoeia", "USP", "BP", "EP", "JP", "CP", "DĐVN", "Tiêu chuẩn", "TCCS")
+    )
+    if not is_pharma:
+        return list(files_data), ""
+
+    out_files: list[dict] = []
+    kb_blocks: list[str] = []
+    for item in files_data:
+        if not isinstance(item, dict):
+            out_files.append(item)
+            continue
+        if str(item.get("mime_type", "")).lower().startswith("text/") and item.get("data"):
+            try:
+                raw_txt = base64.b64decode(item["data"]).decode("utf-8", errors="replace")
+                if len(raw_txt.strip()) >= 80:
+                    sl = parse_pharmacopoeia_text(raw_txt, target_monograph=monograph_name)
+                    clean_txt = (
+                        slice_monograph_for_batch(sl, criteria_names or [])
+                        if (criteria_names and len(sl.clean_text) > 25000)
+                        else sl.clean_text
+                    )
+                    if clean_txt:
+                        new_item = dict(item)
+                        new_item["data"] = base64.b64encode(clean_txt.encode("utf-8")).decode("utf-8")
+                        out_files.append(new_item)
+                        refs_src = sl.general_chapters or clean_txt
+                        kb_txt = format_general_chapters_context(
+                            refs_src,
+                            tests_section_text=sl.sections.get("TESTS", ""),
+                            bilingual=True,
+                        )
+                        if kb_txt:
+                            kb_blocks.append(kb_txt)
+                        continue
+            except Exception as exc:
+                logger.debug("HSNL pharmacopoeia preprocessing skipped (%s): %s", item.get("file_name"), exc)
+        out_files.append(item)
+
+    return out_files, "\n".join(kb_blocks)
+
+
+def _files_data_raw_bytes(files_data: list[dict] | None) -> list[bytes]:
+    raw_list: list[bytes] = []
+    for item in files_data or []:
+        if not isinstance(item, dict):
+            continue
+        b64_val = item.get("data", "")
+        if not b64_val:
+            continue
+        try:
+            raw_list.append(base64.b64decode(b64_val))
+        except Exception:
+            raw_list.append(str(b64_val).encode("utf-8", errors="ignore"))
+    return raw_list
+
+
+def _dedupe_dictionary_rules(
+    dictionary_rules: str,
+    criteria_subset: dict,
+    criteria_master: dict,
+) -> str:
+    """Drop criteria_master dictionary lines already injected via training_instructions."""
+    raw = str(dictionary_rules or "").strip()
+    if not raw or not criteria_master:
+        return raw
+
+    covered_terms: set[str] = set()
+    for k, c_info in criteria_master.items():
+        if not isinstance(c_info, dict):
+            continue
+        # get_relevant_method_instructions already emits _format_definition_block (with tu_dien_dich)
+        # for every requested criterion and every global concept (cap_do_phan_muc != 2).
+        try:
+            cap = int(c_info.get("cap_do_phan_muc", 2))
+        except (TypeError, ValueError):
+            cap = 2
+        if k in criteria_subset or cap != 2:
+            td = str(c_info.get("tu_dien_dich", "")).strip()
+            if td:
+                covered_terms.add(td.lower())
+
+    kept_lines: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        norm_line = stripped.lstrip("-•* ").strip().lower()
+        if norm_line in covered_terms:
+            continue
+        if any(term and term in norm_line for term in covered_terms):
+            continue
+        kept_lines.append(line)
+    return "\n".join(kept_lines).strip()
+
+
+def _extract_text_from_files_data(files_data: list[dict] | None) -> str:
+    """Best-effort text extraction from text/plain and digital PDF payloads."""
+    chunks: list[str] = []
+    for item in files_data or []:
+        if not isinstance(item, dict):
+            continue
+        mime = str(item.get("mime_type", "")).lower()
+        b64_val = item.get("data", "")
+        if not b64_val:
+            continue
+        try:
+            raw = base64.b64decode(b64_val)
+        except Exception:
+            continue
+        if mime.startswith("text/"):
+            chunks.append(raw.decode("utf-8", errors="replace"))
+        elif mime == "application/pdf" and len(raw) >= 64:
+            try:
+                import fitz
+                doc = fitz.open(stream=raw, filetype="pdf")
+                try:
+                    txt = "\n".join((p.get_text("text") or "") for p in doc).strip()
+                    if len(txt) >= 40:
+                        chunks.append(txt)
+                finally:
+                    doc.close()
+            except Exception:
+                pass
+    return "\n".join(chunks).strip()
+
+
+_DINH_TINH_SUBKEYS = (
+    "dinh_tinh_a", "dinh_tinh_b", "dinh_tinh_c",
+    "dinh_tinh_d", "dinh_tinh_e", "dinh_tinh_f",
+)
+_COA_PROCEDURE_RE = re.compile(
+    r"\b("
+    r"chromatographic|mobile\s+phase|flow\s+rate|injection\s+volume|wavelength|"
+    r"column|buffer\s+solution|standard\s+solution|assay\s+preparation|"
+    r"test\s+solution|dissolve\s+about|weigh\s+accurately|titrate\s+with|"
+    r"system\s+suitability|absorbance|cách\s+tiến\s+hành|pha\s+động|"
+    r"tốc\s+độ\s+dòng|dung\s+dịch\s+chuẩn|dung\s+dịch\s+thử|cân\s+chính\s+xác"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _prune_unused_dinh_tinh_keys(
+    criteria_config: dict,
+    source_files_dict: dict,
+    extra_files_data: list | None = None,
+) -> dict:
+    """Avoid expanding `dinh_tinh` into 7 keys unless source docs contain sub-tests A..F."""
+    if "dinh_tinh" not in criteria_config:
+        return criteria_config
+    present_subs = [k for k in _DINH_TINH_SUBKEYS if k in criteria_config]
+    if not present_subs:
+        return criteria_config
+
+    non_coa_files: list[dict] = []
+    for lbl, flist in (source_files_dict or {}).items():
+        if str(lbl or "").strip().upper() != "COA" and flist:
+            non_coa_files.extend(flist)
+    if extra_files_data:
+        non_coa_files.extend(extra_files_data)
+    if not non_coa_files:
+        for flist in (source_files_dict or {}).values():
+            if flist:
+                non_coa_files.extend(flist)
+
+    full_text = _extract_text_from_files_data(non_coa_files)
+    if len(full_text) < 80:
+        return criteria_config
+
+    detected_letters: set[str] = set()
+    for m in re.finditer(
+        r"(?:^|\n|\b(?:identification|định\s*tính|phép\s*thử|test)\s+)([a-f])(?:[\.\:\)\s]|$)",
+        full_text,
+        re.IGNORECASE,
+    ):
+        detected_letters.add(m.group(1).lower())
+    # Also detect `A.` / `B.` / `C.` inside Identification section
+    ident_match = re.search(
+        r"\b(?:IDENTIFICATION|ĐỊNH\s*TÍNH)\b([\s\S]{0,4000}?)(?:\n\s*(?:TESTS|IMPURITIES|ASSAY|SPECIFIC\s+TESTS|PHÉP\s+THỬ)\b|$)",
+        full_text,
+        re.IGNORECASE,
+    )
+    if ident_match:
+        for lm in re.finditer(r"(?:^|\n|\s)([A-F])[\.\:\)]\s+", ident_match.group(1)):
+            detected_letters.add(lm.group(1).lower())
+
+    pruned: dict = {}
+    for k, v in criteria_config.items():
+        if k in _DINH_TINH_SUBKEYS:
+            letter = k.rsplit("_", 1)[-1].lower()
+            if letter not in detected_letters:
+                continue
+        pruned[k] = v
+    return pruned
+
+
+def _coa_has_procedure_text(files_data: list[dict] | None) -> bool | None:
+    """Return False if readable COA text contains no procedure instructions, True if it does, None if unreadable."""
+    coa_text = _extract_text_from_files_data(files_data)
+    if len(coa_text) < 40:
+        return None
+    return bool(_COA_PROCEDURE_RE.search(coa_text))
+
+
+def _build_coa_direct_results(
+    criteria_config: dict,
+    coa_files_data: list[dict] | None,
+    scanned_coa_criteria: list[dict] | None = None,
+) -> dict[str, dict[str, str]]:
+    """Populate COA limit fields directly at 0 AI tokens when COA has no procedures."""
+    direct: dict[str, dict[str, str]] = {}
+    scanned_rows = [r for r in (scanned_coa_criteria or []) if isinstance(r, dict)]
+    try:
+        _, criteria_master, _ = get_relevant_method_instructions(
+            target_criteria_ids=list(criteria_config.keys())
+        )
+    except Exception:
+        criteria_master = {}
+
+    for k, cfg_val in criteria_config.items():
+        matched_row = None
+        k_norm = normalize_search_name(k.replace("_", " "))
+        ten_norm = (
+            normalize_search_name(cfg_val.get("ten", ""))
+            if isinstance(cfg_val, dict)
+            else ""
+        )
+        for row in scanned_rows:
+            r_name = str(row.get("ten_chi_tieu") or "").strip()
+            if not r_name:
+                continue
+            r_norm = normalize_search_name(r_name)
+            matched_id = match_criteria_id_by_name(r_name, criteria_master) if criteria_master else None
+            if (
+                matched_id == k
+                or (k_norm and k_norm in r_norm)
+                or (ten_norm and ten_norm in r_norm)
+                or (k == "dinh_luong" and ("assay" in r_norm or "dinh luong" in r_norm))
+                or (k in ("tinh_chat", "cam_quan") and any(tok in r_norm for tok in ("appearance", "description", "characters", "tinh chat", "cam quan")))
+            ):
+                matched_row = row
+                break
+        if matched_row:
+            gh = str(matched_row.get("gioi_han") or "").strip()
+            direct[k] = {
+                "ten": str(matched_row.get("ten_chi_tieu") or "").strip(),
+                "yeu_cau": gh,
+                "gioi_han": gh,
+                "sop_text": "",
+            }
+        else:
+            direct[k] = {"ten": "", "yeu_cau": "", "gioi_han": "", "sop_text": ""}
+    return direct
 
 
 def extract_sop_text_from_value(v):
@@ -84,6 +381,8 @@ def node_phase_1_scan_metadata(
     task_tier=None,
     task_label=None,
     fallback_models=None,
+    monograph_name: str | None = None,
+    pdf_mode: str | None = "auto_layout",
 ):
     """
     Giai đoạn 1: Quét Metadata và Tên các chỉ tiêu (Phục vụ cho Bảng Ma Trận).
@@ -91,8 +390,23 @@ def node_phase_1_scan_metadata(
     if not uploaded_files:
         return {"Danh_sach_TEN_cac_chi_tieu": []}
 
-    files_data = prepare_file_for_ai(uploaded_files)
-    system_prompt = build_phase_1_scan_metadata_prompt()
+    files_data = _prepare_files_compat(uploaded_files, pdf_mode=pdf_mode)
+    files_data, _ = _preprocess_pharma_payloads(files_data, source_label="Dược điển", monograph_name=monograph_name)
+    raw_bytes = _files_data_raw_bytes(files_data)
+    total_bytes = sum(len(b) for b in raw_bytes)
+    cache_key = make_scan_cache_key(
+        raw_bytes,
+        source_label="HSNL_METADATA",
+        monograph_name=monograph_name or "",
+        bilingual=True,
+        pdf_mode=pdf_mode or "raw",
+        enable_second_pass_audit=False,
+    )
+    cached = get_cached_extraction(cache_key, total_input_bytes=total_bytes)
+    if isinstance(cached, dict) and cached.get("Danh_sach_TEN_cac_chi_tieu"):
+        return cached
+
+    system_prompt = build_phase_1_scan_metadata_prompt(monograph_name=monograph_name)
 
     try:
         ai_text = call_ai_engine_compat(
@@ -100,6 +414,7 @@ def node_phase_1_scan_metadata(
             "Scan document metadata and list all test criteria names.",
             provider, model, google_keys, openai_keys,
             is_json=True, temperature=temperature, files=files_data,
+            response_schema=HSNL_SCAN_METADATA_SCHEMA,
             thinking_level=thinking_level,
             max_output_tokens=max_output_tokens,
             task_tier=task_tier or "extraction",
@@ -108,7 +423,10 @@ def node_phase_1_scan_metadata(
         )
         if not ai_text:
             return {"Danh_sach_TEN_cac_chi_tieu": []}
-        return safe_json_loads(ai_text, expected_type="dict") or {"Danh_sach_TEN_cac_chi_tieu": []}
+        parsed = safe_json_loads(ai_text, expected_type="dict") or {"Danh_sach_TEN_cac_chi_tieu": []}
+        if isinstance(parsed, dict) and parsed.get("Danh_sach_TEN_cac_chi_tieu"):
+            set_cached_extraction(cache_key, parsed, kind="hsnl_metadata", total_input_bytes=total_bytes)
+        return parsed
     except Exception as e:
         logger.warning("Lỗi Node 1 (Scan Metadata): %s", e)
         return {"Danh_sach_TEN_cac_chi_tieu": []}
@@ -119,6 +437,7 @@ def _build_criteria_desc_lines(
     criteria_master: dict,
     method_library: dict,
     source_label: str | None = None,
+    include_master_details: bool = False,
 ) -> str:
     criteria_desc_lines = []
     for k, v in criteria_subset.items():
@@ -133,20 +452,17 @@ def _build_criteria_desc_lines(
             desc = f'  - Mã chỉ tiêu: "{k}"\n'
             desc += f"    + Tên chỉ tiêu: {ten_ct}\n"
             desc += f"    + Lệnh trích xuất: {lenh_ai}\n"
-            if tu_dien:
+            if include_master_details and tu_dien:
                 desc += f"    + Hướng dẫn dịch/từ điển: {tu_dien}\n"
             if quy_tac and isinstance(quy_tac, dict):
-                desc += "    + Quy tắc phân biệt ngữ cảnh (Dạy AI):\n"
-                for src_type, rule_text in quy_tac.items():
-                    if rule_text.strip():
-                        if source_label is not None:
-                            is_current = (
-                                " (BẮT BUỘC ÁP DỤNG cho nguồn hiện tại)"
-                                if src_type.lower() == source_label.lower()
-                                else ""
-                            )
-                            desc += f"      * Đối với {src_type}{is_current}: {rule_text.strip()}\n"
-                        else:
+                if source_label is not None:
+                    for src_type, rule_text in quy_tac.items():
+                        if rule_text.strip() and src_type.lower() == source_label.lower():
+                            desc += f"    + Quy tắc ưu tiên cho {src_type} (BẮT BUỘC ÁP DỤNG): {rule_text.strip()}\n"
+                elif include_master_details:
+                    desc += "    + Quy tắc phân biệt ngữ cảnh (Dạy AI):\n"
+                    for src_type, rule_text in quy_tac.items():
+                        if rule_text.strip():
                             desc += f"      * Khi bóc tách từ nguồn {src_type}: {rule_text.strip()}\n"
             if isinstance(methods, (list, tuple, set)) and methods:
                 method_lines = []
@@ -195,28 +511,61 @@ def worker_task_deep_extract(
         target_criteria_ids=list(criteria_subset.keys()),
         max_examples=1 if "gemma" in model.lower() else 2,
     )
-    criteria_desc = _build_criteria_desc_lines(criteria_subset, criteria_master, method_library)
+    criteria_desc = _build_criteria_desc_lines(
+        criteria_subset, criteria_master, method_library, include_master_details=False
+    )
+    deduped_dict_rules = _dedupe_dictionary_rules(dictionary_rules, criteria_subset, criteria_master)
     system_prompt = build_deep_extract_prompt(
         criteria_desc=criteria_desc,
-        dictionary_rules=dictionary_rules,
+        dictionary_rules=deduped_dict_rules,
         training_instructions=training_instructions,
         personal_style_str=personal_style_str,
         style_examples_str=style_examples_str,
         bilingual=bilingual,
     )
+    schema = build_hsnl_deep_extract_schema(list(criteria_subset.keys()))
 
     try:
-        ai_text = call_ai_engine_compat(
-            system_prompt,
-            "Bóc tách chi tiết các chỉ tiêu được yêu cầu.",
-            provider, model, google_keys, openai_keys,
-            is_json=True, temperature=temperature, files=all_files,
-            thinking_level=thinking_level,
-            max_output_tokens=max_output_tokens,
-            task_tier=task_tier or "extraction",
-            task_label=task_label or "Bóc tách chỉ tiêu HSNL",
-            fallback_models=fallback_models,
-        )
+        try:
+            ai_text = call_ai_engine_compat(
+                system_prompt,
+                "Bóc tách chi tiết các chỉ tiêu được yêu cầu.",
+                provider, model, google_keys, openai_keys,
+                is_json=True, temperature=temperature, files=all_files,
+                response_schema=schema,
+                thinking_level=thinking_level,
+                max_output_tokens=max_output_tokens,
+                task_tier=task_tier or "extraction",
+                task_label=task_label or "Bóc tách chỉ tiêu HSNL",
+                fallback_models=fallback_models,
+                raise_on_max_tokens=True,
+            )
+        except ai_handler.MaxTokensTruncatedError as trunc_err:
+            if len(criteria_subset) > 1:
+                keys = list(criteria_subset.keys())
+                mid = max(1, len(keys) // 2)
+                logger.warning(
+                    "worker_task_deep_extract MAX_TOKENS on %d keys; halving into %d + %d.",
+                    len(keys), mid, len(keys) - mid,
+                )
+                left = {k: criteria_subset[k] for k in keys[:mid]}
+                right = {k: criteria_subset[k] for k in keys[mid:]}
+                res_left = worker_task_deep_extract(
+                    files_data_main, files_data_extra, left,
+                    dictionary_rules, provider, model, google_keys, openai_keys,
+                    bilingual=bilingual, thinking_level=thinking_level,
+                    max_output_tokens=max_output_tokens, temperature=temperature,
+                    task_tier=task_tier, task_label=task_label, fallback_models=fallback_models,
+                )
+                res_right = worker_task_deep_extract(
+                    files_data_main, files_data_extra, right,
+                    dictionary_rules, provider, model, google_keys, openai_keys,
+                    bilingual=bilingual, thinking_level=thinking_level,
+                    max_output_tokens=max_output_tokens, temperature=temperature,
+                    task_tier=task_tier, task_label=task_label, fallback_models=fallback_models,
+                )
+                return {**res_left, **res_right}
+            ai_text = trunc_err.partial_text
         if not ai_text:
             return {}
         parsed_res = safe_json_loads(ai_text, expected_type="dict")
@@ -240,15 +589,15 @@ def worker_task_deep_extract(
             v = parsed_res.get(k, {})
             if isinstance(v, dict):
                 normalized_res[k] = {
-                    "ten": clean_translation_prefix_compat(v.get("ten", "").strip()),
-                    "yeu_cau": clean_translation_prefix_compat(v.get("yeu_cau", "").strip()),
-                    "gioi_han": clean_translation_prefix_compat(v.get("gioi_han", "").strip()),
-                    "duoc_dien": clean_translation_prefix_compat(v.get("duoc_dien", "").strip()),
-                    "tieu_chuan": clean_translation_prefix_compat(v.get("tieu_chuan", "").strip()),
-                    "coa": clean_translation_prefix_compat(v.get("coa", "").strip()),
-                    "moa": clean_translation_prefix_compat(v.get("moa", "").strip()),
-                    "phu_luc": clean_translation_prefix_compat(v.get("phu_luc", "").strip()),
-                    "chot": clean_translation_prefix_compat(v.get("chot", "").strip()),
+                    "ten": clean_translation_prefix_compat(str(v.get("ten") or "").strip()),
+                    "yeu_cau": clean_translation_prefix_compat(str(v.get("yeu_cau") or "").strip()),
+                    "gioi_han": clean_translation_prefix_compat(str(v.get("gioi_han") or "").strip()),
+                    "duoc_dien": clean_translation_prefix_compat(str(v.get("duoc_dien") or "").strip()),
+                    "tieu_chuan": clean_translation_prefix_compat(str(v.get("tieu_chuan") or "").strip()),
+                    "coa": clean_translation_prefix_compat(str(v.get("coa") or "").strip()),
+                    "moa": clean_translation_prefix_compat(str(v.get("moa") or "").strip()),
+                    "phu_luc": clean_translation_prefix_compat(str(v.get("phu_luc") or "").strip()),
+                    "chot": clean_translation_prefix_compat(str(v.get("chot") or "").strip()),
                 }
             else:
                 val_text = extract_sop_text_from_value(v)
@@ -304,13 +653,15 @@ def node_phase_2_deep_extract(
     task_tier=None,
     task_label=None,
     fallback_models=None,
+    pdf_mode: str | None = "auto_layout",
 ):
     """Điều phối bóc tách đa luồng siêu tốc cho Thì 2."""
     if not criteria_config:
         return {}
 
-    files_data_main = prepare_file_for_ai(uploaded_files_main)
-    files_data_extra = prepare_file_for_ai(uploaded_files_extra)
+    files_data_main = _prepare_files_compat(uploaded_files_main, pdf_mode=pdf_mode)
+    files_data_extra = _prepare_files_compat(uploaded_files_extra, pdf_mode=pdf_mode)
+    files_data_main, _ = _preprocess_pharma_payloads(files_data_main, source_label="Dược điển")
 
     keys = list(criteria_config.keys())
     if chunk_size is None or chunk_size <= 0:
@@ -410,6 +761,18 @@ def worker_task_extract_from_source(
     if not files_data or not criteria_subset:
         return {k: {"ten": "", "yeu_cau": "", "gioi_han": "", "sop_text": ""} for k in criteria_subset.keys()}
 
+    raw_bytes = _files_data_raw_bytes(files_data)
+    total_bytes = sum(len(b) for b in raw_bytes)
+    batch_cache_key = make_sop_cache_key(
+        raw_bytes,
+        criterion_name=f"HSNL::{source_label}::{','.join(sorted(criteria_subset.keys()))}",
+        gioi_han_chot=json.dumps({k: criteria_subset[k] for k in sorted(criteria_subset.keys())}, ensure_ascii=False, sort_keys=True),
+        bilingual=bilingual,
+    )
+    cached_batch = get_cached_extraction(batch_cache_key, total_input_bytes=total_bytes)
+    if isinstance(cached_batch, dict) and all(k in cached_batch for k in criteria_subset.keys()):
+        return cached_batch
+
     training_instructions, criteria_master, method_library = get_relevant_method_instructions(
         target_criteria_ids=list(criteria_subset.keys())
     )
@@ -421,13 +784,22 @@ def worker_task_extract_from_source(
         max_examples=0 if _is_coa_source else (1 if _is_gemma_worker else 2),
     )
 
-    criteria_desc = _build_criteria_desc_lines(
-        criteria_subset, criteria_master, method_library, source_label=source_label
+    cleaned_files_data, kb_ctx = _preprocess_pharma_payloads(
+        files_data,
+        source_label=source_label,
+        criteria_names=[str(v) for v in criteria_subset.values()],
     )
+    if kb_ctx:
+        training_instructions = f"{training_instructions}\n\n{kb_ctx}"
+
+    criteria_desc = _build_criteria_desc_lines(
+        criteria_subset, criteria_master, method_library, source_label=source_label, include_master_details=False
+    )
+    deduped_dict_rules = _dedupe_dictionary_rules(dictionary_rules, criteria_subset, criteria_master)
     system_prompt = build_extract_from_source_prompt(
         source_label=source_label,
         criteria_desc=criteria_desc,
-        dictionary_rules=dictionary_rules,
+        dictionary_rules=deduped_dict_rules,
         training_instructions=training_instructions,
         personal_style_str=personal_style_str,
         style_examples_str=style_examples_str,
@@ -435,19 +807,49 @@ def worker_task_extract_from_source(
         model=model,
         criteria_keys=list(criteria_subset.keys()),
     )
+    schema = build_hsnl_extract_from_source_schema(list(criteria_subset.keys()))
 
     try:
-        ai_text = call_ai_engine_compat(
-            system_prompt,
-            f"Bóc tách chi tiết phương pháp từ {source_label}.",
-            provider, model, google_keys, openai_keys,
-            is_json=True, temperature=temperature, files=files_data,
-            thinking_level=thinking_level,
-            max_output_tokens=max_output_tokens,
-            task_tier=task_tier or "extraction",
-            task_label=task_label or "Bóc tách chỉ tiêu HSNL",
-            fallback_models=fallback_models,
-        )
+        try:
+            ai_text = call_ai_engine_compat(
+                system_prompt,
+                f"Bóc tách chi tiết phương pháp từ {source_label}.",
+                provider, model, google_keys, openai_keys,
+                is_json=True, temperature=temperature, files=cleaned_files_data,
+                response_schema=schema,
+                thinking_level=thinking_level,
+                max_output_tokens=max_output_tokens,
+                task_tier=task_tier or "extraction",
+                task_label=task_label or "Bóc tách chỉ tiêu HSNL",
+                fallback_models=fallback_models,
+                raise_on_max_tokens=True,
+            )
+        except ai_handler.MaxTokensTruncatedError as trunc_err:
+            if len(criteria_subset) > 1:
+                keys = list(criteria_subset.keys())
+                mid = max(1, len(keys) // 2)
+                logger.warning(
+                    "worker_task_extract_from_source (%s) MAX_TOKENS on %d keys; halving into %d + %d.",
+                    source_label, len(keys), mid, len(keys) - mid,
+                )
+                left = {k: criteria_subset[k] for k in keys[:mid]}
+                right = {k: criteria_subset[k] for k in keys[mid:]}
+                res_left = worker_task_extract_from_source(
+                    source_label, files_data, left,
+                    dictionary_rules, provider, model, google_keys, openai_keys,
+                    bilingual=bilingual, thinking_level=thinking_level,
+                    max_output_tokens=max_output_tokens, temperature=temperature,
+                    task_tier=task_tier, task_label=task_label, fallback_models=fallback_models,
+                )
+                res_right = worker_task_extract_from_source(
+                    source_label, files_data, right,
+                    dictionary_rules, provider, model, google_keys, openai_keys,
+                    bilingual=bilingual, thinking_level=thinking_level,
+                    max_output_tokens=max_output_tokens, temperature=temperature,
+                    task_tier=task_tier, task_label=task_label, fallback_models=fallback_models,
+                )
+                return {**res_left, **res_right}
+            ai_text = trunc_err.partial_text
         if not ai_text:
             return {k: {"ten": "", "yeu_cau": "", "gioi_han": "", "sop_text": ""} for k in criteria_subset.keys()}
 
@@ -495,10 +897,10 @@ def worker_task_extract_from_source(
             v = parsed.get(k, {})
             if isinstance(v, dict):
                 result[k] = {
-                    "ten": clean_translation_prefix_compat(v.get("ten", "").strip()),
-                    "yeu_cau": clean_translation_prefix_compat(v.get("yeu_cau", "").strip()),
-                    "gioi_han": clean_translation_prefix_compat(v.get("gioi_han", "").strip()),
-                    "sop_text": clean_translation_prefix_compat(v.get("sop_text", "").strip()),
+                    "ten": clean_translation_prefix_compat(str(v.get("ten") or "").strip()),
+                    "yeu_cau": clean_translation_prefix_compat(str(v.get("yeu_cau") or "").strip()),
+                    "gioi_han": clean_translation_prefix_compat(str(v.get("gioi_han") or "").strip()),
+                    "sop_text": clean_translation_prefix_compat(str(v.get("sop_text") or "").strip()),
                 }
             else:
                 val_text = extract_sop_text_from_value(v)
@@ -528,7 +930,7 @@ def worker_task_extract_from_source(
                         retry_prompt,
                         f"Extract criteria from {source_label} document.",
                         provider, model, google_keys, openai_keys,
-                        is_json=True, temperature=temperature, files=files_data,
+                        is_json=True, temperature=temperature, files=cleaned_files_data,
                         thinking_level=thinking_level,
                         max_output_tokens=max_output_tokens,
                         task_tier=task_tier or "extraction",
@@ -541,16 +943,22 @@ def worker_task_extract_from_source(
                             for k in missing_keys:
                                 rv = retry_parsed.get(k, {})
                                 if isinstance(rv, dict) and (
-                                    rv.get("sop_text", "").strip() or rv.get("yeu_cau", "").strip()
+                                    str(rv.get("sop_text") or "").strip() or str(rv.get("yeu_cau") or "").strip()
                                 ):
                                     result[k] = {
-                                        "ten": clean_translation_prefix_compat(rv.get("ten", "").strip()),
-                                        "yeu_cau": clean_translation_prefix_compat(rv.get("yeu_cau", "").strip()),
-                                        "gioi_han": clean_translation_prefix_compat(rv.get("gioi_han", "").strip()),
-                                        "sop_text": clean_translation_prefix_compat(rv.get("sop_text", "").strip()),
+                                        "ten": clean_translation_prefix_compat(str(rv.get("ten") or "").strip()),
+                                        "yeu_cau": clean_translation_prefix_compat(str(rv.get("yeu_cau") or "").strip()),
+                                        "gioi_han": clean_translation_prefix_compat(str(rv.get("gioi_han") or "").strip()),
+                                        "sop_text": clean_translation_prefix_compat(str(rv.get("sop_text") or "").strip()),
                                     }
                 except Exception as retry_err:
                     logger.warning("[Gemma Retry] Lỗi retry (%s): %s", source_label, retry_err)
+
+        if any(
+            v.get("sop_text") or v.get("yeu_cau") or v.get("gioi_han")
+            for v in result.values()
+        ):
+            set_cached_extraction(batch_cache_key, result, kind="hsnl_source", total_input_bytes=total_bytes)
 
         return result
     except Exception as e:
@@ -619,6 +1027,8 @@ def node_phase_2_deep_extract_v2(
     task_tier=None,
     task_label=None,
     fallback_models=None,
+    scanned_coa_criteria: list[dict] | None = None,
+    skip_coa_no_procedure: bool = True,
 ):
     """Bóc tách song song theo từng nguồn tài liệu riêng biệt kết hợp chia nhỏ chỉ tiêu."""
     if not criteria_config:
@@ -633,7 +1043,13 @@ def node_phase_2_deep_extract_v2(
     }
     PRIORITY_ORDER = ["phu_luc", "tieu_chuan", "duoc_dien", "coa", "moa"]
 
-    keys = list(criteria_config.keys())
+    effective_criteria = _prune_unused_dinh_tinh_keys(
+        criteria_config,
+        source_files_dict,
+        extra_files_data,
+    )
+
+    keys = list(effective_criteria.keys())
     is_gemma = "gemma" in model.lower()
     if not chunk_size or chunk_size <= 0:
         chunk_size = 3 if is_gemma else 6
@@ -641,30 +1057,38 @@ def node_phase_2_deep_extract_v2(
     criteria_batches = []
     for i in range(0, len(keys), chunk_size):
         batch_keys = keys[i:i + chunk_size]
-        criteria_batches.append({k: criteria_config[k] for k in batch_keys})
+        criteria_batches.append({k: effective_criteria[k] for k in batch_keys})
 
+    source_results = {}
     warmup_tasks = []
     parallel_tasks = []
     for label, files_data in source_files_dict.items():
-        if files_data and criteria_batches:
-            warmup_tasks.append((label, files_data, criteria_batches[0]))
-            for batch_dict in criteria_batches[1:]:
-                parallel_tasks.append((label, files_data, batch_dict))
+        if not (files_data and criteria_batches):
+            continue
+        if skip_coa_no_procedure and str(label or "").strip().upper() == "COA":
+            coa_has_proc = _coa_has_procedure_text(files_data)
+            if coa_has_proc is False or (scanned_coa_criteria is not None and coa_has_proc is not True):
+                logger.info("[HSNL FastPath] Skipping Deep Extract on COA (no procedure text detected).")
+                source_results["coa"] = _build_coa_direct_results(
+                    effective_criteria, files_data, scanned_coa_criteria=scanned_coa_criteria
+                )
+                continue
+        warmup_tasks.append((label, files_data, criteria_batches[0]))
+        for batch_dict in criteria_batches[1:]:
+            parallel_tasks.append((label, files_data, batch_dict))
     if extra_files_data and criteria_batches:
         warmup_tasks.append(("Phụ lục", extra_files_data, criteria_batches[0]))
         for batch_dict in criteria_batches[1:]:
             parallel_tasks.append(("Phụ lục", extra_files_data, batch_dict))
 
     total_tasks = len(warmup_tasks) + len(parallel_tasks)
-    if total_tasks == 0:
+    if total_tasks == 0 and not source_results:
         empty_entry = {
             "ten": "", "yeu_cau": "", "gioi_han": "",
             "duoc_dien": "", "tieu_chuan": "", "coa": "", "moa": "", "phu_luc": "",
             "chot": "XOA_HANG",
         }
-        return {k: empty_entry.copy() for k in criteria_config.keys()}
-
-    source_results = {}
+        return {k: empty_entry.copy() for k in effective_criteria.keys()}
     if max_workers is None or max_workers <= 0:
         n_keys = len(google_keys) if google_keys else 1
         safe_workers = min(n_keys * 2, total_tasks, 8)
@@ -705,13 +1129,14 @@ def node_phase_2_deep_extract_v2(
                     for k in batch_dict.keys():
                         source_results[src_key][k] = {"ten": "", "yeu_cau": "", "gioi_han": "", "sop_text": ""}
 
-    _run_task_group(warmup_tasks)
-    if parallel_tasks:
-        _run_task_group(parallel_tasks)
+    if total_tasks > 0:
+        _run_task_group(warmup_tasks)
+        if parallel_tasks:
+            _run_task_group(parallel_tasks)
 
     merged = {}
     _CHOT_SENTINELS = {"XOA_HANG", "XOA_DONG", "NONE", "NULL", "N/A", "KHÔNG CÓ"}
-    for k in criteria_config.keys():
+    for k in effective_criteria.keys():
         entry = {
             "ten": "", "yeu_cau": "", "gioi_han": "",
             "duoc_dien": "", "tieu_chuan": "", "coa": "", "moa": "", "phu_luc": "",
@@ -788,14 +1213,22 @@ def node_phase_2_extract_other_criteria(
     task_tier=None,
     task_label=None,
     fallback_models=None,
+    pdf_mode: str | None = "auto_layout",
 ):
     """Mắt thần quét lại file một lần nữa để nhặt những chỉ tiêu bị bỏ quên."""
-    files_data_main = prepare_file_for_ai(uploaded_files_main)
-    files_data_extra = prepare_file_for_ai(uploaded_files_extra)
+    files_data_main = _prepare_files_compat(uploaded_files_main, pdf_mode=pdf_mode)
+    files_data_extra = _prepare_files_compat(uploaded_files_extra, pdf_mode=pdf_mode)
+    files_data_main, _ = _preprocess_pharma_payloads(files_data_main, source_label="Dược điển")
     all_files = files_data_main + files_data_extra
 
-    training_instructions, _, _ = get_dynamic_method_instructions()
-    system_prompt = build_extract_other_criteria_prompt(existing_names, training_instructions)
+    training_instructions, _, _ = get_relevant_method_instructions(
+        target_criteria_names=list(existing_names) if existing_names else ["__unmapped_other__"]
+    )
+    system_prompt = build_extract_other_criteria_prompt(
+        existing_names,
+        training_instructions,
+        use_object_wrapper=True,
+    )
 
     try:
         ai_text = call_ai_engine_compat(
@@ -803,6 +1236,7 @@ def node_phase_2_extract_other_criteria(
             "Quét tìm các chỉ tiêu ngoại lệ.",
             provider, model, google_keys, openai_keys,
             is_json=True, temperature=temperature, files=all_files,
+            response_schema=HSNL_OTHER_CRITERIA_SCHEMA,
             thinking_level=thinking_level,
             max_output_tokens=max_output_tokens,
             task_tier=task_tier or "extraction",
@@ -811,14 +1245,15 @@ def node_phase_2_extract_other_criteria(
         )
         if not ai_text:
             return []
-        res = safe_json_loads(ai_text, expected_type="list")
-
-        if isinstance(res, list):
-            return res
+        res = safe_json_loads(ai_text, expected_type="dict")
         if isinstance(res, dict):
-            for k, v in res.items():
+            if isinstance(res.get("items"), list):
+                return res["items"]
+            for _k, v in res.items():
                 if isinstance(v, list):
                     return v
+        if isinstance(res, list):
+            return res
         return []
     except Exception as exc:
         logger.warning("node_phase_2_extract_other_criteria failed: %s", exc)

@@ -20,6 +20,7 @@ from core.processing.criteria_matcher import (
     split_combined_criteria as _split_combined,
 )
 from core.processing.file_ingestion import extract_pdf_pages_text
+from core.processing.limit_comparator import compare_limits
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
 
@@ -295,125 +296,169 @@ def _merge_criteria_union(source_data_dict):
     return unified_names, source_map
 
 
-def _evaluate_comparison_decision(dd_val, coa_val):
-    """Đánh giá độ nghiêm ngặt và đề xuất quyết định giữa Dược điển vs COA."""
-    dd_str = str(dd_val or "").strip()
-    coa_str = str(coa_val or "").strip()
-
-    if not dd_str and not coa_str:
-        return ("⚪ Không có dữ liệu", "Không có dữ liệu đối chiếu", "", "none")
-
-    if dd_str and not coa_str:
-        return (
-            "🔵 Chỉ có Dược điển",
-            "Chỉ tiêu quy định trong Dược điển nhưng thiếu trên COA. Bắt buộc kiểm nghiệm thêm tại Lab.",
-            dd_str,
-            "dd_only",
-        )
-
-    if coa_str and not dd_str:
-        return (
-            "🟣 Chỉ có COA",
-            "Chỉ tiêu kiểm soát riêng của Nhà sản xuất (không có trong Dược điển). Cân nhắc đưa vào TCCS.",
-            coa_str,
-            "coa_only",
-        )
-
-    norm_dd = _normalize_name(dd_str)
-    norm_coa = _normalize_name(coa_str)
-    if norm_dd == norm_coa or dd_str.lower() == coa_str.lower():
-        return (
-            "🟢 Tương đương",
-            "Mức tiêu chuẩn giữa Dược điển và COA đồng nhất.",
-            dd_str,
-            "equivalent",
-        )
-
-    nums_dd = [float(x.replace(",", ".")) for x in re.findall(r"\b\d+(?:[.,]\d+)?\b", dd_str)]
-    nums_coa = [float(x.replace(",", ".")) for x in re.findall(r"\b\d+(?:[.,]\d+)?\b", coa_str)]
-
-    if len(nums_dd) >= 2 and len(nums_coa) >= 2:
-        low_dd, high_dd = min(nums_dd[0], nums_dd[1]), max(nums_dd[0], nums_dd[1])
-        low_coa, high_coa = min(nums_coa[0], nums_coa[1]), max(nums_coa[0], nums_coa[1])
-
-        if (low_dd > 1.0 and low_coa > 1.0) and abs(low_dd - low_coa) < 20:
-            if low_coa >= low_dd and high_coa <= high_dd and (low_coa > low_dd or high_coa < high_dd):
-                return (
-                    "🟡 COA nghiêm ngặt hơn",
-                    f"COA ({low_coa}–{high_coa}%) có khoảng hẹp hơn Dược điển ({low_dd}–{high_dd}%). Khuyến nghị chọn COA để nâng cao chất lượng.",
-                    coa_str,
-                    "coa_stricter",
-                )
-            elif low_coa <= low_dd and high_coa >= high_dd and (low_coa < low_dd or high_coa > high_dd):
-                return (
-                    "🔴 COA nới lỏng hơn",
-                    f"⚠️ CẢNH BÁO: COA ({low_coa}–{high_coa}%) rộng hơn Dược điển ({low_dd}–{high_dd}%)! Bắt buộc chọn mức Dược điển.",
-                    dd_str,
-                    "coa_looser",
-                )
-            elif low_coa == low_dd and high_coa == high_dd:
-                return (
-                    "🟢 Tương đương",
-                    f"Khoảng hàm lượng hai bên đồng nhất ({low_dd}–{high_dd}%).",
-                    dd_str,
-                    "equivalent",
-                )
-
-    max_pattern = r"(?:không quá|not more than|nmt|\u2264|<=|<)\s*(\d+(?:[.,]\d+)?)\s*(%|ppm|mg/kg|ug/g)?"
-    m_max_dd = re.findall(max_pattern, dd_str.lower())
-    m_max_coa = re.findall(max_pattern, coa_str.lower())
-
-    if m_max_dd and m_max_coa:
-        try:
-            val_dd = float(m_max_dd[0][0].replace(",", "."))
-            val_coa = float(m_max_coa[0][0].replace(",", "."))
-            unit_dd = m_max_dd[0][1]
-            unit_coa = m_max_coa[0][1]
-
-            if unit_dd == unit_coa or not unit_dd or not unit_coa:
-                if val_coa < val_dd:
-                    return (
-                        "🟡 COA nghiêm ngặt hơn",
-                        f"COA (≤ {val_coa}{unit_coa}) thấp hơn Dược điển (≤ {val_dd}{unit_dd}). Khuyến nghị chọn mức COA.",
-                        coa_str,
-                        "coa_stricter",
-                    )
-                elif val_coa > val_dd:
-                    return (
-                        "🔴 COA nới lỏng hơn",
-                        f"⚠️ CẢNH BÁO: COA cho phép mức tạp (≤ {val_coa}) cao hơn Dược điển (≤ {val_dd})! Bắt buộc chọn Dược điển.",
-                        dd_str,
-                        "coa_looser",
-                    )
-                elif val_coa == val_dd:
-                    return (
-                        "🟢 Tương đương",
-                        f"Mức giới hạn hai bên bằng nhau (≤ {val_dd}{unit_dd}).",
-                        dd_str,
-                        "equivalent",
-                    )
-        except Exception:
-            pass
-
+def _evaluate_comparison_decision(dd_val, coa_val, criterion_name: str = ""):
+    """Đánh giá độ nghiêm ngặt và đề xuất quyết định giữa Dược điển vs COA (qua limit_comparator)."""
+    cmp_res = compare_limits(dd_val, coa_val, criterion_name=criterion_name)
     return (
-        "🔍 Khác biệt mô tả",
-        "Có sự khác biệt trong cách diễn đạt hoặc điều kiện kèm theo. Vui lòng đối chiếu văn bản gốc.",
-        dd_str if dd_str else coa_str,
-        "diff_text",
+        cmp_res.danh_gia,
+        cmp_res.khuyen_nghi,
+        cmp_res.gioi_han_chot,
+        cmp_res.status_code,
     )
 
 
-def _find_matched_sop(criteria_name, sop_library):
-    if not criteria_name or not sop_library:
+_SOP_CATEGORY_MAP: dict[str, tuple[str, ...]] = {
+    "gioi_han_nhiem_khuan": ("gioi_han_vi_sinh", "vi_sinh", "nhiem_khuan"),
+    "kim_loai_nang": ("kim_loai_nang",),
+    "gioi_han_sat": ("gioi_han_sat",),
+    "gioi_han_sulfat": ("gioi_han_sulfat", "gioi_han_sulfate"),
+    "gioi_han_clorid": ("gioi_han_chloride", "gioi_han_clorid"),
+    "gioi_han_amoni": ("gioi_han_ammonium", "gioi_han_amoni"),
+    "gioi_han_arsenic": ("gioi_han_arsenic",),
+    "chi_so_acid": ("chi_so_acid",),
+    "chi_so_peroxide": ("chi_so_peroxide",),
+    "chi_so_iodine": ("chi_so_iodine",),
+    "chi_so_hydroxyl": ("chi_so_hydroxyl",),
+    "chi_so_xa_phong_hoa": ("chi_so_xa_phong_hoa",),
+    "chat_khong_xa_phong_hoa": ("chat_khong_xa_phong_hoa",),
+    "chat_co_the_chiet_bang_ether": ("chat_co_the_chiet_bang_ether",),
+    "ty_trong": ("ty_trong",),
+}
+
+
+def _find_matched_sop(
+    criteria_name: str,
+    sop_library: dict,
+    limit_text: str = "",
+    standard_hint: str = "",
+) -> str | None:
+    """
+    3-tier 0-token SOP auto-matcher:
+      1) CriteriaMatcher canonical ID & category alignment
+      2) tu_khoa_khoi_tao whole-phrase / token matching
+      3) Pharmacopoeia & method disambiguation (BP 2.4.8 vs USP <231> Method I/II vs DĐVN 13.6)
+    Backward-compatible with 2-arg calls _find_matched_sop(criteria_name, sop_library).
+    """
+    if not criteria_name or not sop_library or not isinstance(sop_library, dict):
         return None
+
     norm_name = _normalize_name(criteria_name)
+    raw_name_no_accent = _normalize_name(
+        re.sub(r"[^a-zA-Z0-9À-ỹ\s./<>-]", " ", str(criteria_name))
+    )
+    ctx_raw = f"{criteria_name} {limit_text} {standard_hint}".strip()
+    ctx_norm = _normalize_name(ctx_raw)
+    ctx_lower = ctx_raw.lower()
+
+    matched_cid = CriteriaMatcher().match_id(criteria_name)
+    expected_prefixes = _SOP_CATEGORY_MAP.get(matched_cid or "", ())
+
+    # Pharmacopoeia & method signals from context
+    want_bp = bool(re.search(r"\b(?:bp|ep|ph\.?\s*eur\.?|2\.4\.\d+)\b", ctx_lower))
+    want_usp = bool(re.search(r"\b(?:usp|nf)\b|[<〈]\s*(?:221|231|241)\s*[>〉]", ctx_lower))
+    want_vn = bool(re.search(r"\b(?:dđvn|ddvn|viet\s*nam|13\.6|7\.2|7\.4|7\.5|7\.7|7\.8|9\.4\.\d+)\b", ctx_lower))
+    want_jp = bool(re.search(r"\b(?:jp|japanese\s*pharmacopoeia)\b", ctx_lower))
+
+    want_membrane = any(t in ctx_norm for t in ("mang loc", "membrane", "filtration"))
+    want_plate = any(t in ctx_norm for t in ("dia thach", "plate", "truc tiep", "direct"))
+    want_method_a = bool(re.search(r"(?i)(?:method|phuong phap|phương pháp)\s*a\b", ctx_norm))
+    want_method_b = bool(re.search(r"(?i)(?:method|phuong phap|phương pháp)\s*b\b", ctx_norm))
+    want_method_c = bool(re.search(r"(?i)(?:method|phuong phap|phương pháp)\s*c\b", ctx_norm))
+    want_method_ii = bool(re.search(r"(?i)(?:method|phuong phap|phương pháp)\s*(?:ii|2)\b", ctx_norm))
+    want_method_i = bool(re.search(r"(?i)(?:method|phuong phap|phương pháp)\s*(?:i|1)\b", ctx_norm)) and not want_method_ii
+    want_method_3 = bool(re.search(r"(?i)(?:method|phuong phap|phương pháp)\s*(?:iii|3)\b", ctx_norm))
+
+    best_sop_id = None
+    best_score = 0.0
+
     for sop_id, sop_data in sop_library.items():
-        keywords = sop_data.get("tu_khoa_khoi_tao", [])
+        if not isinstance(sop_data, dict):
+            continue
+        sop_id_low = sop_id.lower()
+        disp_low = str(sop_data.get("ten_hien_thi", "")).lower()
+        disp_norm = _normalize_name(sop_data.get("ten_hien_thi", ""))
+        keywords = sop_data.get("tu_khoa_khoi_tao", []) or []
+
+        base_score = 0.0
+
+        # Tier 1: Canonical category match
+        if expected_prefixes:
+            if any(sop_id_low.startswith(pref) or pref in sop_id_low for pref in expected_prefixes):
+                base_score += 25.0
+            else:
+                # Different criterion category altogether -> skip to avoid cross-criterion false hit
+                continue
+
+        # Tier 2: Keyword matching from tu_khoa_khoi_tao
         for kw in keywords:
             norm_kw = _normalize_name(kw)
-            if norm_kw and norm_kw in norm_name:
-                return sop_id
-    return None
+            if not norm_kw:
+                continue
+            if re.search(r"(?<!\w)" + re.escape(norm_kw) + r"(?!\w)", ctx_norm):
+                base_score += 12.0 + min(len(norm_kw) / 4.0, 8.0)
+            elif norm_kw in norm_name or norm_kw in raw_name_no_accent:
+                base_score += 8.0 + min(len(norm_kw) / 5.0, 5.0)
+            elif norm_kw in ctx_norm:
+                base_score += 6.0
+
+        # Fallback match against ten_hien_thi if keywords yielded nothing
+        if base_score == 0.0 and disp_norm:
+            if disp_norm in norm_name or norm_name in disp_norm:
+                base_score += 10.0
+
+        if base_score <= 0.0:
+            continue
+
+        # Extra specific chapter code matching (2.4.8, 2.4.13, <231>, 13.6, etc.)
+        for ch_code in ("2.4.8", "2.4.13", "2.4.9", "2.4.4", "2.4.1", "2.4.3", "13.6", "7.2", "7.4", "7.5", "7.7", "7.8"):
+            if ch_code in ctx_lower and (ch_code in disp_low or any(ch_code in str(k).lower() for k in keywords)):
+                base_score += 18.0
+        for usp_num in ("221", "231", "241"):
+            if re.search(rf"(?:usp\s*)?[<〈]?\s*{usp_num}\s*[>〉]?", ctx_lower):
+                if f"usp" in sop_id_low and any(usp_num in str(k).lower() for k in keywords):
+                    base_score += 18.0
+
+        # Tier 3: Pharmacopoeia & method disambiguation
+        is_bp = "_bp" in sop_id_low or "theo bp" in disp_low
+        is_usp = "_usp" in sop_id_low or "theo usp" in disp_low
+        is_vn = "_vn" in sop_id_low or "đdvn" in disp_low or "theo vn" in disp_low or "dđvn" in disp_low
+        is_jp = "_jp" in sop_id_low or "theo jp" in disp_low
+
+        if want_bp:
+            base_score += 30.0 if is_bp else (-15.0 if (is_usp or is_vn or is_jp) else 0.0)
+        if want_usp:
+            base_score += 30.0 if is_usp else (-15.0 if (is_bp or is_vn or is_jp) else 0.0)
+        if want_vn:
+            base_score += 30.0 if is_vn else (-15.0 if (is_bp or is_usp or is_jp) else 0.0)
+        if want_jp:
+            base_score += 30.0 if is_jp else (-15.0 if (is_bp or is_usp or is_vn) else 0.0)
+
+        if want_membrane:
+            base_score += 40.0 if "mang_loc" in sop_id_low else (-30.0 if "truc_tiep" in sop_id_low else 0.0)
+        if want_plate:
+            base_score += 40.0 if "truc_tiep" in sop_id_low else (-30.0 if "mang_loc" in sop_id_low else 0.0)
+
+        if want_method_a:
+            base_score += 35.0 if ("_bp_a" in sop_id_low or "phương pháp a" in disp_low) else 0.0
+        if want_method_b:
+            base_score += 35.0 if ("phương pháp b" in disp_low) else 0.0
+        if want_method_c:
+            base_score += 35.0 if ("_bp_c" in sop_id_low or "phương pháp c" in disp_low) else 0.0
+        if want_method_ii:
+            base_score += 35.0 if ("_usp_ii" in sop_id_low or "phương pháp ii" in disp_low) else 0.0
+        if want_method_i:
+            base_score += 35.0 if (
+                sop_id_low.endswith("_i") or sop_id_low.endswith("_1") or "phương pháp i" in disp_low or "phương pháp 1" in disp_low
+            ) and "_ii" not in sop_id_low else 0.0
+        if want_method_3:
+            base_score += 35.0 if ("_vn_3" in sop_id_low or "phương pháp 3" in disp_low) else 0.0
+
+        # Deterministic tie-breaker: prefer shorter generic or higher score
+        if base_score > best_score:
+            best_score = base_score
+            best_sop_id = sop_id
+
+    return best_sop_id
 
 
 def _highlight_keywords_in_text(text, keywords):
@@ -503,11 +548,34 @@ def extract_raw_docs_pages(source_buckets: dict) -> dict[str, list[dict]]:
                 if fname.lower().endswith(".pdf"):
                     doc_pages.extend(extract_pdf_pages_text(content_bytes, file_name=fname))
                 elif fname.lower().endswith(".docx"):
-                    import docx
-                    doc_in = docx.Document(io.BytesIO(content_bytes))
-                    full_txt = "\n".join(p.text for p in doc_in.paragraphs if p.text.strip())
-                    if full_txt.strip():
-                        doc_pages.append({"file": fname, "page": 1, "text": full_txt})
+                    extracted_pages = None
+                    try:
+                        from core.processing import docx_omml_parser as _dop
+                        _pages_fn = getattr(_dop, "extract_docx_pages_text", None)
+                        if callable(_pages_fn):
+                            extracted_pages = _pages_fn(content_bytes, fname)
+                        else:
+                            _ai_fn = getattr(_dop, "extract_docx_for_ai", None)
+                            if callable(_ai_fn):
+                                parts = _ai_fn(content_bytes, fname)
+                                text_chunks = []
+                                for part in parts or []:
+                                    if isinstance(part, dict) and part.get("mime_type") == "text/plain" and part.get("data"):
+                                        import base64
+                                        text_chunks.append(base64.b64decode(part["data"]).decode("utf-8", errors="ignore"))
+                                full_txt = "\n".join(t for t in text_chunks if t.strip())
+                                if full_txt.strip():
+                                    extracted_pages = [{"file": fname, "page": 1, "text": full_txt}]
+                    except Exception:
+                        extracted_pages = None
+                    if extracted_pages is not None:
+                        doc_pages.extend(extracted_pages)
+                    else:
+                        import docx
+                        doc_in = docx.Document(io.BytesIO(content_bytes))
+                        full_txt = "\n".join(p.text for p in doc_in.paragraphs if p.text.strip())
+                        if full_txt.strip():
+                            doc_pages.append({"file": fname, "page": 1, "text": full_txt})
             except Exception:
                 pass
         raw_docs_text[label] = doc_pages

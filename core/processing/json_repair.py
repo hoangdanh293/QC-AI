@@ -9,9 +9,24 @@ import re
 
 _JSON_ATOM_VALUE_RE = re.compile(r'^(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$')
 
+_LATEX_ESC_WORDS: frozenset[str] = frozenset({
+    # b*
+    "bar", "begin", "beta", "big", "bigl", "bigr", "binom", "bot", "bowtie", "bullet",
+    # f*
+    "flat", "forall", "frac", "frown",
+    # n*
+    "nabla", "natural", "ne", "neq", "ngeq", "ni", "nleq", "not", "notin", "nu",
+    # r*
+    "rangle", "rbrace", "rceil", "rfloor", "rho", "right", "rightarrow", "Rightarrow",
+    # t*
+    "tan", "tanh", "tau", "text", "textbf", "textit", "textrm", "textsf", "textstyle",
+    "texttt", "tfrac", "therefore", "theta", "Theta", "tilde", "times", "to", "top",
+    "triangle", "triangleq",
+})
+
 
 def _fix_invalid_json_escapes(s: str) -> str:
-    """Escape invalid backslashes inside double-quoted JSON strings without altering string contents."""
+    """Escape invalid backslashes and bare LaTeX commands inside double-quoted JSON strings."""
     out = []
     in_string = False
     escape = False
@@ -27,6 +42,14 @@ def _fix_invalid_json_escapes(s: str) -> str:
         else:
             if escape:
                 escape = False
+                if ch in 'bfnrt' and i + 1 < n and s[i + 1].isalpha():
+                    j = i + 1
+                    while j < n and s[j].isalpha():
+                        j += 1
+                    if s[i:j] in _LATEX_ESC_WORDS:
+                        out.append('\\\\' + ch)
+                        i += 1
+                        continue
                 if ch in '"\\/bfnrt':
                     out.append('\\' + ch)
                 elif ch == 'u':
@@ -280,18 +303,19 @@ def safe_json_loads(
         sources.append(raw)
 
     def _try_parse(s: str) -> dict | list | None:
-        # 1. Standard json.loads
+        # 1. Preserve bare LaTeX commands (\times, \frac, \text...) before json.loads
         try:
-            res = json.loads(s, strict=False)
-            if isinstance(res, (dict, list)):
-                return res
+            fixed_esc = _fix_invalid_json_escapes(s)
+            if fixed_esc != s:
+                res = json.loads(fixed_esc, strict=False)
+                if isinstance(res, (dict, list)):
+                    return res
         except Exception:
             pass
 
-        # 2. Fix invalid escapes only
+        # 2. Standard json.loads
         try:
-            fixed_esc = _fix_invalid_json_escapes(s)
-            res = json.loads(fixed_esc, strict=False)
+            res = json.loads(s, strict=False)
             if isinstance(res, (dict, list)):
                 return res
         except Exception:

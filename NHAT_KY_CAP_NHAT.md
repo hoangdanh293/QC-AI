@@ -1,7 +1,7 @@
 # NHẬT KÝ CẬP NHẬT & KẾ HOẠCH NÂNG CẤP THEO GIAI ĐOẠN — QC AI CPC1HN
 
 > [!IMPORTANT]
-> **Trạng thái hiện tại:** **Đã hoàn thành & push lên `origin/main` trọn gói Giai đoạn 0 (`0.1`–`0.13`), Giai đoạn 1 (`1.1`–`1.14`), Giai đoạn 2 (`2.1`–`2.11`), Giai đoạn 3 (`3.1`–`3.18`) và Giai đoạn 3.5 (`3.19`) (`2026-12-09` → `2026-12-15`)** — **`75 / 75` mã lỗi kiểm toán đã đóng 100%** (cộng 17 hạng mục tính năng, tối ưu & vá lỗi vận hành), **`234 / 234` unit tests offline PASS** & **`63 / 63` file Python `py_compile` OK**. Chỉ còn Giai đoạn 4 ở trạng thái mở rộng tùy chọn dài hạn.  
+> **Trạng thái hiện tại:** **Đã hoàn thành & nghiệm thu trọn gói Giai đoạn 0 (`0.1`–`0.13`), Giai đoạn 1 (`1.1`–`1.14`), Giai đoạn 2 (`2.1`–`2.11`), Giai đoạn 3 (`3.1`–`3.18`), Giai đoạn 3.5 (`3.19`) và Giai đoạn 4 (`4.1`–`4.9`) (`2026-12-09` → `2026-12-15`)** — **`75 / 75` mã lỗi kiểm toán đã đóng 100%** + 17 hạng mục tính năng/tối ưu/hotfix Phase 0–3.5 + **9 hạng mục nâng cấp cốt lõi Phase 4 (`4.1`–`4.9`)**, **`302 / 302` unit tests offline PASS** & **`76 / 76` file Python `py_compile` OK**. Chỉ còn Giai đoạn 5 (kiến trúc On-Premise FastAPI / ALCOA+) ở trạng thái mở rộng tùy chọn dài hạn.  
 > **Ngày lập & đối chiếu tài liệu Google AI chính thức:** `2026-12-09`  
 > **Môi trường nền tảng:** Python `3.14` · Streamlit `1.58.0` (port `2903`) · `google-genai==2.7.0` · `openai==2.40.0` · `docxtpl==0.20.2` · `python-docx==1.2.0` · `pymupdf==1.27.2.3` · `cryptography==48.0.0`.
 
@@ -9,7 +9,7 @@
 > **Các quyết định định hướng đã chốt cùng người dùng (`2026-12-09`):**
 > 1. **Google OAuth theo từng thiết bị (không lưu trên Git):** Đã xóa bỏ toàn bộ tệp credential/token Google OAuth khỏi Git (`0.1`) và kích hoạt lại luồng **Per-Device Local Google OAuth** (`0.13`) lưu độc lập trên từng máy trạm (trong thư mục `drive/` bị `.gitignore` chặn tuyệt đối & được updater bảo vệ).
 > 2. **API key trên Git:** Đã thu hồi/xóa từ gốc nhà cung cấp, đã gỡ bỏ hoàn toàn `api_key.json` khỏi Git index ở **Phase 0**.
-> 3. **Không đưa lên Cloudflare:** Loại bỏ hoàn toàn phương án Cloudflare Pages / Workers / D1; tập trung tối ưu ứng dụng **Desktop nội bộ** (Phase 0–3) và kiến trúc **On-Premise / Máy chủ nội bộ CPC1HN** nếu mở rộng đa người dùng (Phase 4).
+> 3. **Không đưa lên Cloudflare:** Loại bỏ hoàn toàn phương án Cloudflare Pages / Workers / D1; tập trung tối ưu ứng dụng **Desktop nội bộ** (Phase 0–4) và kiến trúc **On-Premise / Máy chủ nội bộ CPC1HN** nếu mở rộng đa người dùng (Phase 5).
 > 4. **Định tuyến Mô hình, DeepSeek dự phòng, Quản lý Key theo Provider & Đo Token (Giai đoạn 3):** Lưu `model_routing_config.json` & `token_usage.json` cục bộ từng máy; tích hợp sẵn **DeepSeek** (`deepseek-flash` có Vision + `deepseek-v4-pro` suy luận sâu); quản lý API key theo **Nhà cung cấp** không cần chọn mô hình trước; gỡ chọn mô hình ở Bước 1; tập trung đo lường chi tiết token tiêu thụ theo từng mô hình (bỏ UI đặt hạn mức) kèm **Giám sát Realtime mô hình đang chạy**; tự động khởi động lại/tải lại trình duyệt ngay sau cập nhật GitHub và thông báo bản mới chủ động tới từng máy.
 > 5. **Thực thi cuốn chiếu từng giai đoạn:** Mỗi giai đoạn bên dưới được đóng gói trọn vẹn để duyệt và chạy **từng giai đoạn một**.
 
@@ -24,15 +24,18 @@
 | **Giai đoạn 2** | Tái cấu trúc Kiến trúc, Mã hóa DPAPI, Updater Rollback, Gỡ API Sắp hết hạn & Context Caching | **26 mã kiểm toán** (`1 P0 · 9 P1 · 11 P2 · 5 P3` — tổng `70/75` đã đóng) | **Cao (trước `2026-06-01`)** | `✅ Hoàn thành` | `2026-12-09` |
 | **Giai đoạn 3** | Nâng cấp UX Kiểm nghiệm viên, Cài đặt Định tuyến + DeepSeek, Đo Token, Realtime AI Monitor, Key theo Provider, Auto-Restart, Thông báo bản mới & Tối ưu Chi phí Token (`3.14`–`3.18`) | **5 mã kiểm toán** + **14 tính năng & tối ưu mới** (`3.5`–`3.18` — tổng `75/75` đã đóng) | **Trung bình – Cao** | `✅ Hoàn thành` | `2026-12-09` |
 | **Giai đoạn 3.5** | Bảo trì & Vá lỗi Vận hành (XML-escape Header/Footer Word, lọc ký tự điều khiển XML & sửa test ngày động `3.19`) | **1 hotfix vận hành** (`3.19`) | **Khẩn cấp** | `✅ Hoàn thành` | `2026-12-15` |
-| **Giai đoạn 4** | Kiến trúc Nội bộ CPC1HN Thế hệ Mới (On-Premise FastAPI + ALCOA+ Audit Trail + Batch COA) | Định hướng mở rộng | **Dài hạn (tùy chọn)** | `⬜ Chưa thực hiện` | — |
-| **TỔNG CỘNG** | **Toàn bộ hệ thống Desktop Hardened (`3.8/10` → `≥ 8.5/10`)** | **75 / 75 lỗi kiểm toán (100%)** + 17 tính năng, tối ưu & vá lỗi | — | `5 / 6 Giai đoạn` | `2026-12-15` |
+| **Giai đoạn 4** | **Nâng tầm Trí tuệ Phân tích Dược điển, Bóc tách Dữ liệu & Tối ưu Chi phí Sâu (`4.1`–`4.9`)** *(Hybrid Neuro-Symbolic, PDF Layout + OCR Gate, Lọc `Delete:` USP-NF, Kho Chương chung, Đại số Giới hạn/Nền tính, `response_schema`, Persistent Cache `0` token, Provenance Dual PDF & Vòng học Step 3)* | **9 hạng mục nâng cấp cốt lõi** (`4.1`–`4.9`) | **Cao** | `✅ Hoàn thành` | `2026-12-15` |
+| **Giai đoạn 5** | Kiến trúc Nội bộ CPC1HN Thế hệ Mới (On-Premise FastAPI + ALCOA+ Audit Trail + Batch COA) | Định hướng mở rộng | **Dài hạn (tùy chọn)** | `⬜ Chưa thực hiện` | — |
+| **TỔNG CỘNG** | **Toàn bộ hệ thống Desktop Hardened + Trí tuệ Neuro-Symbolic Thế hệ 4 (`302/302` tests)** | **75 / 75 lỗi kiểm toán (100%)** + 17 tính năng/vá lỗi + 9 hạng mục Phase 4 | — | `6 / 7 Giai đoạn` | `2026-12-15` |
 
 ```mermaid
 flowchart LR
     P0["Giai doan 0: Git Hygiene, P0 Hotfix & Google AI Models"] --> P1["Giai doan 1: Core Logic, Word OOXML, SDK & Offline Tests"]
     P1 --> P2["Giai doan 2: Refactor, DPAPI, Updater, Caching & Deprecation"]
     P2 --> P3["Giai doan 3: Review-by-Exception, PDF Viewer, Model Routing & Token Tracker"]
-    P3 --> P4["Giai doan 4: On-Premise FastAPI, ALCOA+ & Batch COA"]
+    P3 --> P35["Giai doan 3.5: XML Header/Footer Hotfix (3.19)"]
+    P35 --> P4["Giai doan 4: Tri tue Duoc dien, Neuro-Symbolic & Toi uu Chi phi Sau (4.1-4.9)"]
+    P4 --> P5["Giai doan 5: On-Premise FastAPI, ALCOA+ & Batch COA"]
 ```
 
 ### Phạm vi Kiểm toán Gốc (4 Miền — 75 Mã lỗi Đã Khép 100%)
@@ -557,10 +560,34 @@ python -B -m unittest discover -s Test -p "test_*.py" -v
 
 ---
 
-## GIAI ĐOẠN 4 — Định hướng Phát triển Tiếp theo (Kiến trúc Nội bộ CPC1HN — Không dùng Cloudflare)
+## GIAI ĐOẠN 4 — Nâng tầm Trí tuệ Phân tích Dược điển, Bóc tách Dữ liệu & Tối ưu Chi phí Sâu (`4.1`–`4.9`)
 
-- **Trạng thái:** `⬜ Chưa thực hiện` *(Mở rộng tùy chọn sau khi Giai đoạn 0–3 vận hành ổn định)*
-- **Điều kiện tiên quyết:** Lõi `core/processing/*` và `core/word_exporter.py` đã tách sạch khỏi Streamlit (sau Giai đoạn 2–3).
+- **Trạng thái:** `✅ Hoàn thành (2026-12-15)`
+- **Mục tiêu cốt lõi (Hybrid Neuro-Symbolic Architecture):**
+  1. **Bóc tách PDF/DOCX & Tiền xử lý Dược điển Xác định (`0` token cho phần cấu trúc):** Phân loại từng trang PDF (`digital` | `hybrid_visual` | `scanned_or_garbage_ocr`), chặn lớp OCR hỏng (ví dụ `COA Potassium Sorbate.pdf` với nhiễu `53.29%` trên nền ảnh `100%`), tái gắn chỉ số dưới/trên `Type3` (`C6H7KO2`, `r_U/r_S`, `V_S`, `V_B`), trích bảng chuẩn `lines_strict`, loại `100%` khối `Delete the following:` USP-NF trước khi gọi AI, cắt chuyên luận dài (`slice_monograph_for_batch`), tra cứu Kho Chương chung (`general_chapters_kb.py`), trích bảng COA số sạch (`0` token), và nâng cấp `docx_omml_parser.py` (duyệt XML `w:p`/`w:tbl`/`w:sdt`, loại `<w:del>`, mở rộng OMML `<m:bar>`/`<m:acc>`/`<m:func>`/`<m:m>`/`<m:eqArr>`/`<m:sPre>`).
+  2. **Đối chiếu & Kiểm định Ngữ nghĩa – Số học Xác định (Neuro-Symbolic):** Xây dựng `limit_comparator.py` (đại số khoảng, quy đổi `%`/`ppm`/`mg/kg`/`µg/g`/`ppb`, bảo vệ khác đơn vị và khác nền tính `dried` vs `anhydrous`, xử lý đa điều kiện & đa nguồn), chạy **Deterministic Pre-Pass** & **Neuro-Symbolic Post-Override** trong `tcnl_reconciler.py`, vá bẫy `CriteriaMatcher` / `_validate_scanned_criteria` / `_entries_match`, mở rộng `criteria_master.json`, điền `29/29` `tu_khoa_khoi_tao` trong `sop_reference_library.json`, chuẩn hóa `style_examples_library.json`, liên kết `568` thuốc thử + chuẩn `RS`/`CRS` tại `reagent_linker.py` (read-only) và kiểm định SOP 5 trục tại `sop_qc_checker.py`.
+  3. **Structured Outputs (`response_schema`), Persistent Cache & Tối ưu Chi phí Sâu:** Thêm `schemas.py` bọc `{"items": [...]}` kèm provenance cho Gemini/OpenAI/DeepSeek, `extraction_cache.py` (SQLite WAL `extraction_cache.db`, được `.gitignore` & `core/updater.py` bảo vệ), giữ nguyên LaTeX trong `json_repair.py`, xử lý `MaxTokensTruncatedError` tự chia đôi lô, tinh gọn prompt + sửa phình 7 khóa `dinh_tinh`/COA ở HSNL v2, tùy chọn VN-First Tier 3 song ngữ (`optimize_bilingual_via_tier3`), `Complexity Scorer` (`enable_auto_smart_routing`) trong `core/model_routing.py`, và bảng giá tự chuyển mốc `2027-01-01` + DeepSeek peak-hour trong `core/token_tracker.py`.
+  4. **Giao diện Provenance Dual PDF, Bảng QC & Vòng học Step 3:** Chip nguồn nhảy thẳng trang + vẽ highlight `Bbox` trên Dual PDF Viewer (render lười không giới hạn 6 trang), toggle `pdf_mode` Bước 1, bảng `sop_qc_checker` & danh mục `reagent_linker` ở Bước 3, nút **"💾 Lưu cải tiến vào Thư viện"**, toggle Tab 3 trong `ui_api_key.py`, và vá `_search_sop()` + bơm `<ACTIVE_DOSSIER_CONTEXT>` trong `ui_tro_ly.py`.
+- **Checklist Chi tiết đã hoàn thành:**
+  - [x] **4.1 `[ING-LAYOUT]`** [core/processing/file_ingestion.py](core/processing/file_ingestion.py), [core/processing/docx_omml_parser.py](core/processing/docx_omml_parser.py), [core/ai_handler.py](core/ai_handler.py), [core/processing/tcnl_ui_logic.py](core/processing/tcnl_ui_logic.py)
+  - [x] **4.2 `[PHARMA-PARSE]`** [core/processing/pharmacopoeia_parser.py](core/processing/pharmacopoeia_parser.py), [core/processing/general_chapters_kb.py](core/processing/general_chapters_kb.py), [core/processing/prompt_builders.py](core/processing/prompt_builders.py)
+  - [x] **4.3 `[NEURO-RECON]`** [core/processing/limit_comparator.py](core/processing/limit_comparator.py), [core/processing/tcnl_reconciler.py](core/processing/tcnl_reconciler.py), [core/processing/tcnl_ui_logic.py](core/processing/tcnl_ui_logic.py)
+  - [x] **4.4 `[MATCH-VALIDATE]`** [core/processing/criteria_matcher.py](core/processing/criteria_matcher.py), [core/processing/tcnl_scanner.py](core/processing/tcnl_scanner.py), [core/processing/tcnl_reconciler.py](core/processing/tcnl_reconciler.py), [criteria_master.json](criteria_master.json)
+  - [x] **4.5 `[KB-SOP-REAGENT-QC]`** [sop_reference_library.json](sop_reference_library.json), [style_examples_library.json](style_examples_library.json), [core/processing/style_cache.py](core/processing/style_cache.py), [core/processing/tcnl_ui_logic.py](core/processing/tcnl_ui_logic.py), [core/processing/reagent_linker.py](core/processing/reagent_linker.py), [core/processing/sop_qc_checker.py](core/processing/sop_qc_checker.py)
+  - [x] **4.6 `[AI-STRUCT-CACHE]`** [core/processing/schemas.py](core/processing/schemas.py), [core/processing/extraction_cache.py](core/processing/extraction_cache.py), [core/processing/json_repair.py](core/processing/json_repair.py), [core/ai_handler.py](core/ai_handler.py), [core/updater.py](core/updater.py), [.gitignore](.gitignore)
+  - [x] **4.7 `[AI-PROMPT-ECON]`** [core/processing/prompt_builders.py](core/processing/prompt_builders.py), [core/processing/hsnl_extractor.py](core/processing/hsnl_extractor.py), [core/processing/tcnl_scanner.py](core/processing/tcnl_scanner.py), [core/processing/tcnl_reconciler.py](core/processing/tcnl_reconciler.py), [core/model_routing.py](core/model_routing.py), [core/token_tracker.py](core/token_tracker.py), [core/doc_processor.py](core/doc_processor.py)
+  - [x] **4.8 `[UX-PROVENANCE-LOOP]`** [ui_modules/ui_tcnl.py](ui_modules/ui_tcnl.py), [ui_modules/ui_ho_so.py](ui_modules/ui_ho_so.py), [ui_modules/ui_tro_ly.py](ui_modules/ui_tro_ly.py), [ui_modules/ui_api_key.py](ui_modules/ui_api_key.py), [ui_modules/ui_chi_tieu.py](ui_modules/ui_chi_tieu.py), [ui_modules/ui_phong_cach.py](ui_modules/ui_phong_cach.py), [ui_modules/ui_reagent.py](ui_modules/ui_reagent.py), [ui_modules/ui_thu_vien.py](ui_modules/ui_thu_vien.py)
+  - [x] **4.9 `[QA-PHASE4]`** [Test/test_pharmacopoeia_parser.py](Test/test_pharmacopoeia_parser.py), [Test/test_limit_comparator.py](Test/test_limit_comparator.py), [Test/test_schemas_and_cache.py](Test/test_schemas_and_cache.py), [Test/test_reagent_linker_and_qc.py](Test/test_reagent_linker_and_qc.py), [Test/test_phase4_challenger_regressions.py](Test/test_phase4_challenger_regressions.py), [Test/test_phase4_challenger_regressions2.py](Test/test_phase4_challenger_regressions2.py)
+- **Kiểm chứng Giai đoạn 4:**
+  - `python -B -m unittest discover -s Test -p "test_*.py" -v` → **302 / 302 tests OK** (`50.417s`, gồm `234` baseline + `68` tests mới Phase 4).
+  - `py_compile` **76 / 76** file Python **0 lỗi**; `core/doc_processor.py` **104 dòng** (`< 150`, `0` `def` trùng lặp); `reagent_library.json` nguyên vẹn **568** mục; **0** circular/cross-UI imports, **0** vi phạm UI hygiene, `TrackedSensitiveCount == 0`.
+
+---
+
+## GIAI ĐOẠN 5 — Định hướng Phát triển Tiếp theo (Kiến trúc Nội bộ CPC1HN — Không dùng Cloudflare)
+
+- **Trạng thái:** `⬜ Chưa thực hiện` *(Mở rộng tùy chọn sau khi Giai đoạn 0–4 vận hành ổn định)*
+- **Điều kiện tiên quyết:** Lõi `core/processing/*` và `core/word_exporter.py` đã tách sạch khỏi Streamlit và đạt chuẩn Neuro-Symbolic + Structured Outputs (sau Giai đoạn 2–4).
 - **Định hướng cốt lõi (100% On-Premise / Mạng nội bộ CPC1HN — Không phụ thuộc Cloudflare):**
   1. **Giữ trọn lõi Python tinh nhuệ:** Kế thừa nguyên vẹn `core/processing/*`, `core/word_exporter.py` (OOXML chuẩn GMP 237/166 biến) và `pymupdf` — không tốn công viết lại hay đánh mất định dạng sang JS `docxtemplater`.
   2. **Mở rộng đa người dùng nội bộ (tùy chọn khi cần chia sẻ cả phòng QC):**
@@ -571,8 +598,8 @@ python -B -m unittest discover -s Test -p "test_*.py" -v
      - Sao lưu tự động có mã hóa ra ổ mạng **NAS công ty** (hoặc Google Drive qua Service Account nếu cần) với chính sách lưu trữ dài hạn **5–10+ năm** (tuyệt đối không tự động xóa sau 1 năm).
   4. **Xử lý Hàng loạt Batch COA (20–50 file cùng lúc):**
      - Chuyển `ThreadPoolExecutor` sang `client.aio` dùng chung kết nối và tích hợp **Gemini Batch API (`client.batches.create`)** giảm **50% chi phí token**, xuất trọn bộ thành 1 tệp `.zip` hồ sơ Word chuẩn GMP.
-- **Ghi chú dọn dẹp bản nháp Cloudflare cũ:** Khi bắt đầu Giai đoạn 0 hoặc 4, có thể xóa/lưu trữ riêng tệp untracked `implementation_plan.md` hiện có trong workspace để tránh nhầm lẫn với định hướng nội bộ này.
-- **Nhật ký Hoàn thành Giai đoạn 4:** *(Chưa thực hiện).*
+- **Ghi chú dọn dẹp bản nháp Cloudflare cũ:** Khi bắt đầu Giai đoạn 5, có thể xóa/lưu trữ riêng tệp untracked `implementation_plan.md` hiện có trong workspace để tránh nhầm lẫn với định hướng nội bộ này.
+- **Nhật ký Hoàn thành Giai đoạn 5:** *(Chưa thực hiện).*
 
 ---
 

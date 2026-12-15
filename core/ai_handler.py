@@ -6,6 +6,18 @@ import logging
 import random
 import threading
 import time
+
+
+class MaxTokensTruncatedError(RuntimeError):
+    """Raised when an AI response is truncated due to reaching max_tokens/MAX_TOKENS."""
+
+    def __init__(self, partial_text: str = "", model: str = "", message: str | None = None):
+        self.partial_text = partial_text or ""
+        self.model = model or ""
+        msg = message or f"Response from model '{self.model}' was truncated (MAX_TOKENS)."
+        super().__init__(msg)
+
+
 from google import genai
 from google.genai import types
 import openai
@@ -27,6 +39,11 @@ from core.model_routing import (
     load_routing_config,
 )
 from core.processing.prompt_builders import STATIC_PROMPT_BOUNDARY
+from core.processing.schemas import (
+    compact_schema_hint,
+    to_gemini_schema,
+    to_openai_response_format,
+)
 from core.token_tracker import (
     extract_google_usage,
     extract_openai_usage,
@@ -303,30 +320,48 @@ def _build_thinking_config(target_model: str, thinking_level) -> types.ThinkingC
     return None
 
 
-def _check_finish_reason_max_tokens(response, target_model: str) -> None:
-    """Log a warning if response.candidates[0].finish_reason indicates MAX_TOKENS truncation."""
+def _check_finish_reason_max_tokens(response, target_model: str) -> bool:
+    """Log a warning and return True if response finish_reason indicates max_tokens truncation."""
     try:
         candidates = getattr(response, "candidates", None)
-        if not candidates:
-            return
-        finish_reason = getattr(candidates[0], "finish_reason", None)
-        if finish_reason is None:
-            return
-        if (
-            finish_reason == types.FinishReason.MAX_TOKENS
-            or str(finish_reason).upper().endswith("MAX_TOKENS")
-        ):
-            logger.warning(
-                "Response from model '%s' may be truncated (finish_reason=%s).",
-                target_model,
-                finish_reason,
-            )
+        if candidates:
+            finish_reason = getattr(candidates[0], "finish_reason", None)
+            if finish_reason is not None and (
+                finish_reason == types.FinishReason.MAX_TOKENS
+                or str(finish_reason).upper().endswith("MAX_TOKENS")
+            ):
+                logger.warning(
+                    "Response from model '%s' may be truncated (finish_reason=%s).",
+                    target_model,
+                    finish_reason,
+                )
+                return True
+
+        choices = getattr(response, "choices", None)
+        if choices:
+            finish_reason = getattr(choices[0], "finish_reason", None)
+            if finish_reason is not None and str(finish_reason).strip().lower() == "length":
+                logger.warning(
+                    "Response from model '%s' may be truncated (finish_reason=%s).",
+                    target_model,
+                    finish_reason,
+                )
+                return True
     except Exception as e:
         logger.debug("Could not inspect finish_reason for %s: %s", target_model, e)
+    return False
 
 
-def _extract_pdf_for_openai(pdf_bytes: bytes, file_label: str) -> list[dict]:
-    """Extract PDF text via PyMuPDF; if < 40 chars (scanned), render up to 6 pages as PNG image_url parts."""
+def _extract_pdf_for_openai(pdf_bytes: bytes, file_label: str, max_vision_pages: int = 6) -> list[dict]:
+    """Extract PDF text/images for OpenAI/DeepSeek; delegates to file_ingestion when available."""
+    try:
+        import core.processing.file_ingestion as file_ingestion
+        ext_fn = getattr(file_ingestion, "extract_pdf_for_openai_parts", None)
+        if callable(ext_fn):
+            return ext_fn(pdf_bytes, file_label, max_vision_pages=max_vision_pages)
+    except Exception as exc:
+        logger.debug("file_ingestion.extract_pdf_for_openai_parts fallback: %s", exc)
+
     import fitz
 
     parts = []
@@ -340,7 +375,8 @@ def _extract_pdf_for_openai(pdf_bytes: bytes, file_label: str) -> list[dict]:
                 "text": f"Nội dung PDF {file_label}:\n{extracted_text}",
             })
         else:
-            max_pages = min(6, len(doc))
+            limit = max_vision_pages if (max_vision_pages and max_vision_pages > 0) else len(doc)
+            max_pages = min(limit, len(doc))
             for page_idx in range(max_pages):
                 pix = doc[page_idx].get_pixmap(dpi=150)
                 png_b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
@@ -676,7 +712,8 @@ def _build_google_contents_and_config(
         if (is_gemini or is_gemma_4) and is_json:
             config_args["response_mime_type"] = "application/json"
         if response_schema is not None and (is_gemini or is_gemma_4):
-            config_args["response_schema"] = response_schema
+            gemini_schema = to_gemini_schema(response_schema) if isinstance(response_schema, dict) else response_schema
+            config_args["response_schema"] = gemini_schema
             config_args.setdefault("response_mime_type", "application/json")
 
         static_prefix, dynamic_tail = _split_system_instruction(system_instruction)
@@ -886,6 +923,7 @@ def call_ai_engine(
     fallback_models=None,
     task_label: str | None = None,
     use_explicit_cache: bool = False,
+    raise_on_max_tokens: bool = False,
 ):
     """
     Hàm gọi LLM đa nền tảng (Google API, DeepSeek, OpenAI).
@@ -1062,7 +1100,7 @@ def call_ai_engine(
                                         model=actual_model, contents=contents, config=config
                                     )
                             latency_ms = round((time.perf_counter() - t0) * 1000)
-                            _check_finish_reason_max_tokens(response, actual_model)
+                            is_truncated = _check_finish_reason_max_tokens(response, actual_model)
                             raw_text = response.text if response.text else "{}"
                             if is_gemma and is_json and raw_text:
                                 raw_text = _strip_gemma_json_fences(raw_text)
@@ -1077,22 +1115,27 @@ def call_ai_engine(
                                 latency_ms=latency_ms,
                                 **usage,
                             )
+                            trunc_err = f"MAX_TOKENS truncated ({actual_model})" if (raise_on_max_tokens and is_truncated) else None
                             finish_ai_call(
                                 call_id,
                                 provider=cand_provider,
                                 actual_model=actual_model,
-                                status="success",
+                                status="error" if trunc_err else "success",
                                 input_tokens=usage.get("input_tokens", 0),
                                 cached_tokens=usage.get("cached_input_tokens", 0),
                                 output_tokens=usage.get("output_tokens", 0),
                                 thinking_tokens=usage.get("thinking_tokens", 0),
                                 total_tokens=usage.get("total_tokens", 0),
                                 latency_ms=latency_ms,
-                                error=None,
+                                error=trunc_err,
                             )
                             call_finished = True
                             _mark_key_success(cand_provider, actual_model, key)
+                            if raise_on_max_tokens and is_truncated:
+                                raise MaxTokensTruncatedError(raw_text, actual_model)
                             return raw_text
+                        except MaxTokensTruncatedError:
+                            raise
                         except Exception as e:
                             if _is_quota_429_error(e):
                                 _mark_key_cooldown(cand_provider, key, e)
@@ -1115,18 +1158,36 @@ def call_ai_engine(
                     for attempt in range(2):
                         try:
                             client = _build_openai_or_deepseek_client(cand_provider, key)
+                            msg_user_content = openai_messages_content
+                            if is_json and response_schema is not None and cand_provider == "DeepSeek" and isinstance(response_schema, dict):
+                                schema_hint = compact_schema_hint(response_schema)
+                                if schema_hint and isinstance(msg_user_content, list) and msg_user_content:
+                                    msg_user_content = [dict(part) if isinstance(part, dict) else part for part in msg_user_content]
+                                    last_part = msg_user_content[-1]
+                                    if isinstance(last_part, dict) and last_part.get("type") == "text":
+                                        last_part["text"] = f"{last_part.get('text', '')}\n\n{schema_hint}"
+
                             openai_kwargs = {
                                 "model": actual_model,
                                 "messages": [
                                     {"role": "system", "content": openai_system_msg},
-                                    {"role": "user", "content": openai_messages_content},
+                                    {"role": "user", "content": msg_user_content},
                                 ],
                                 "temperature": effective_temperature,
                             }
                             if effective_max_output_tokens is not None:
                                 openai_kwargs["max_tokens"] = effective_max_output_tokens
                             if is_json:
-                                if not expects_array:
+                                if response_schema is not None and isinstance(response_schema, dict):
+                                    if cand_provider == "OpenAI":
+                                        openai_kwargs["response_format"] = to_openai_response_format(
+                                            response_schema,
+                                            name="qc_ai_output",
+                                            strict=False,
+                                        )
+                                    else:
+                                        openai_kwargs["response_format"] = {"type": "json_object"}
+                                elif not expects_array:
                                     openai_kwargs["response_format"] = {"type": "json_object"}
                             else:
                                 openai_kwargs["response_format"] = {"type": "text"}
@@ -1134,6 +1195,8 @@ def call_ai_engine(
                             t0 = time.perf_counter()
                             response = client.chat.completions.create(**openai_kwargs)
                             latency_ms = round((time.perf_counter() - t0) * 1000)
+                            is_truncated = _check_finish_reason_max_tokens(response, actual_model)
+                            raw_text = response.choices[0].message.content or "{}"
 
                             usage = extract_openai_usage(response)
                             record_token_usage(
@@ -1145,22 +1208,27 @@ def call_ai_engine(
                                 latency_ms=latency_ms,
                                 **usage,
                             )
+                            trunc_err = f"MAX_TOKENS truncated ({actual_model})" if (raise_on_max_tokens and is_truncated) else None
                             finish_ai_call(
                                 call_id,
                                 provider=cand_provider,
                                 actual_model=actual_model,
-                                status="success",
+                                status="error" if trunc_err else "success",
                                 input_tokens=usage.get("input_tokens", 0),
                                 cached_tokens=usage.get("cached_input_tokens", 0),
                                 output_tokens=usage.get("output_tokens", 0),
                                 thinking_tokens=usage.get("thinking_tokens", 0),
                                 total_tokens=usage.get("total_tokens", 0),
                                 latency_ms=latency_ms,
-                                error=None,
+                                error=trunc_err,
                             )
                             call_finished = True
                             _mark_key_success(cand_provider, actual_model, key)
-                            return response.choices[0].message.content or "{}"
+                            if raise_on_max_tokens and is_truncated:
+                                raise MaxTokensTruncatedError(raw_text, actual_model)
+                            return raw_text
+                        except MaxTokensTruncatedError:
+                            raise
                         except Exception as e:
                             if _is_quota_429_error(e):
                                 _mark_key_cooldown(cand_provider, key, e)
@@ -1844,6 +1912,7 @@ def call_ai_engine_parallel(tasks, max_workers=4):
                 fallback_models=task.get("fallback_models"),
                 task_label=task.get("task_label"),
                 use_explicit_cache=bool(task.get("use_explicit_cache", False)),
+                raise_on_max_tokens=bool(task.get("raise_on_max_tokens", False)),
             )
             return (idx, result, None)
         except Exception as e:

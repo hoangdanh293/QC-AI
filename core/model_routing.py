@@ -408,6 +408,8 @@ def default_routing_config() -> dict[str, Any]:
         "preset": "balanced",
         "enable_auto_fallback": True,
         "allow_cross_provider_fallback": False,
+        "enable_auto_smart_routing": True,
+        "optimize_bilingual_via_tier3": True,
         "global_fallback_order": list(DEFAULT_GLOBAL_FALLBACK_ORDER),
         "monthly_token_limits": {},
         "tiers": copy.deepcopy(PRESETS["balanced"]["tiers"]),
@@ -439,6 +441,8 @@ def _normalize_routing_config(raw: Any, *, detect_custom: bool = False) -> dict[
         "preset": preset,
         "enable_auto_fallback": bool(raw.get("enable_auto_fallback", True)),
         "allow_cross_provider_fallback": bool(raw.get("allow_cross_provider_fallback", False)),
+        "enable_auto_smart_routing": bool(raw.get("enable_auto_smart_routing", True)),
+        "optimize_bilingual_via_tier3": bool(raw.get("optimize_bilingual_via_tier3", True)),
         "global_fallback_order": _sanitize_global_fallback_order(raw.get("global_fallback_order")),
         "monthly_token_limits": _sanitize_monthly_limits(raw.get("monthly_token_limits")),
         "tiers": normalized_tiers,
@@ -503,6 +507,8 @@ def apply_preset(
         if preserve_limits_and_flags:
             new_cfg["enable_auto_fallback"] = current["enable_auto_fallback"]
             new_cfg["allow_cross_provider_fallback"] = current["allow_cross_provider_fallback"]
+            new_cfg["enable_auto_smart_routing"] = current.get("enable_auto_smart_routing", True)
+            new_cfg["optimize_bilingual_via_tier3"] = current.get("optimize_bilingual_via_tier3", True)
             new_cfg["global_fallback_order"] = list(current["global_fallback_order"])
             new_cfg["monthly_token_limits"] = dict(current["monthly_token_limits"])
 
@@ -649,4 +655,98 @@ def resolve_task_execution(
         "max_output_tokens": tier_cfg.get("max_output_tokens"),
         "enable_auto_fallback": bool(cfg.get("enable_auto_fallback", True)),
         "allow_cross_provider_fallback": bool(cfg.get("allow_cross_provider_fallback", False)),
+        "enable_auto_smart_routing": bool(cfg.get("enable_auto_smart_routing", True)),
+        "optimize_bilingual_via_tier3": bool(cfg.get("optimize_bilingual_via_tier3", True)),
     }
+
+
+def compute_complexity_score(
+    metrics: dict[str, Any] | None = None,
+    *,
+    has_usp_revision: bool = False,
+    has_hplc_or_multiproc: bool = False,
+    criteria_count: int = 0,
+    has_scanned_or_noisy_ocr: bool = False,
+    ambiguous_ratio: float = 0.0,
+) -> dict[str, Any]:
+    """
+    Deterministic complexity scorer (< 20 ms):
+      Score = 3*I(USP_Revision) + 2*I(HPLC_or_MultiProc) + 2*I(N_crit > 12)
+            + 2*I(Scanned_or_NoisyOCR) + 2*I(AmbigRatio > 0.25)
+    `Score <= 2` -> `"fast"` tier recommendation; `Score >= 3` -> `"standard"`.
+    """
+    if isinstance(metrics, dict):
+        has_usp_revision = bool(metrics.get("has_usp_revision", has_usp_revision))
+        has_hplc_or_multiproc = bool(metrics.get("has_hplc_or_multiproc", has_hplc_or_multiproc))
+        criteria_count = int(metrics.get("criteria_count", criteria_count) or 0)
+        has_scanned_or_noisy_ocr = bool(metrics.get("has_scanned_or_noisy_ocr", has_scanned_or_noisy_ocr))
+        ambiguous_ratio = float(metrics.get("ambiguous_ratio", ambiguous_ratio) or 0.0)
+
+    reasons: list[str] = []
+    score = 0
+    if has_usp_revision:
+        score += 3
+        reasons.append("USP_Revision (+3)")
+    if has_hplc_or_multiproc:
+        score += 2
+        reasons.append("HPLC_or_MultiProc (+2)")
+    if int(criteria_count or 0) > 12:
+        score += 2
+        reasons.append(f"N_crit={criteria_count}>12 (+2)")
+    if has_scanned_or_noisy_ocr:
+        score += 2
+        reasons.append("Scanned_or_NoisyOCR (+2)")
+    if float(ambiguous_ratio or 0.0) > 0.25:
+        score += 2
+        reasons.append(f"AmbigRatio={ambiguous_ratio:.2f}>0.25 (+2)")
+
+    return {
+        "score": score,
+        "tier_recommendation": "fast" if score <= 2 else "standard",
+        "reasons": reasons,
+    }
+
+
+def resolve_smart_routing(
+    task_tier: str,
+    complexity_score: int | dict[str, Any],
+    *,
+    active_providers: set[str] | list[str] | tuple[str, ...] | None = None,
+    config_path: str | os.PathLike | None = None,
+) -> dict[str, Any]:
+    """
+    Downscale `reasoning` / `extraction` to `fast` ONLY when:
+      - `enable_auto_smart_routing=True`
+      - `preset != "max_accuracy"`
+      - `complexity_score <= 2`
+    """
+    tier_key = str(task_tier or "").strip().lower()
+    if tier_key not in TIER_ORDER:
+        tier_key = "extraction"
+
+    if isinstance(complexity_score, dict):
+        score_val = int(complexity_score.get("score", 0) or 0)
+    else:
+        score_val = int(complexity_score or 0)
+
+    cfg = load_routing_config(config_path=config_path)
+    preset = str(cfg.get("preset") or "balanced").strip().lower()
+    smart_enabled = bool(cfg.get("enable_auto_smart_routing", True))
+
+    should_downscale = (
+        smart_enabled
+        and preset != "max_accuracy"
+        and score_val <= 2
+        and tier_key in ("reasoning", "extraction")
+    )
+    effective_tier = "fast" if should_downscale else tier_key
+    resolved = resolve_task_execution(
+        effective_tier,
+        active_providers=active_providers,
+        config_path=config_path,
+    )
+    resolved["requested_tier"] = tier_key
+    resolved["effective_tier"] = effective_tier
+    resolved["smart_routed"] = effective_tier != tier_key
+    resolved["complexity_score"] = score_val
+    return resolved

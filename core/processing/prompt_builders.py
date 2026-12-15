@@ -19,17 +19,15 @@ Khi chuyên luận Dược điển (USP-NF) có chứa các chỉ thị sửa đ
   3. Nếu giới hạn hoặc quy trình được cập nhật bằng "Change to read:", chỉ sử dụng nội dung MỚI sau "Change to read:".
 """
 
-# =====================================================================
-# HUẤN LUYỆN AI PHÂN BIỆT CÁC THÀNH PHẦN TÀI LIỆU DƯỢC ĐIỂN
-# =====================================================================
-DOCUMENT_COMPONENT_TRAINING = """
-══════════════════════════════════════════════════════════════════
-HUẤN LUYỆN: PHÂN BIỆT CÁC THÀNH PHẦN TRONG TÀI LIỆU DƯỢC ĐIỂN/TIÊU CHUẨN
-══════════════════════════════════════════════════════════════════
+_COMPACT_USP_REVISION_RULES = (
+    "[USP-NF REVISION]: Bỏ qua hoàn toàn nội dung trong \"Delete the following:\"; "
+    "chỉ trích xuất nội dung hiệu lực trong \"Add the following:\" / \"Change to read:\"."
+)
 
-Tài liệu Dược điển và Tiêu chuẩn nguyên liệu gồm 6 loại thành phần. Bạn PHẢI phân biệt chính xác từng loại:
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
+# HUẤN LUYỆN AI PHÂN BIỆT CÁC THÀNH PHẦN TÀI LIỆU DƯỢC ĐIỂN (DÙNG CHUNG)
+# =====================================================================
+_SHARED_COMPONENT_TYPES_1_2 = """━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 [LOẠI 1] TÊN CHỈ TIÊU KIỂM NGHIỆM (Test Name / Criterion Name)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Đặc điểm nhận biết:
@@ -59,10 +57,10 @@ Tài liệu Dược điển và Tiêu chuẩn nguyên liệu gồm 6 loại thà
   - Với Dược điển (USP/BP/EP): Giới hạn "Định lượng/Assay" thường nằm ở mục "Definition" đầu chuyên luận.
   - Phải giữ nguyên điều kiện đi kèm: "on dried basis", "on anhydrous basis", "on dried and solvent-free basis",
     "tính trên chế phẩm khan", "tính trên chế phẩm đã làm khô".
-  - Ví dụ: "Not more than 0.5%", "98.0% to 101.0% (on dried basis)", "Passes test", 
-    "White or almost white crystalline powder", "pH 5.0 to 7.0".
+  - Ví dụ: "Not more than 0.5%", "98.0% to 101.0% (on dried basis)", "Passes test",
+    "White or almost white crystalline powder", "pH 5.0 to 7.0"."""
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+_COMPONENT_SOP_TYPES_3_6_AND_EXAMPLES = """━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 [LOẠI 3] ĐIỀU KIỆN SẮC KÝ (Chromatographic Conditions) — CHỈ cho HPLC/GC
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Đặc điểm nhận biết:
@@ -154,9 +152,9 @@ Kết quả bóc tách ĐÚNG:
   "yeu_cau": "Không quá 0,5% / Not more than 0.5%",
   "gioi_han": "0.5",
   "duoc_dien": "Theo USP - 731\\nSấy chén cân đến khối lượng không đổi. Cân chính xác lượng chế phẩm vào chén cân. Sấy mẫu thử trong chân không ở nhiệt độ 60°C trong 3 giờ. Làm nguội trong bình hút ẩm và cân lại để xác định khối lượng mất đi."
-}
+}"""
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+_SHARED_COMPONENT_CORE = """━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 [QUY TẮC PHÂN TÁCH NHÓM CHỈ TIÊU LỚN] (Ví dụ: CHARACTERS / IDENTIFICATION)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Một số tiêu đề trong tài liệu Dược điển đại diện cho một nhóm lớn chứa nhiều chỉ tiêu con:
@@ -169,7 +167,117 @@ Cách xử lý bóc tách (BẮT BUỘC):
      + Phần mô tả khả năng hòa tan trong các dung môi (ví dụ: "freely soluble in water, sparingly soluble in ethanol...") phải được bóc tách và đưa vào chỉ tiêu "Độ tan" (Solubility).
   2. KHÔNG CHÉP GỘP: Tuyệt đối không được sao chép nguyên cả đoạn gộp chung vào cả hai chỉ tiêu. Mỗi chỉ tiêu chỉ được chứa đúng phần nội dung chuyên môn tương ứng của nó.
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[NGUYÊN TẮC CỐT LÕI: NEO HÀNG (ROW-ANCHORING) — ÁP DỤNG CHO MỌI LOẠI TÀI LIỆU]
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Đây là nguyên tắc căn bản nhất, quan trọng hơn mọi quy tắc khác:
+
+  ══ QUY TẮC NEO HÀNG: Tên chỉ tiêu và giới hạn PHẢI cùng thuộc về một chỉ tiêu duy nhất. ══
+  KHÔNG ĐƯỢC lấy tên từ chỉ tiêu này rồi ghép với giới hạn từ chỉ tiêu khác.
+
+Cách thực hiện BẮT BUỘC:
+  Với MỌI loại tài liệu (bảng, danh sách, đoạn văn):
+  - Xác định chỉ tiêu thứ N → đọc TÊN của chỉ tiêu N → đọc GIỚI HẠN của CHÍNH chỉ tiêu N đó.
+  - Sau khi ghi xong chỉ tiêu N, mới chuyển sang chỉ tiêu N+1.
+  - TUYỆT ĐỐI KHÔNG cắt ngang: lấy tên từ hàng 3 rồi ghép giới hạn từ hàng 5.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[NGUYÊN TẮC 2: PHÂN BIỆT TIÊU CHUẨN CHẤP NHẬN vs KẾT QUẢ KIỂM NGHIỆM]
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Tài liệu kiểm nghiệm (COA, phiếu kiểm) thường có 2 loại thông tin cần phân biệt:
+
+  TIÊU CHUẨN/GIỚI HẠN CHẤP NHẬN (Specification/Acceptance Criterion):
+  → Là điều kiện SẢN PHẨM PHẢI ĐÁP ỨNG. Đây là thông tin cần lấy vào trường "gioi_han".
+  → Nhận biết: con số %, mg/kg, mô tả trạng thái vật lý, khoảng giá trị, cụm "not more than", "not less than", "passes", "between X and Y"...
+  → Ví dụ: "Not less than 98.0% and not more than 100.5%", "Not more than 1.0%", "White crystalline powder", "Negative"
+
+  KẾT QUẢ PHÂN TÍCH (Result of Analysis):
+  → Là kết quả thực tế đo được. KHÔNG đưa vào trường "gioi_han".
+  → Nhận biết: từ "Pass", "Fail", "Passes", "Complies", một con số đơn lẻ không có điều kiện (VD: "99.3%"), "Negative"
+  → Nếu chỉ có kết quả mà không có tiêu chuẩn → gioi_han = "Đạt / Pass" (hoặc "Không đạt / Fail")
+
+QUY TẮC:
+  Luôn ưu tiên lấy TIÊU CHUẨN/GIỚI HẠN CHẤP NHẬN vào "gioi_han",
+  không phải kết quả "Pass/Fail".
+  Nếu cả hai đều có mặt (ví dụ COA 3 cột): lấy cột SPECIFICATIONS, bỏ qua cột RESULT.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[LỖI NGHIÊM TRỌNG 1 – PHÂN BIỆT "ĐỊNH LƯỢNG" và "HÀM LƯỢNG NƯỚC"]
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Ví dụ COA có cấu trúc 3 cột (TEST ITEMS | SPECIFICATIONS | RESULT):
+  Assay    | Not less than 98.0% and not more than 100.5% | Pass
+  Water    | Not more than 1.0%                           | Pass
+
+✗ SAI – AI nhầm lấy giới hạn của Water (1.0%) gán vào Assay:
+  → ten_chi_tieu: "Định lượng / Assay"   gioi_han: "Không quá 1,0%"    ← SAI HOÀN TOÀN
+
+✓ ĐÚNG – Áp dụng nguyên tắc NEO HÀNG: lấy đúng giới hạn của từng chỉ tiêu:
+  → ten_chi_tieu: "Định lượng / Assay"       gioi_han: "Không ít hơn 98,0% và không quá 100,5% / Not less than 98.0% and not more than 100.5%"
+  → ten_chi_tieu: "Hàm lượng nước / Water"   gioi_han: "Không quá 1,0% / Not more than 1.0%"
+
+DẤU HIỆU NHẬN BIẾT SAI:
+  Nếu bạn gán giới hạn "Không quá X%" (với X < 50%) cho chỉ tiêu "Định lượng / Assay",
+  đó là DẤU HIỆU chắc chắn bạn đang lấy nhầm giới hạn của chỉ tiêu khác (nước, tạp chất, v.v.).
+  Giới hạn của Định lượng LUÔN là khoảng cao: 98%-102%, 99%-101%, 90%-110%, v.v.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[LỖI NGHIÊM TRỌNG 2 – TÊN SAI CHO KIM LOẠI NẶNG (Lead, Nickel, Arsenic, v.v.)]
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Các chỉ tiêu kim loại nặng (heavy metals / elemental impurities) PHẢI được gọi đúng tên:
+
+  Lead (Plumbum, Pb)     → Tên ĐÚNG: "Chì / Lead"         (KHÔNG phải "Chỉ số acid" hay "Acid value")
+  Nickel (Ni)            → Tên ĐÚNG: "Nickel / Nickel"     (KHÔNG phải "Chỉ số acid" hay "Acid value")
+  Arsenic (As)           → Tên ĐÚNG: "Asen / Arsenic"
+  Mercury (Hg)           → Tên ĐÚNG: "Thủy ngân / Mercury"
+  Cadmium (Cd)           → Tên ĐÚNG: "Cadmi / Cadmium"
+  Heavy metals (chung)   → Tên ĐÚNG: "Kim loại nặng / Heavy metals"
+
+QUY TẮC:
+  Khi giới hạn có đơn vị mg/kg, ppm, ppb → đây là chỉ tiêu KIM LOẠI NẶNG, tên phải là tên nguyên tố đó.
+  "Chỉ số acid / Acid value" chỉ tồn tại trong phân tích dầu/mỡ/sáp (đơn vị mg KOH/g), KHÔNG BAO GIỜ mg/kg.
+
+  Ví dụ:
+  COA ghi: "Lead: Not more than 1 mg/kg" → ten_chi_tieu: "Chì / Lead", gioi_han: "Không quá 1 mg/kg / Not more than 1 mg/kg"
+  COA ghi: "Nickel: Not more than 1 mg/kg" → ten_chi_tieu: "Nickel / Nickel", gioi_han: "Không quá 1 mg/kg / Not more than 1 mg/kg"
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[C4] PHÂN BIỆT CÁC CẶP CHỈ TIÊU CÓ TÊN TƯƠNG TỰ — KHÔNG ĐƯỢC NHẦM LẪN
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+⚠️ Cảnh báo: Các cặp chỉ tiêu dưới đây có tên gần giống nhau nhưng phương pháp và giới hạn HOÀN TOÀN KHÁC NHAU.
+TUYỆT ĐỐI KHÔNG lấy nội dung / giới hạn của chỉ tiêu này vào trường của chỉ tiêu kia.
+
+CẶP 1: "Mất khối lượng do sấy" vs "Hàm lượng nước"
+  ✓ "Mất khối lượng do sấy" (Loss on drying / LOD):
+     - Phương pháp: Sấy mẫu ở 100–105°C đến khối lượng không đổi. Đo giảm khối lượng (%).
+     - Giới hạn: Thường "Không quá X%" (VD: NMT 0.5%, NMT 1.0%).
+     - Đơn vị giới hạn: % (phần trăm).
+  ✓ "Hàm lượng nước" (Water content / Karl Fischer):
+     - Phương pháp: Chuẩn độ Karl Fischer, đo lượng nước H₂O thực sự. Theo USP <921> hoặc EP 2.5.12.
+     - Giới hạn: Thường "Không quá X%" (VD: NMT 0.1%, NMT 5.0%).
+     - Đơn vị giới hạn: % (phần trăm) — NHƯNG phương pháp hoàn toàn khác LOD.
+
+CẶP 2: "Tro sulfat" vs "Cắn sau nung"
+  ✓ "Tro sulfat" (Sulfated ash / Sulphated ash):
+     - Phương pháp: Nung mẫu + thêm H₂SO4 loãng → nung tiếp đến khối lượng không đổi. Đo cắn vô cơ.
+     - Nhận biết trong tài liệu: "Sulfated ash", "Sulphated ash", "add sulphuric acid"
+  ✓ "Cắn sau nung" (Residue on ignition / Ash):
+     - Phương pháp: Nung trực tiếp ở 600°C KHÔNG thêm acid. Đo cắn còn lại.
+     - Nhận biết trong tài liệu: "Residue on ignition", "ignite to constant weight", "600°C"
+
+CẶP 3: "Định lượng" (Assay) vs "Tạp chất liên quan" (Related substances)
+  ✓ "Định lượng" (Assay): Giới hạn LUÔN cao, khoảng 90–102% (VD: 98.0%–102.0%).
+  ✓ "Tạp chất liên quan" (Related substances / Impurities): Giới hạn LUÔN nhỏ, dạng "không quá X%" (VD: NMT 0.1%, NMT 0.5%).
+  ⚠️ Nếu thấy giới hạn "không quá X%" với X < 10 → ĐÓ LÀ TẠP CHẤT, không phải Định lượng.
+
+CẶP 4: "pH" vs "Giới hạn acid - kiềm"
+  ✓ "pH": Giới hạn là một con số hoặc khoảng số (VD: pH 5.0–7.0, pH 6.0–8.0). Phương pháp dùng pH kế.
+  ✓ "Giới hạn acid - kiềm" (Acidity or alkalinity): Phương pháp so màu chỉ thị, không dùng pH kế trực tiếp.
+
+CẶP 5: "Tính chất / Cảm quan" vs "Độ trong và màu sắc dung dịch"
+  ✓ "Tính chất / Cảm quan" (Appearance/Characters): Mô tả dạng rắn — màu sắc, dạng bột/tinh thể.
+  ✓ "Độ trong và màu sắc" (Appearance of solution): Mô tả dung dịch SAU KHI hòa tan mẫu vào dung môi."""
+
+_COMPONENT_ONLY_RULES = """━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 QUY TẮC KHÔNG BỎ SÓT NỘI DUNG:
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   1. Đọc TOÀN BỘ nội dung của từng chỉ tiêu từ đầu đến cuối: phần chuẩn bị, tiến hành, tính toán, chú thích.
@@ -177,283 +285,41 @@ QUY TẮC KHÔNG BỎ SÓT NỘI DUNG:
   3. Nếu có bảng gradient dung môi: sao chép nguyên vẹn TOÀN BỘ bảng.
   4. Nếu có nhiều dung dịch chuẩn: ghi đầy đủ cách pha TẤT CẢ.
   5. KHÔNG tóm tắt, KHÔNG lược bỏ bất kỳ bước nào, KHÔNG bịa thêm nội dung.
-  6. Nếu tài liệu không có nội dung cho chỉ tiêu đó: ghi "XOA_HANG", KHÔNG tự bịa ra.
+  6. Nếu tài liệu không có nội dung cho chỉ tiêu đó: ghi "XOA_HANG", KHÔNG tự bịa ra."""
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[NGUYÊN TẮC CỐT LÕI: NEO HÀNG (ROW-ANCHORING) — ÁP DỤNG CHO MỌI LOẠI TÀI LIỆU]
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Đây là nguyên tắc căn bản nhất, quan trọng hơn mọi quy tắc khác:
-
-  ══ QUY TẮC NEO HÀNG: Tên chỉ tiêu và giới hạn PHẢI cùng thuộc về một chỉ tiêu duy nhất. ══
-  KHÔNG ĐƯỢC lấy tên từ chỉ tiêu này rồi ghép với giới hạn từ chỉ tiêu khác.
-
-Cách thực hiện BẮT BUỘC:
-  Với MỌI loại tài liệu (bảng, danh sách, đoạn văn):
-  - Xác định chỉ tiêu thứ N → đọc TÊN của chỉ tiêu N → đọc GIỚI HẠN của CHÍNH chỉ tiêu N đó.
-  - Sau khi ghi xong chỉ tiêu N, mới chuyển sang chỉ tiêu N+1.
-  - TUYỆT ĐỐI KHÔNG cắt ngang: lấy tên từ hàng 3 rồi ghép giới hạn từ hàng 5.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[NGUYÊN TẮC 2: PHÂN BIỆT TIÊU CHUẨN CHẤP NHẬN vs KẾT QUẢ KIỂM NGHIỆM]
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Tài liệu kiểm nghiệm (COA, phiếu kiểm) thường có 2 loại thông tin cần phân biệt:
-
-  TIÊU CHUẨN/GIỚI HẠN CHẤP NHẬN (Specification/Acceptance Criterion):
-  → Là điều kiện SẢN PHẨM PHẢI ĐÁP ỨNG. Đây là thông tin cần lấy vào trường "gioi_han".
-  → Nhận biết: con số %, mg/kg, mô tả trạng thái vật lý, khoảng giá trị, cụm "not more than", "not less than", "passes", "between X and Y"...
-  → Ví dụ: "Not less than 98.0% and not more than 100.5%", "Not more than 1.0%", "White crystalline powder", "Negative"
-
-  KẾT QUẢ PHÂN TÍCH (Result of Analysis):
-  → Là kết quả thực tế đo được. KHÔNG đưa vào trường "gioi_han".
-  → Nhận biết: từ "Pass", "Fail", "Passes", "Complies", một con số đơn lẻ không có điều kiện (VD: "99.3%"), "Negative"
-  → Nếu chỉ có kết quả mà không có tiêu chuẩn → gioi_han = "Đạt / Pass" (hoặc "Không đạt / Fail")
-
-QUY TẮC:
-  Luôn ưu tiên lấy TIÊU CHUẨN/GIỚI HẠN CHẤP NHẬN vào "gioi_han",
-  không phải kết quả "Pass/Fail".
-  Nếu cả hai đều có mặt (ví dụ COA 3 cột): lấy cột SPECIFICATIONS, bỏ qua cột RESULT.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[LỖI NGHIÊM TRỌNG 1 – PHÂN BIỆT "ĐỊNH LƯỢNG" và "HÀM LƯỢNG NƯỚC"]
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Ví dụ COA có cấu trúc 3 cột (TEST ITEMS | SPECIFICATIONS | RESULT):
-  Assay    | Not less than 98.0% and not more than 100.5% | Pass
-  Water    | Not more than 1.0%                           | Pass
-
-✗ SAI – AI nhầm lấy giới hạn của Water (1.0%) gán vào Assay:
-  → ten_chi_tieu: "Định lượng / Assay"   gioi_han: "Không quá 1,0%"    ← SAI HOÀN TOÀN
-
-✓ ĐÚNG – Áp dụng nguyên tắc NEO HÀNG: lấy đúng giới hạn của từng chỉ tiêu:
-  → ten_chi_tieu: "Định lượng / Assay"       gioi_han: "Không ít hơn 98,0% và không quá 100,5% / Not less than 98.0% and not more than 100.5%"
-  → ten_chi_tieu: "Hàm lượng nước / Water"   gioi_han: "Không quá 1,0% / Not more than 1.0%"
-
-DẤU HIỆU NHẬN BIẾT SAI:
-  Nếu bạn gán giới hạn "Không quá X%" (với X < 50%) cho chỉ tiêu "Định lượng / Assay",
-  đó là DẤU HIỆU chắc chắn bạn đang lấy nhầm giới hạn của chỉ tiêu khác (nước, tạp chất, v.v.).
-  Giới hạn của Định lượng LUÔN là khoảng cao: 98%-102%, 99%-101%, 90%-110%, v.v.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[LỖI NGHIÊM TRỌNG 2 – TÊN SAI CHO KIM LOẠI NẶNG (Lead, Nickel, Arsenic, v.v.)]
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Các chỉ tiêu kim loại nặng (heavy metals / elemental impurities) PHẢI được gọi đúng tên:
-
-  Lead (Plumbum, Pb)     → Tên ĐÚNG: "Chì / Lead"         (KHÔNG phải "Chỉ số acid" hay "Acid value")
-  Nickel (Ni)            → Tên ĐÚNG: "Nickel / Nickel"     (KHÔNG phải "Chỉ số acid" hay "Acid value")
-  Arsenic (As)           → Tên ĐÚNG: "Asen / Arsenic"
-  Mercury (Hg)           → Tên ĐÚNG: "Thủy ngân / Mercury"
-  Cadmium (Cd)           → Tên ĐÚNG: "Cadmi / Cadmium"
-  Heavy metals (chung)   → Tên ĐÚNG: "Kim loại nặng / Heavy metals"
-
-QUY TẮC:
-  Khi giới hạn có đơn vị mg/kg, ppm, ppb → đây là chỉ tiêu KIM LOẠI NẶNG, tên phải là tên nguyên tố đó.
-  "Chỉ số acid / Acid value" chỉ tồn tại trong phân tích dầu/mỡ/sáp (đơn vị mg KOH/g), KHÔNG BAO GIỜ mg/kg.
-
-  Ví dụ:
-  COA ghi: "Lead: Not more than 1 mg/kg" → ten_chi_tieu: "Chì / Lead", gioi_han: "Không quá 1 mg/kg / Not more than 1 mg/kg"
-  COA ghi: "Nickel: Not more than 1 mg/kg" → ten_chi_tieu: "Nickel / Nickel", gioi_han: "Không quá 1 mg/kg / Not more than 1 mg/kg"
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[C4] PHÂN BIỆT CÁC CẶP CHỈ TIÊU CÓ TÊN TƯƠNG TỰ — KHÔNG ĐƯỢC NHẦM LẪN
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-⚠️ Cảnh báo: Các cặp chỉ tiêu dưới đây có tên gần giống nhau nhưng phương pháp và giới hạn HOÀN TOÀN KHÁC NHAU.
-TUYỆT ĐỐI KHÔNG lấy nội dung / giới hạn của chỉ tiêu này vào trường của chỉ tiêu kia.
-
-CẶP 1: "Mất khối lượng do sấy" vs "Hàm lượng nước"
-  ✓ "Mất khối lượng do sấy" (Loss on drying / LOD):
-     - Phương pháp: Sấy mẫu ở 100–105°C đến khối lượng không đổi. Đo giảm khối lượng (%).
-     - Giới hạn: Thường "Không quá X%" (VD: NMT 0.5%, NMT 1.0%).
-     - Đơn vị giới hạn: % (phần trăm).
-  ✓ "Hàm lượng nước" (Water content / Karl Fischer):
-     - Phương pháp: Chuẩn độ Karl Fischer, đo lượng nước H₂O thực sự. Theo USP <921> hoặc EP 2.5.12.
-     - Giới hạn: Thường "Không quá X%" (VD: NMT 0.1%, NMT 5.0%).
-     - Đơn vị giới hạn: % (phần trăm) — NHƯNG phương pháp hoàn toàn khác LOD.
-
-CẶP 2: "Tro sulfat" vs "Cắn sau nung"
-  ✓ "Tro sulfat" (Sulfated ash / Sulphated ash):
-     - Phương pháp: Nung mẫu + thêm H₂SO4 loãng → nung tiếp đến khối lượng không đổi. Đo cắn vô cơ.
-     - Nhận biết trong tài liệu: "Sulfated ash", "Sulphated ash", "add sulphuric acid"
-  ✓ "Cắn sau nung" (Residue on ignition / Ash):
-     - Phương pháp: Nung trực tiếp ở 600°C KHÔNG thêm acid. Đo cắn còn lại.
-     - Nhận biết trong tài liệu: "Residue on ignition", "ignite to constant weight", "600°C"
-
-CẶP 3: "Định lượng" (Assay) vs "Tạp chất liên quan" (Related substances)
-  ✓ "Định lượng" (Assay): Giới hạn LUÔN cao, khoảng 90–102% (VD: 98.0%–102.0%).
-  ✓ "Tạp chất liên quan" (Related substances / Impurities): Giới hạn LUÔN nhỏ, dạng "không quá X%" (VD: NMT 0.1%, NMT 0.5%).
-  ⚠️ Nếu thấy giới hạn "không quá X%" với X < 10 → ĐÓ LÀ TẠP CHẤT, không phải Định lượng.
-
-CẶP 4: "pH" vs "Giới hạn acid - kiềm"
-  ✓ "pH": Giới hạn là một con số hoặc khoảng số (VD: pH 5.0–7.0, pH 6.0–8.0). Phương pháp dùng pH kế.
-  ✓ "Giới hạn acid - kiềm" (Acidity or alkalinity): Phương pháp so màu chỉ thị, không dùng pH kế trực tiếp.
-
-CẶP 5: "Tính chất / Cảm quan" vs "Độ trong và màu sắc dung dịch"
-  ✓ "Tính chất / Cảm quan" (Appearance/Characters): Mô tả dạng rắn — màu sắc, dạng bột/tinh thể.
-  ✓ "Độ trong và màu sắc" (Appearance of solution): Mô tả dung dịch SAU KHI hòa tan mẫu vào dung môi.
-""" + _USP_REVISION_RULES
+# =====================================================================
+# HUẤN LUYỆN AI PHÂN BIỆT CÁC THÀNH PHẦN TÀI LIỆU DƯỢC ĐIỂN
+# =====================================================================
+DOCUMENT_COMPONENT_TRAINING = (
+    "\n══════════════════════════════════════════════════════════════════\n"
+    "HUẤN LUYỆN: PHÂN BIỆT CÁC THÀNH PHẦN TRONG TÀI LIỆU DƯỢC ĐIỂN/TIÊU CHUẨN\n"
+    "══════════════════════════════════════════════════════════════════\n\n"
+    "Tài liệu Dược điển và Tiêu chuẩn nguyên liệu gồm 6 loại thành phần. Bạn PHẢI phân biệt chính xác từng loại:\n\n"
+    + _SHARED_COMPONENT_TYPES_1_2
+    + "\n\n"
+    + _COMPONENT_SOP_TYPES_3_6_AND_EXAMPLES
+    + "\n\n"
+    + _SHARED_COMPONENT_CORE.split("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n[NGUYÊN TẮC CỐT LÕI", 1)[0]
+    + _COMPONENT_ONLY_RULES
+    + "\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n[NGUYÊN TẮC CỐT LÕI"
+    + _SHARED_COMPONENT_CORE.split("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n[NGUYÊN TẮC CỐT LÕI", 1)[1]
+    + "\n"
+    + _USP_REVISION_RULES
+)
 
 # =====================================================================
 # HUẤN LUYỆN RÚT GỌN CHO BƯỚC 1 QUÉT TÊN CHỈ TIÊU & GIỚI HẠN (TCNL SCAN)
 # =====================================================================
-DOCUMENT_SCAN_TRAINING = """
-══════════════════════════════════════════════════════════════════
-HUẤN LUYỆN: NHẬN DIỆN ĐÚNG TÊN CHỈ TIÊU VÀ GIỚI HẠN / YÊU CẦU (BƯỚC 1)
-══════════════════════════════════════════════════════════════════
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[LOẠI 1] TÊN CHỈ TIÊU KIỂM NGHIỆM (Test Name / Criterion Name)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Đặc điểm nhận biết:
-  - Là tiêu đề/đầu mục của từng phép thử, thường in đậm, gạch chân hoặc viết in hoa.
-  - Thường đứng đầu đoạn, không có dấu chấm câu ở cuối.
-  - Ví dụ ĐÚNG (là tên chỉ tiêu): "Appearance", "Identification", "Assay", "Loss on drying",
-    "Heavy metals", "Related substances", "Acidity or alkalinity", "Water", "Sulfated ash",
-    "Clarity and colour of solution", "Specific optical rotation", "pH", "Conductivity".
-  - Ví dụ SAI (KHÔNG phải tên chỉ tiêu, không được dùng làm tên chỉ tiêu):
-      ✗ "Standard solution" → đây là TÊN DUNG DỊCH
-      ✗ "Mobile phase" → đây là TÊN DUNG DỊCH PHA ĐỘNG
-      ✗ "Column" → đây là TÊN THIẾT BỊ
-      ✗ "Procedure" → đây là TIÊU ĐỀ PHỤ của cách tiến hành
-      ✗ "System suitability" → đây là TIÊU ĐỀ kiểm tra thích hợp hệ thống
-      ✗ "Buffer solution" → đây là TÊN DUNG DỊCH
-      ✗ "Limit" → đây là TỪ CHỈ GIỚI HẠN, không phải tên chỉ tiêu
-      ✗ "Definition" → đây là MỤC ĐỊNH NGHĨA, không phải tên chỉ tiêu
-      ✗ "Calculation" / "Tính toán" → đây là PHẦN TÍNH TOÁN, không phải tên chỉ tiêu
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[LOẠI 2] YÊU CẦU / GIỚI HẠN (Specification / Limit)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Đặc điểm nhận biết:
-  - Là con số % hoặc mô tả đánh giá kết quả phải đạt.
-  - Thường bắt đầu bằng: "Not more than", "Not less than", "Between X and Y", "Passes test",
-    "Complies with", "Không quá", "Không ít hơn", "Trong khoảng", "Đạt yêu cầu".
-  - Với Dược điển (USP/BP/EP): Giới hạn "Định lượng/Assay" thường nằm ở mục "Definition" đầu chuyên luận.
-  - Phải giữ nguyên điều kiện đi kèm: "on dried basis", "on anhydrous basis", "on dried and solvent-free basis",
-    "tính trên chế phẩm khan", "tính trên chế phẩm đã làm khô".
-  - Ví dụ: "Not more than 0.5%", "98.0% to 101.0% (on dried basis)", "Passes test",
-    "White or almost white crystalline powder", "pH 5.0 to 7.0".
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[QUY TẮC PHÂN TÁCH NHÓM CHỈ TIÊU LỚN] (Ví dụ: CHARACTERS / IDENTIFICATION)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Một số tiêu đề trong tài liệu Dược điển đại diện cho một nhóm lớn chứa nhiều chỉ tiêu con:
-  - Tiêu đề "CHARACTERS" (hoặc "Tính chất") thường chứa cả mô tả ngoại quan ("Appearance" - bột màu trắng, v.v.) và độ tan ("Solubility" - tan trong nước, v.v.).
-  - Tiêu đề "IDENTIFICATION" (hoặc "Định tính") thường chứa nhiều phép thử độc lập (như phép thử A, B, C, D hoặc IR, TLC, v.v.).
-
-Cách xử lý bóc tách (BẮT BUỘC):
-  1. PHÂN TÁCH CHÍNH XÁC: Cho dù các chỉ tiêu con này được viết dưới dạng tiêu đề nhỏ riêng biệt hay viết gộp chung thành một đoạn văn duy nhất không có tiêu đề, bạn PHẢI tự động nhận diện và phân tách chúng:
-     + Phần mô tả màu sắc, trạng thái vật lý (bột, tinh thể, v.v.), hình dáng, tính hút ẩm (hygroscopic) phải được bóc tách và đưa vào chỉ tiêu "Tính chất / Cảm quan" (Appearance / Characters).
-     + Phần mô tả khả năng hòa tan trong các dung môi (ví dụ: "freely soluble in water, sparingly soluble in ethanol...") phải được bóc tách và đưa vào chỉ tiêu "Độ tan" (Solubility).
-  2. KHÔNG CHÉP GỘP: Tuyệt đối không được sao chép nguyên cả đoạn gộp chung vào cả hai chỉ tiêu. Mỗi chỉ tiêu chỉ được chứa đúng phần nội dung chuyên môn tương ứng của nó.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[NGUYÊN TẮC CỐT LÕI: NEO HÀNG (ROW-ANCHORING) — ÁP DỤNG CHO MỌI LOẠI TÀI LIỆU]
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Đây là nguyên tắc căn bản nhất, quan trọng hơn mọi quy tắc khác:
-
-  ══ QUY TẮC NEO HÀNG: Tên chỉ tiêu và giới hạn PHẢI cùng thuộc về một chỉ tiêu duy nhất. ══
-  KHÔNG ĐƯỢC lấy tên từ chỉ tiêu này rồi ghép với giới hạn từ chỉ tiêu khác.
-
-Cách thực hiện BẮT BUỘC:
-  Với MỌI loại tài liệu (bảng, danh sách, đoạn văn):
-  - Xác định chỉ tiêu thứ N → đọc TÊN của chỉ tiêu N → đọc GIỚI HẠN của CHÍNH chỉ tiêu N đó.
-  - Sau khi ghi xong chỉ tiêu N, mới chuyển sang chỉ tiêu N+1.
-  - TUYỆT ĐỐI KHÔNG cắt ngang: lấy tên từ hàng 3 rồi ghép giới hạn từ hàng 5.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[NGUYÊN TẮC 2: PHÂN BIỆT TIÊU CHUẨN CHẤP NHẬN vs KẾT QUẢ KIỂM NGHIỆM]
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Tài liệu kiểm nghiệm (COA, phiếu kiểm) thường có 2 loại thông tin cần phân biệt:
-
-  TIÊU CHUẨN/GIỚI HẠN CHẤP NHẬN (Specification/Acceptance Criterion):
-  → Là điều kiện SẢN PHẨM PHẢI ĐÁP ỨNG. Đây là thông tin cần lấy vào trường "gioi_han".
-  → Nhận biết: con số %, mg/kg, mô tả trạng thái vật lý, khoảng giá trị, cụm "not more than", "not less than", "passes", "between X and Y"...
-  → Ví dụ: "Not less than 98.0% and not more than 100.5%", "Not more than 1.0%", "White crystalline powder", "Negative"
-
-  KẾT QUẢ PHÂN TÍCH (Result of Analysis):
-  → Là kết quả thực tế đo được. KHÔNG đưa vào trường "gioi_han".
-  → Nhận biết: từ "Pass", "Fail", "Passes", "Complies", một con số đơn lẻ không có điều kiện (VD: "99.3%"), "Negative"
-  → Nếu chỉ có kết quả mà không có tiêu chuẩn → gioi_han = "Đạt / Pass" (hoặc "Không đạt / Fail")
-
-QUY TẮC:
-  Luôn ưu tiên lấy TIÊU CHUẨN/GIỚI HẠN CHẤP NHẬN vào "gioi_han",
-  không phải kết quả "Pass/Fail".
-  Nếu cả hai đều có mặt (ví dụ COA 3 cột): lấy cột SPECIFICATIONS, bỏ qua cột RESULT.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[LỖI NGHIÊM TRỌNG 1 – PHÂN BIỆT "ĐỊNH LƯỢNG" và "HÀM LƯỢNG NƯỚC"]
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Ví dụ COA có cấu trúc 3 cột (TEST ITEMS | SPECIFICATIONS | RESULT):
-  Assay    | Not less than 98.0% and not more than 100.5% | Pass
-  Water    | Not more than 1.0%                           | Pass
-
-✗ SAI – AI nhầm lấy giới hạn của Water (1.0%) gán vào Assay:
-  → ten_chi_tieu: "Định lượng / Assay"   gioi_han: "Không quá 1,0%"    ← SAI HOÀN TOÀN
-
-✓ ĐÚNG – Áp dụng nguyên tắc NEO HÀNG: lấy đúng giới hạn của từng chỉ tiêu:
-  → ten_chi_tieu: "Định lượng / Assay"       gioi_han: "Không ít hơn 98,0% và không quá 100,5% / Not less than 98.0% and not more than 100.5%"
-  → ten_chi_tieu: "Hàm lượng nước / Water"   gioi_han: "Không quá 1,0% / Not more than 1.0%"
-
-DẤU HIỆU NHẬN BIẾT SAI:
-  Nếu bạn gán giới hạn "Không quá X%" (với X < 50%) cho chỉ tiêu "Định lượng / Assay",
-  đó là DẤU HIỆU chắc chắn bạn đang lấy nhầm giới hạn của chỉ tiêu khác (nước, tạp chất, v.v.).
-  Giới hạn của Định lượng LUÔN là khoảng cao: 98%-102%, 99%-101%, 90%-110%, v.v.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[LỖI NGHIÊM TRỌNG 2 – TÊN SAI CHO KIM LOẠI NẶNG (Lead, Nickel, Arsenic, v.v.)]
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Các chỉ tiêu kim loại nặng (heavy metals / elemental impurities) PHẢI được gọi đúng tên:
-
-  Lead (Plumbum, Pb)     → Tên ĐÚNG: "Chì / Lead"         (KHÔNG phải "Chỉ số acid" hay "Acid value")
-  Nickel (Ni)            → Tên ĐÚNG: "Nickel / Nickel"     (KHÔNG phải "Chỉ số acid" hay "Acid value")
-  Arsenic (As)           → Tên ĐÚNG: "Asen / Arsenic"
-  Mercury (Hg)           → Tên ĐÚNG: "Thủy ngân / Mercury"
-  Cadmium (Cd)           → Tên ĐÚNG: "Cadmi / Cadmium"
-  Heavy metals (chung)   → Tên ĐÚNG: "Kim loại nặng / Heavy metals"
-
-QUY TẮC:
-  Khi giới hạn có đơn vị mg/kg, ppm, ppb → đây là chỉ tiêu KIM LOẠI NẶNG, tên phải là tên nguyên tố đó.
-  "Chỉ số acid / Acid value" chỉ tồn tại trong phân tích dầu/mỡ/sáp (đơn vị mg KOH/g), KHÔNG BAO GIỜ mg/kg.
-
-  Ví dụ:
-  COA ghi: "Lead: Not more than 1 mg/kg" → ten_chi_tieu: "Chì / Lead", gioi_han: "Không quá 1 mg/kg / Not more than 1 mg/kg"
-  COA ghi: "Nickel: Not more than 1 mg/kg" → ten_chi_tieu: "Nickel / Nickel", gioi_han: "Không quá 1 mg/kg / Not more than 1 mg/kg"
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[C4] PHÂN BIỆT CÁC CẶP CHỈ TIÊU CÓ TÊN TƯƠNG TỰ — KHÔNG ĐƯỢC NHẦM LẪN
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-⚠️ Cảnh báo: Các cặp chỉ tiêu dưới đây có tên gần giống nhau nhưng phương pháp và giới hạn HOÀN TOÀN KHÁC NHAU.
-TUYỆT ĐỐI KHÔNG lấy nội dung / giới hạn của chỉ tiêu này vào trường của chỉ tiêu kia.
-
-CẶP 1: "Mất khối lượng do sấy" vs "Hàm lượng nước"
-  ✓ "Mất khối lượng do sấy" (Loss on drying / LOD):
-     - Phương pháp: Sấy mẫu ở 100–105°C đến khối lượng không đổi. Đo giảm khối lượng (%).
-     - Giới hạn: Thường "Không quá X%" (VD: NMT 0.5%, NMT 1.0%).
-     - Đơn vị giới hạn: % (phần trăm).
-  ✓ "Hàm lượng nước" (Water content / Karl Fischer):
-     - Phương pháp: Chuẩn độ Karl Fischer, đo lượng nước H₂O thực sự. Theo USP <921> hoặc EP 2.5.12.
-     - Giới hạn: Thường "Không quá X%" (VD: NMT 0.1%, NMT 5.0%).
-     - Đơn vị giới hạn: % (phần trăm) — NHƯNG phương pháp hoàn toàn khác LOD.
-
-CẶP 2: "Tro sulfat" vs "Cắn sau nung"
-  ✓ "Tro sulfat" (Sulfated ash / Sulphated ash):
-     - Phương pháp: Nung mẫu + thêm H₂SO4 loãng → nung tiếp đến khối lượng không đổi. Đo cắn vô cơ.
-     - Nhận biết trong tài liệu: "Sulfated ash", "Sulphated ash", "add sulphuric acid"
-  ✓ "Cắn sau nung" (Residue on ignition / Ash):
-     - Phương pháp: Nung trực tiếp ở 600°C KHÔNG thêm acid. Đo cắn còn lại.
-     - Nhận biết trong tài liệu: "Residue on ignition", "ignite to constant weight", "600°C"
-
-CẶP 3: "Định lượng" (Assay) vs "Tạp chất liên quan" (Related substances)
-  ✓ "Định lượng" (Assay): Giới hạn LUÔN cao, khoảng 90–102% (VD: 98.0%–102.0%).
-  ✓ "Tạp chất liên quan" (Related substances / Impurities): Giới hạn LUÔN nhỏ, dạng "không quá X%" (VD: NMT 0.1%, NMT 0.5%).
-  ⚠️ Nếu thấy giới hạn "không quá X%" với X < 10 → ĐÓ LÀ TẠP CHẤT, không phải Định lượng.
-
-CẶP 4: "pH" vs "Giới hạn acid - kiềm"
-  ✓ "pH": Giới hạn là một con số hoặc khoảng số (VD: pH 5.0–7.0, pH 6.0–8.0). Phương pháp dùng pH kế.
-  ✓ "Giới hạn acid - kiềm" (Acidity or alkalinity): Phương pháp so màu chỉ thị, không dùng pH kế trực tiếp.
-
-CẶP 5: "Tính chất / Cảm quan" vs "Độ trong và màu sắc dung dịch"
-  ✓ "Tính chất / Cảm quan" (Appearance/Characters): Mô tả dạng rắn — màu sắc, dạng bột/tinh thể.
-  ✓ "Độ trong và màu sắc" (Appearance of solution): Mô tả dung dịch SAU KHI hòa tan mẫu vào dung môi.
-""" + _USP_REVISION_RULES
+DOCUMENT_SCAN_TRAINING = (
+    "\n══════════════════════════════════════════════════════════════════\n"
+    "HUẤN LUYỆN: NHẬN DIỆN ĐÚNG TÊN CHỈ TIÊU VÀ GIỚI HẠN / YÊU CẦU (BƯỚC 1)\n"
+    "══════════════════════════════════════════════════════════════════\n\n"
+    + _SHARED_COMPONENT_TYPES_1_2
+    + "\n\n"
+    + _SHARED_COMPONENT_CORE
+    + "\n"
+    + _USP_REVISION_RULES
+)
 
 SOP_FORMATTING_GUIDELINES = """
 PHONG CÁCH TRÌNH BÀY & DIỄN ĐẠT PHƯƠNG PHÁP (SOP) BẮT BUỘC CHO MỌI CHỈ TIÊU:
@@ -733,16 +599,22 @@ QUY TẮC ĐỒNG NHẤT TỪ ĐỒNG NGHĨA DƯỢC HỌC (BẮT BUỘC):
 # PROMPT-ASSEMBLY BUILDERS
 # =====================================================================
 
-def build_phase_1_scan_metadata_prompt() -> str:
-    return """You are a pharmaceutical QA/QC document analyst.
+def build_phase_1_scan_metadata_prompt(monograph_name: str | None = None) -> str:
+    mono_rule = (
+        f'\n- TARGET MONOGRAPH ONLY: Extract criteria ONLY for "{monograph_name}"; ignore other monographs in the file.'
+        if monograph_name
+        else ""
+    )
+    return f"""You are a pharmaceutical QA/QC document analyst.
 Read the attached document(s) (Pharmacopoeia, Standard, COA, or MOA).
 Auto-translate any foreign language to Vietnamese during analysis.
 
 TASK: Return ONLY a single JSON object:
-{"Ten_chuyen_luan":"<substance name>","Nguon_tai_lieu":"<Dược điển/Tiêu chuẩn/COA/MOA>","Phien_ban_nam":"<year/version>","Danh_sach_TEN_cac_chi_tieu":["<criterion 1>","<criterion 2>",...]}
+{{"Ten_chuyen_luan":"<substance name>","Nguon_tai_lieu":"<Dược điển/Tiêu chuẩn/COA/MOA>","Phien_ban_nam":"<year/version>","Danh_sach_TEN_cac_chi_tieu":["<criterion 1>","<criterion 2>",...]}}
 
 RULES:
 - "Danh_sach_TEN_cac_chi_tieu": list ONLY criterion names in Vietnamese pharmaceutical terminology (e.g. "Appearance"→"Tính chất", "Assay"→"Định lượng"). Do NOT include methods or limits.
+- {_COMPACT_USP_REVISION_RULES}{mono_rule}
 - Output ONLY valid JSON, no markdown, no explanation."""
 
 
@@ -794,6 +666,15 @@ def build_deep_extract_prompt(
         rule_lang = "- \"yeu_cau\": Yêu cầu/giới hạn dạng chữ đầy đủ bằng Tiếng Việt duy nhất (không dùng Tiếng Anh)."
         rule_ten = "- \"ten\": Tên chỉ tiêu bằng Tiếng Việt duy nhất (không dùng Tiếng Anh)."
 
+    dict_block = (
+        f"\nTỪ ĐIỂN BẮT BUỘC (Không được dịch sai các từ sau):\n{dictionary_rules.strip()}\n"
+        if str(dictionary_rules or "").strip()
+        else ""
+    )
+    extra_blocks = "\n".join(
+        blk for blk in (training_instructions, personal_style_str, style_examples_str)
+        if str(blk or "").strip()
+    )
     dynamic_tail = f"""{lang_mode_directive}
 
 NHIỆM VỤ CỤ THỂ: Lập hồ sơ kiểm nghiệm, nhưng BẠN CHỈ ĐƯỢC PHÉP TÌM VÀ BÓC TÁCH CHI TIẾT CÁC CHỈ TIÊU TRONG DANH SÁCH SAU:
@@ -818,15 +699,8 @@ BƯỚC 4: TRÍCH XUẤT YÊU CẦU VÀ GIỚI HẠN
 - KHÔNG BỎ SÓT: PHẢI TRẢ VỀ ĐẦY ĐỦ TẤT CẢ CÁC MÃ CHỈ TIÊU ĐƯỢC GIAO.
 - ĐỐI VỚI CHỈ TIÊU VI SINH / GIỚI HẠN NHIỄM KHUẨN (Microbial Limits / Microbiological purity): Đây là 1 chỉ tiêu duy nhất. TUYỆT ĐỐI KHÔNG ĐƯỢC tách thành nhiều chỉ tiêu nhỏ (như không được tách riêng 'Tổng số vi khuẩn hiếu khí', 'Tổng số nấm men nấm mốc', hay 'Vi khuẩn sinh bào tử' thành các chỉ tiêu riêng). Phải gộp chung tất cả các yêu cầu giới hạn vi sinh đó vào làm một chỉ tiêu duy nhất tên là 'Giới hạn nhiễm khuẩn / Microbial limits' (hoặc 'Giới hạn vi sinh / Microbiological purity'), với cột giới hạn chứa toàn bộ các yêu cầu vi sinh đó dưới dạng danh sách xuống dòng.
 - TUYỆT ĐỐI KHÔNG thêm từ "Dịch:", "(Dịch: ...)" hay bất kỳ chú thích dịch thuật nào khác vào nội dung kết quả. Hãy dịch tự nhiên và trả về trực tiếp.
-
-TỪ ĐIỂN BẮT BUỘC (Không được dịch sai các từ sau):
-{dictionary_rules}
-
-{training_instructions}
-
-{personal_style_str}
-
-{style_examples_str}
+{dict_block}
+{extra_blocks}
 
 KẾT QUẢ ĐẦU RA: Trả về DUY NHẤT một đối tượng JSON.
 Mỗi key là Mã ID của chỉ tiêu (từ danh sách trên). Value tương ứng là một đối tượng JSON chứa chính xác các trường sau:
@@ -895,6 +769,15 @@ Ví dụ cấu trúc JSON cần trả về:
 }}
 Chỉ xuất JSON thuần túy. Không dùng ```json``` hay bất kỳ markdown nào."""
 
+    dict_block = (
+        f"\nTỪ ĐIỂN BẮT BUỘC (Không được dịch sai):\n{dictionary_rules.strip()}\n"
+        if str(dictionary_rules or "").strip()
+        else ""
+    )
+    extra_blocks = "\n".join(
+        blk for blk in (training_instructions, personal_style_str, style_examples_str)
+        if str(blk or "").strip()
+    )
     dynamic_tail = f"""{lang_mode_directive}
 
 Tài liệu đính kèm cần tập trung bóc tách là loại: **{source_label}**.
@@ -921,15 +804,8 @@ BƯỚC 4: TRÍCH XUẤT YÊU CẦU VÀ GIỚI HẠN
 - "gioi_han": Chỉ lấy phần số. "Không quá 0.5%" → "0.5"; "98.0-102.0%" → "98.0-102.0". Định tính thì để rỗng "".
 - ĐỐI VỚI CHỈ TIÊU VI SINH / GIỚI HẠN NHIỄM KHUẨN: Đây là 1 chỉ tiêu duy nhất. Gộp tất cả yêu cầu vi sinh vào "sop_text" dưới dạng danh sách.
 - TUYỆT ĐỐI KHÔNG thêm "Dịch:", "(Dịch: ...)" vào kết quả.
-
-TỪ ĐIỂN BẮT BUỘC (Không được dịch sai):
-{dictionary_rules}
-
-{training_instructions}
-
-{personal_style_str}
-
-{style_examples_str}
+{dict_block}
+{extra_blocks}
 
 KẾT QUẢ ĐẦU RA: Trả về DUY NHẤT một JSON object.
 Mỗi key là Mã ID chỉ tiêu (từ danh sách trên). Value là object chứa CHÍNH XÁC:
@@ -971,7 +847,22 @@ Example:
 }}"""
 
 
-def build_extract_other_criteria_prompt(existing_names: list[str], training_instructions: str) -> str:
+def build_extract_other_criteria_prompt(
+    existing_names: list[str],
+    training_instructions: str,
+    use_object_wrapper: bool = False,
+) -> str:
+    if use_object_wrapper:
+        out_hint = (
+            '- Kết quả trả về là JSON Object có khóa "items" chứa tối đa 15 object: '
+            '{ "items": [ {"ten_chi_tieu": "...", "noi_dung": "..."} ] }\n'
+            '- Nếu không còn chỉ tiêu nào khác, trả về: {"items": []}'
+        )
+    else:
+        out_hint = (
+            '- Kết quả trả về là JSON Array chứa tối đa 15 object: [ {"ten_chi_tieu": "...", "noi_dung": "..."} ]\n'
+            '- Nếu không còn chỉ tiêu nào khác, trả về mảng rỗng: []'
+        )
     dynamic_tail = f"""NHIỆM VỤ: Hãy "nhìn" vào các tài liệu đính kèm và trích xuất TẤT CẢ các chỉ tiêu kiểm nghiệm CÒN LẠI mà KHÔNG NẰM TRONG danh sách sau:
 DANH SÁCH ĐÃ BÓC TÁCH (TUYỆT ĐỐI BỎ QUA MỤC NÀY): {', '.join(existing_names)}
 
@@ -981,8 +872,7 @@ QUY TẮC:
 
 {training_instructions}
 
-- Kết quả trả về là JSON Array chứa tối đa 15 object: [ {{"ten_chi_tieu": "...", "noi_dung": "..."}} ]
-- Nếu không còn chỉ tiêu nào khác, trả về mảng rỗng: []"""
+{out_hint}"""
 
     return f"{_STATIC_SOP_SYSTEM_PREFIX}{STATIC_PROMPT_BOUNDARY}{dynamic_tail}"
 
@@ -992,6 +882,7 @@ def build_tcnl_scan_prompt(
     bilingual: bool,
     model: str,
     monograph_name: str | None = None,
+    use_object_wrapper: bool = False,
 ) -> str:
     if bilingual:
         lang_mode_directive = ""
@@ -1088,7 +979,7 @@ def build_tcnl_scan_prompt(
     - "IDENTIFICATION" → DUY NHẤT 1 CHỈ TIÊU "Định tính / Identification" gộp toàn bộ nhóm thử và A, B, C, D
     - Mỗi tiểu mục trong "TESTS" → một chỉ tiêu riêng, lấy giới hạn ("Maximum X", "Not more than X"...)
     - Giới hạn nằm ngay đầu mục (dòng đầu tiên sau tên test), dạng: "Maximum 20 µS·cm⁻¹", "Not more than 0.2 per cent"
-    """ + _USP_REVISION_RULES
+    """
     else:
         source_specific_rules = """
     ══════════════════════════════════════════════════════
@@ -1100,7 +991,7 @@ def build_tcnl_scan_prompt(
     """
 
     _gemma_scan_hint = ""
-    if "gemma" in model.lower():
+    if "gemma" in model.lower() and not use_object_wrapper:
         _gemma_scan_hint = """
 QUAN TRONG - OUTPUT FORMAT CHO GEMMA:
 Bat dau output NGAY BANG dau '[' (khong co giai thich hay markdown truoc do).
@@ -1110,6 +1001,20 @@ Vi du output:
   {"ten_chi_tieu": "Tinh chat / Appearance", "gioi_han": "Bot trang / White powder"},
   {"ten_chi_tieu": "Dinh luong / Assay", "gioi_han": "99.0-101.0%"}
 ]"""
+
+    if use_object_wrapper:
+        output_section = (
+            'KET QUA: Tra ve DUY NHAT mot JSON Object co khoa "items" (moi phan tu gom ten_chi_tieu, gioi_han, '
+            'va truy xuat nguon source_file, source_page [so nguyen >= 1], source_section, source_quote):\n'
+            f'{{"items": {json_example_bilingual.strip()}}}\n'
+            'Neu tai lieu khong co chi tieu nao, tra ve: {"items": []}'
+        )
+    else:
+        output_section = (
+            f"KET QUA: Tra ve DUY NHAT mot JSON Array:\n"
+            f"{json_example_bilingual}\n"
+            "Neu tai lieu khong co chi tieu nao, tra ve mang rong: []"
+        )
 
     monograph_filter = ""
     if monograph_name:
@@ -1141,9 +1046,7 @@ BƯỚC 2: QUY TẮC TRÍCH XUẤT BẮT BUỘC
    - ĐỐI VỚI CHỈ TIÊU VI SINH / GIỚI HẠN NHIỄM KHUẨN (Microbial Limits / Microbiological purity): Đây là 1 chỉ tiêu duy nhất. TUYỆT ĐỐI KHÔNG ĐƯỢC tách thành nhiều chỉ tiêu nhỏ (như không được tách riêng 'Tổng số vi khuẩn hiếu khí', 'Tổng số nấm men nấm mốc', hay 'Vi khuẩn sinh bào tử' thành các chỉ tiêu riêng). Phải gộp chung tất cả các yêu cầu giới hạn vi sinh đó vào làm một chỉ tiêu duy nhất tên là 'Giới hạn nhiễm khuẩn / Microbial limits' (hoặc 'Giới hạn vi sinh / Microbiological purity'), với cột giới hạn chứa toàn bộ các yêu cầu vi sinh đó dưới dạng danh sách xuống dòng.
 5. TUYỆT ĐỐI KHÔNG thêm từ "Dịch:", "(Dịch: ...)" hay bất kỳ chú thích dịch thuật nào khác vào nội dung kết quả. Hãy dịch tự nhiên và trả về trực tiếp.
 
-KET QUA: Tra ve DUY NHAT mot JSON Array:
-{json_example_bilingual}
-Neu tai lieu khong co chi tieu nao, tra ve mang rong: []
+{output_section}
 {_gemma_scan_hint}"""
 
     return f"{_STATIC_TCNL_SCAN_PREFIX}{STATIC_PROMPT_BOUNDARY}{dynamic_tail}"
@@ -1153,7 +1056,29 @@ def build_tcnl_scan_audit_prompt(
     source_label: str,
     scanned_names_preview: list[str],
     bilingual: bool,
+    monograph_name: str | None = None,
+    use_object_wrapper: bool = False,
 ) -> str:
+    mono_clause = (
+        f'\n- CHỈ ĐỐI CHIẾU CHUYÊN LUẬN ĐÍCH: "{monograph_name}" (bỏ qua hoàn toàn các chuyên luận khác).'
+        if monograph_name
+        else ""
+    )
+    if use_object_wrapper:
+        output_fmt = (
+            'KẾT QUẢ: Trả về DUY NHẤT một JSON Object {"items": [...]} chứa các chỉ tiêu BỔ SUNG:\n'
+            '{\n  "items": [\n'
+            '    {"ten_chi_tieu": "Tên chỉ tiêu bị sót", "gioi_han": "Giới hạn tương ứng"}\n'
+            '  ]\n}\n'
+            'Nếu KHÔNG bỏ sót chỉ tiêu nào, trả về: {"items": []}'
+        )
+    else:
+        output_fmt = (
+            "KẾT QUẢ: Trả về DUY NHẤT một JSON Array chứa các chỉ tiêu BỔ SUNG:\n"
+            "[\n"
+            '  {"ten_chi_tieu": "Tên chỉ tiêu bị sót", "gioi_han": "Giới hạn tương ứng"}\n'
+            "]"
+        )
     return f"""Bạn là Chuyên gia Kiểm toán QC Dược phẩm (Senior QC/QA Auditor).
 NHIỆM VỤ: So sánh kỹ lưỡng từng hàng/từng trang trong tài liệu {source_label} với danh sách {len(scanned_names_preview)} chỉ tiêu đã bóc tách được dưới đây để TÌM VÀ TRÍCH XUẤT CÁC CHỈ TIÊU BỊ BỎ SÓT.
 
@@ -1161,29 +1086,23 @@ DANH SÁCH CHỈ TIÊU ĐÃ BÓC TÁCH HIỆN TẠI:
 {json.dumps(scanned_names_preview, ensure_ascii=False, indent=2)}
 
 QUY TẮC KIỂM TOÁN:
-1. Đọc lại toàn bộ bảng kiểm nghiệm trong tài liệu {source_label}.
-2. Tìm kiếm các phép thử, chỉ tiêu riêng lẻ, dung môi tồn dư, tạp chất cụ thể, nitrosamine, cắn nung, kim loại... có trong tài liệu nhưng CHƯA CÓ trong danh sách trên.
-3. Nếu phát hiện chỉ tiêu BỊ BỎ SÓT: trích xuất {{"ten_chi_tieu": "...", "gioi_han": "..."}} ({'Song ngữ Việt / Anh' if bilingual else 'Tiếng Việt chuẩn Dược điển'}).
-4. Nếu KHÔNG bỏ sót chỉ tiêu nào, trả về danh sách rỗng: []
+1. Đọc lại toàn bộ bảng kiểm nghiệm trong tài liệu {source_label}.{mono_clause}
+2. {_COMPACT_USP_REVISION_RULES}
+3. Tìm kiếm các phép thử, chỉ tiêu riêng lẻ, dung môi tồn dư, tạp chất cụ thể, nitrosamine, cắn nung, kim loại... có trong tài liệu nhưng CHƯA CÓ trong danh sách trên.
+4. Nếu phát hiện chỉ tiêu BỊ BỎ SÓT: trích xuất {{"ten_chi_tieu": "...", "gioi_han": "..."}} ({'Song ngữ Việt / Anh' if bilingual else 'Tiếng Việt chuẩn Dược điển'}).
+5. Nếu KHÔNG bỏ sót chỉ tiêu nào, trả về rỗng.
 
-KẾT QUẢ: Trả về DUY NHẤT một JSON Array chứa các chỉ tiêu BỔ SUNG:
-[
-  {{"ten_chi_tieu": "Tên chỉ tiêu bị sót", "gioi_han": "Giới hạn tương ứng"}}
-]
+{output_fmt}
 """
 
 
-def build_reconciliation_prompt(bilingual: bool) -> str:
+def build_reconciliation_prompt(bilingual: bool, use_object_wrapper: bool = False) -> str:
     lang_inst = (
         "Trình bày tên chỉ tiêu và đánh giá dưới dạng Song ngữ Việt - Anh (VD: 'Nhiệt độ nóng chảy / Melting point', 'Định lượng / Assay', 'Định tính / Identification')."
         if bilingual
         else "Trình bày tên chỉ tiêu 100% bằng Tiếng Việt chuẩn Dược điển (VD: 'Nhiệt độ nóng chảy', 'Định lượng', 'Định tính')."
     )
-    dynamic_tail = f"""CHỈ THỊ NGÔN NGỮ ĐẦU RA:
-{lang_inst}
-
-Định dạng xuất: JSON Array các Object:
-[
+    items_block = f"""[
   {{
     "ten_chi_tieu": "Tên chỉ tiêu chuẩn hóa ({lang_inst})",
     "gia_tri_theo_nguon": {{
@@ -1196,15 +1115,25 @@ def build_reconciliation_prompt(bilingual: bool) -> str:
     "status_code": "equivalent | coa_stricter | coa_looser | dd_only | coa_only | diff_text"
   }}
 ]"""
+    fmt_header = (
+        f'Định dạng xuất: JSON Object có khóa "items" chứa danh sách các Object:\n{{"items": {items_block}}}'
+        if use_object_wrapper
+        else f"Định dạng xuất: JSON Array các Object:\n{items_block}"
+    )
+    dynamic_tail = f"""CHỈ THỊ NGÔN NGỮ ĐẦU RA:
+{lang_inst}
+
+{fmt_header}"""
 
     return f"{_STATIC_RECONCILIATION_PREFIX}{STATIC_PROMPT_BOUNDARY}{dynamic_tail}"
 
 
-def build_reconciliation_user_prompt(sources_json_str: str) -> str:
+def build_reconciliation_user_prompt(sources_json_str: str, use_object_wrapper: bool = False) -> str:
+    fmt_tok = 'JSON Object {"items": [...]}' if use_object_wrapper else "JSON Array"
     return f"""Dưới đây là dữ liệu thô bóc tách từ các nguồn:
 {sources_json_str}
 
-Hãy hợp nhất và đối chiếu ma trận ngữ nghĩa thành JSON Array theo đúng quy tắc chuyên môn. TUYỆT ĐỐI KHÔNG BỎ SÓT BẤT KỲ CHỈ TIÊU NÀO TỪ CÁC NGUỒN."""
+Hãy hợp nhất và đối chiếu ma trận ngữ nghĩa thành {fmt_tok} theo đúng quy tắc chuyên môn. TUYỆT ĐỐI KHÔNG BỎ SÓT BẤT KỲ CHỈ TIÊU NÀO TỪ CÁC NGUỒN."""
 
 
 def build_tcnl_generate_methods_prompt(
@@ -1213,6 +1142,7 @@ def build_tcnl_generate_methods_prompt(
     bilingual: bool,
     model: str,
     batch_criteria: list[dict],
+    use_object_wrapper: bool = False,
 ) -> str:
     if bilingual:
         lang_mode_directive = (
@@ -1267,7 +1197,7 @@ def build_tcnl_generate_methods_prompt(
         Tuyet doi khong viet song ngu, chi su dung duy nhat Tieng Viet."""
 
     _gemma_methods_hint = ""
-    if "gemma" in model.lower():
+    if "gemma" in model.lower() and not use_object_wrapper:
         ex_key = batch_criteria[0]["ten"] if batch_criteria else "chi_tieu"
         _gemma_methods_hint = f"""
 QUAN TRỌNG - OUTPUT FORMAT:
@@ -1277,6 +1207,18 @@ Vi du:
   "{ex_key}": "Yeu cau/Gioi han: ...\\nCach tien hanh: ..."
 }}
 Chi xuat JSON object thuan tuy."""
+
+    if use_object_wrapper:
+        methods_output_desc = (
+            'KET QUA: Tra ve DUY NHAT mot JSON object co khoa "items" la danh sach các object:\n'
+            '{"items": [{"ten": "TEN chi tieu chinh xac nhu danh sach tren", "sop": "doan van SOP", '
+            '"source_file": "...", "source_page": 1, "source_section": "...", "source_quote": "..."}]}'
+        )
+    else:
+        methods_output_desc = (
+            "KET QUA: Tra ve DUY NHAT mot JSON object.\n"
+            "Moi key la TEN chi tieu (chinh xac nhu danh sach tren), value la doan van SOP."
+        )
 
     dynamic_tail = f"""{lang_mode_directive}
 
@@ -1296,8 +1238,7 @@ QUY TAC:
 
 {training_instructions}
 
-KET QUA: Tra ve DUY NHAT mot JSON object.
-Moi key la TEN chi tieu (chinh xac nhu danh sach tren), value la doan van SOP.
+{methods_output_desc}
 {_gemma_methods_hint}"""
 
     return f"{_STATIC_SOP_SYSTEM_PREFIX}{STATIC_PROMPT_BOUNDARY}{dynamic_tail}"

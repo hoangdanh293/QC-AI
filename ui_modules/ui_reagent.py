@@ -12,6 +12,8 @@ from core.key_manager import get_active_providers
 from core.model_routing import resolve_task_execution
 from core.ui_theme import render_routing_overview_html
 from core.doc_processor import prepare_file_for_ai, safe_json_loads as _core_safe_json_loads
+from core.processing.reagent_linker import clean_reagent_latex
+from core.processing.schemas import REAGENT_SCAN_SCHEMA
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
 REAGENT_FILE = resolve_repo_path("reagent_library.json")
@@ -425,11 +427,14 @@ def render_reagent_library():
             # --- Apply filters ---
             filtered_items = []
             for r_id, r_info in lib_data.items():
+                disp_en = clean_reagent_latex(r_info.get("ten_tieng_anh", ""))
+                disp_vi = clean_reagent_latex(r_info.get("ten_tieng_viet", ""))
+                disp_pha = clean_reagent_latex(r_info.get("cach_pha", ""))
                 haystack = (
-                    f"{r_info.get('ten_tieng_anh', '')} "
-                    f"{r_info.get('ten_tieng_viet', '')} "
+                    f"{r_info.get('ten_tieng_anh', '')} {disp_en} "
+                    f"{r_info.get('ten_tieng_viet', '')} {disp_vi} "
                     f"{r_info.get('duoc_dien', '')} "
-                    f"{r_info.get('cach_pha', '')}"
+                    f"{r_info.get('cach_pha', '')} {disp_pha}"
                 ).lower()
                 if search_query and search_query.lower() not in haystack:
                     continue
@@ -469,8 +474,10 @@ def render_reagent_library():
                         # Header: info bên trái, 2 nút bên phải thẳng hàng
                         col_info, col_actions = st.columns([9, 1])
                         with col_info:
-                            esc_en = html.escape(str(r_info.get('ten_tieng_anh', '—') or '—'), quote=True)
-                            esc_vi = html.escape(str(r_info.get('ten_tieng_viet', '—') or '—'), quote=True)
+                            disp_en = clean_reagent_latex(str(r_info.get("ten_tieng_anh", "—") or "—"))
+                            disp_vi = clean_reagent_latex(str(r_info.get("ten_tieng_viet", "—") or "—"))
+                            esc_en = html.escape(disp_en, quote=True)
+                            esc_vi = html.escape(disp_vi, quote=True)
                             esc_nguon = html.escape(str(nguon), quote=True)
                             esc_ngay = html.escape(str(ngay), quote=True) if ngay else ""
                             st.markdown(
@@ -501,7 +508,7 @@ def render_reagent_library():
                                 st.rerun()
 
                         with st.expander("📋 Xem toàn bộ nội dung", expanded=False):
-                            st.markdown(r_info.get("cach_pha", "—"))
+                            st.markdown(clean_reagent_latex(r_info.get("cach_pha", "—") or "—"))
 
                 # Pagination controls
                 if page_count > 1:
@@ -729,8 +736,8 @@ def render_reagent_library():
                         "Bạn là chuyên gia Dược điển (BP, USP, EP, DĐVN, JP, ChP).\n"
                         "Nhiệm vụ: Đọc tài liệu đính kèm, trích xuất TẤT CẢ thuốc thử, dung dịch, "
                         "dung dịch chuẩn, chỉ thị, dung dịch đệm.\n"
-                        "Với mỗi mục trả về JSON object đúng 6 trường (không thêm trường khác):\n"
-                        '  "ten_tieng_anh": tên chuẩn tiếng Anh (kèm nồng độ nếu có);\n'
+                        "Trả về JSON object {\"items\": [...]}, mỗi phần tử có đúng 6 trường:\n"
+                        '  "ten_goc": tên chuẩn tiếng Anh (kèm nồng độ nếu có);\n'
                         '  "ten_tieng_viet": tên tiếng Việt chuẩn ngành Dược;\n'
                         '  "duoc_dien": tên Dược điển nguồn (VD: "BP 2025");\n'
                         '  "loai": một trong: "Thuốc thử"|"Dung dịch chuẩn"|"Chỉ thị"|"Buffer / Dung dịch đệm"|"Khác";\n'
@@ -738,12 +745,12 @@ def render_reagent_library():
                         "dùng **bold header** (🔬 Thông số kỹ thuật / 📋 Yêu cầu hàm lượng / "
                         "⚗️ Cách pha / 🏷️ Bảo quản) và gạch đầu dòng; bỏ phần không có dữ liệu;\n"
                         '  "nguon_goc": số appendix/section trong Dược điển.\n'
-                        "Trả về DUY NHẤT JSON ARRAY hợp lệ, KHÔNG có markdown hay text khác."
+                        "Trả về DUY NHẤT JSON object hợp lệ, KHÔNG có markdown hay text khác."
                     )
                     user_prompt = (
                         "Trích xuất TẤT CẢ thuốc thử và dung dịch từ tài liệu. "
                         "Lấy đầy đủ: thông số kỹ thuật, hàm lượng, quy trình pha, bảo quản. "
-                        "Dịch hoàn chỉnh sang tiếng Việt. Trả về JSON array."
+                        'Dịch hoàn chỉnh sang tiếng Việt. Trả về JSON object {"items": [...]}.'
                     )
                     if pasted_text.strip():
                         user_prompt += f'\n\nVăn bản dán vào:\n"""\n{pasted_text.strip()}\n"""'
@@ -756,6 +763,7 @@ def render_reagent_library():
                         model=exec_ext["model"],
                         is_json=True,
                         files=files_data,
+                        response_schema=REAGENT_SCAN_SCHEMA,
                         fallback_models=exec_ext.get("fallback_models"),
                         task_tier="extraction",
                         thinking_level=exec_ext.get("thinking_level"),
@@ -766,12 +774,32 @@ def render_reagent_library():
 
                     # ── Bước 3: Phân tích JSON và hiển thị kết quả ─────────
                     progress_placeholder.info("✅ **Bước 3/3** — Đang phân tích kết quả...")
-                    cleaned = clean_json_string(response_text)
-                    extracted = safe_json_loads(cleaned, expected_type="list")
+                    parsed = _core_safe_json_loads(response_text, expected_type="dict")
+                    raw_items = None
+                    if isinstance(parsed, dict):
+                        if isinstance(parsed.get("items"), list):
+                            raw_items = parsed["items"]
+                        else:
+                            for _v in parsed.values():
+                                if isinstance(_v, list):
+                                    raw_items = _v
+                                    break
+                    elif isinstance(parsed, list):
+                        raw_items = parsed
 
-                    if not isinstance(extracted, list):
-                        progress_placeholder.error("⚠️ AI không trả về JSON array hợp lệ. Thử lại hoặc đổi mô hình.")
+                    if not isinstance(raw_items, list):
+                        progress_placeholder.error("⚠️ AI không trả về danh sách JSON hợp lệ. Thử lại hoặc đổi mô hình.")
                     else:
+                        extracted = []
+                        for it in raw_items:
+                            if not isinstance(it, dict):
+                                continue
+                            norm_it = dict(it)
+                            ten_en_raw = norm_it.get("ten_tieng_anh") or norm_it.get("ten_goc") or ""
+                            norm_it["ten_tieng_anh"] = clean_reagent_latex(str(ten_en_raw).strip())
+                            norm_it["ten_tieng_viet"] = clean_reagent_latex(str(norm_it.get("ten_tieng_viet", "")).strip())
+                            norm_it["cach_pha"] = clean_reagent_latex(str(norm_it.get("cach_pha", "")).strip())
+                            extracted.append(norm_it)
                         st.session_state.reagents_scanned = extracted
                         st.session_state.reagent_scanned_selected = {
                             i: True for i in range(len(extracted))

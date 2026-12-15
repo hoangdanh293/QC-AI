@@ -52,6 +52,9 @@ PROTECTED_EXACT = {
     "pending_pip_install.flag",
     "model_routing_config.json",
     "token_usage.json",
+    "extraction_cache.db",
+    "extraction_cache.db-wal",
+    "extraction_cache.db-shm",
     "personal_style.json",
     "ui_cache.dat",
     "render_state.dat",
@@ -74,6 +77,9 @@ SECRET_NEVER_COPY_EXACT = {
     "pending_pip_install.flag",
     "model_routing_config.json",
     "token_usage.json",
+    "extraction_cache.db",
+    "extraction_cache.db-wal",
+    "extraction_cache.db-shm",
 }
 ARCHIVE_NEVER_SEED = SECRET_NEVER_COPY_EXACT
 
@@ -103,6 +109,9 @@ RUNTIME_SKIP_IF_MISSING = {
     ".restart_flag",
     "shutdown.txt",
     "pending_pip_install.flag",
+    "extraction_cache.db",
+    "extraction_cache.db-wal",
+    "extraction_cache.db-shm",
     "desktop.ini",
 }
 

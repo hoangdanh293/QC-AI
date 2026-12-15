@@ -2,19 +2,23 @@ import html
 import json
 import os
 import re
+import unicodedata
+import pandas as pd
 import streamlit as st
 from core.ai_handler import call_ai_engine_stream, clean_translation_prefix
 from core.ai_runtime_status import get_runtime_snapshot
 from core.key_manager import get_active_providers
 from core.model_routing import load_routing_config, resolve_task_execution
+from core.processing.reagent_linker import clean_reagent_latex
 from core.token_tracker import get_session_token_total
 from core.ui_theme import render_realtime_ai_monitor_html, render_routing_session_badge
 
 # ─── Đường dẫn thư viện ───────────────────────────────────────────────────────
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_REAGENT_LIB_PATH = os.path.join(_BASE_DIR, "reagent_library.json")
-_SOP_LIB_PATH     = os.path.join(_BASE_DIR, "sop_reference_library.json")
-_METHOD_LIB_PATH  = os.path.join(_BASE_DIR, "method_library.json")
+_REAGENT_LIB_PATH  = os.path.join(_BASE_DIR, "reagent_library.json")
+_SOP_LIB_PATH      = os.path.join(_BASE_DIR, "sop_reference_library.json")
+_METHOD_LIB_PATH   = os.path.join(_BASE_DIR, "method_library.json")
+_CRITERIA_LIB_PATH = os.path.join(_BASE_DIR, "criteria_master.json")
 
 # ─── Cache thư viện ───────────────────────────────────────────────────────────
 @st.cache_resource(show_spinner=False)
@@ -32,6 +36,31 @@ def _load_sop_library():
             return json.load(f)
     except Exception:
         return {}
+
+@st.cache_resource(show_spinner=False)
+def _load_criteria_library():
+    try:
+        with open(_CRITERIA_LIB_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+@st.cache_resource(show_spinner=False)
+def _load_method_library():
+    try:
+        with open(_METHOD_LIB_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _norm_kb_text(text: str) -> str:
+    if not text:
+        return ""
+    s = str(text).replace("đ", "d").replace("Đ", "d")
+    nfkd = unicodedata.normalize("NFKD", s.lower())
+    cleaned = "".join(c for c in nfkd if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9.\s]", " ", cleaned).strip()
 
 # ─── Hàm tìm kiếm ─────────────────────────────────────────────────────────────
 def _search_reagent(query: str, top_k: int = 3) -> list[dict]:
@@ -83,121 +112,364 @@ def _search_reagent(query: str, top_k: int = 3) -> list[dict]:
     return [
         {
             "key": k,
-            "ten_tieng_anh": v.get("ten_tieng_anh", ""),
-            "ten_tieng_viet": v.get("ten_tieng_viet", ""),
+            "ten_tieng_anh": clean_reagent_latex(v.get("ten_tieng_anh", "")),
+            "ten_tieng_viet": clean_reagent_latex(v.get("ten_tieng_viet", "")),
             "loai": v.get("loai", ""),
             "duoc_dien": v.get("duoc_dien", ""),
-            "cach_pha": v.get("cach_pha", ""),
+            "cach_pha": clean_reagent_latex(v.get("cach_pha", "")),
         }
         for _, k, v in scored[:top_k]
     ]
+
+def _token_boundary_match(tok: str, haystack: str) -> bool:
+    """Match a keyword/phrase on word boundaries so short tokens like 'ph', 'ir', 'uv' do not substring-match."""
+    t = str(tok or "").strip()
+    if not t or not haystack:
+        return False
+    return bool(re.search(rf"(?<!\w){re.escape(t)}(?!\w)", haystack))
+
 
 def _search_sop(query: str, top_k: int = 2) -> list[dict]:
     lib = _load_sop_library()
     if not lib:
         return []
-        
+
     q_clean = re.sub(r'[?.,!:]', ' ', query.lower()).strip()
-    
+    q_norm = _norm_kb_text(query)
+
     stopwords = {
-        "sop", "phương", "pháp", "quy", "trình", "của", "trong", "cho", 
-        "bằng", "hoặc", "với", "nước", "làm", "cách", "tác", "dụng", 
-        "là", "gì", "như", "thế", "nào", "để", "ở", "tại", "sử", "dụng"
+        "sop", "phương", "pháp", "quy", "trình", "của", "trong", "cho",
+        "bằng", "hoặc", "với", "nước", "làm", "cách", "tác", "dụng",
+        "là", "gì", "như", "thế", "nào", "để", "ở", "tại", "sử", "dụng",
+        "phuong", "phap", "quy", "trinh", "cua", "la", "gi", "theo",
     }
-    
+
     words = [w for w in q_clean.split() if w not in stopwords and len(w) >= 2]
+    norm_words = [w for w in q_norm.split() if w not in stopwords and len(w) >= 2]
     if not words:
         words = [w for w in q_clean.split() if len(w) >= 3]
-        
-    if not words:
+    if not norm_words:
+        norm_words = [w for w in q_norm.split() if len(w) >= 3]
+
+    if not words and not norm_words:
         return []
-        
+
+    entries: list[tuple[str, dict]] = []
+    if isinstance(lib, list):
+        entries = [(str(it.get("id", "")), it) for it in lib if isinstance(it, dict)]
+    elif isinstance(lib, dict):
+        if isinstance(lib.get("sops"), list):
+            entries = [(str(it.get("id", "")), it) for it in lib["sops"] if isinstance(it, dict)]
+        else:
+            entries = [
+                (str(k), v)
+                for k, v in lib.items()
+                if not str(k).startswith("_") and isinstance(v, dict)
+            ]
+
     scored = []
-    items_list = lib if isinstance(lib, list) else lib.get("sops", [])
-    for item in items_list:
-        name    = str(item.get("ten", item.get("name", ""))).lower()
-        content = str(item.get("noi_dung", item.get("content", ""))).lower()
+    q_keywords_str = " ".join(words)
+    q_norm_str = " ".join(norm_words)
+
+    for sop_id, item in entries:
+        raw_name = str(item.get("ten_hien_thi") or item.get("ten") or item.get("name") or sop_id or "")
+        raw_content = str(item.get("noi_dung_sop") or item.get("noi_dung") or item.get("content") or "")
+        raw_kws = item.get("tu_khoa_khoi_tao") or []
+        kw_str = " ".join(str(x) for x in raw_kws) if isinstance(raw_kws, list) else str(raw_kws)
+
+        name_low = raw_name.lower()
+        name_norm = _norm_kb_text(raw_name)
+        id_norm = _norm_kb_text(sop_id.replace("_", " "))
+        kw_norm = _norm_kb_text(kw_str)
+        content_low = raw_content.lower()
+        content_norm = _norm_kb_text(raw_content)
+
         score = 0
-        
-        q_keywords_str = " ".join(words)
-        if q_keywords_str in name:
+        if q_keywords_str and _token_boundary_match(q_keywords_str, name_low):
             score += 15
-            
+        elif q_norm_str and (_token_boundary_match(q_norm_str, name_norm) or _token_boundary_match(q_norm_str, kw_norm)):
+            score += 15
+
         for w in words:
-            if w in name:    score += 5
-            if w in content: score += 1
-            
-        # Ngưỡng điểm chất lượng: phải đạt tối thiểu 8 điểm
+            if _token_boundary_match(w, name_low):
+                score += 5
+            if _token_boundary_match(w, kw_str.lower()):
+                score += 4
+            if _token_boundary_match(w, content_low):
+                score += 1
+
+        for nw in norm_words:
+            if _token_boundary_match(nw, name_norm) or _token_boundary_match(nw, id_norm):
+                score += 4
+            if _token_boundary_match(nw, kw_norm):
+                score += 4
+            if _token_boundary_match(nw, content_norm):
+                score += 1
+
         if score >= 8:
-            scored.append((score, item))
-            
+            normalized_item = dict(item)
+            normalized_item.setdefault("id", sop_id)
+            normalized_item.setdefault("ten_hien_thi", raw_name)
+            normalized_item.setdefault("ten", raw_name)
+            normalized_item.setdefault("noi_dung_sop", raw_content)
+            normalized_item.setdefault("noi_dung", raw_content)
+            scored.append((score, normalized_item))
+
     scored.sort(key=lambda x: -x[0])
     return [item for _, item in scored[:top_k]]
 
+
+def _search_criteria(query: str, top_k: int = 3) -> list[dict]:
+    lib = _load_criteria_library()
+    if not isinstance(lib, dict) or not lib:
+        return []
+    q_norm = _norm_kb_text(query)
+    stopwords = {"chi", "tieu", "la", "gi", "cua", "va", "cach", "quy", "dinh", "the", "nao"}
+    words = [w for w in q_norm.split() if w not in stopwords and len(w) >= 2]
+    if not words:
+        return []
+    q_phrase = " ".join(words)
+    scored = []
+    for cid, item in lib.items():
+        if not isinstance(item, dict):
+            continue
+        disp = str(item.get("ten_hien_thi", "") or "")
+        t_dich = str(item.get("tu_dien_dich", "") or "")
+        lenh = str(item.get("lenh_ai_trich_xuat", "") or "")
+        hay_title = _norm_kb_text(f"{cid.replace('_', ' ')} {disp}")
+        hay_body = _norm_kb_text(f"{t_dich} {lenh}")
+        score = 0
+        if q_phrase and _token_boundary_match(q_phrase, hay_title):
+            score += 14
+        for w in words:
+            if _token_boundary_match(w, hay_title):
+                score += 5
+            if _token_boundary_match(w, hay_body):
+                score += 2
+        if score >= 8:
+            scored.append((score, {
+                "id": cid,
+                "ten_hien_thi": disp,
+                "tu_dien_dich": t_dich,
+                "phuong_phap_ap_dung": item.get("phuong_phap_ap_dung", []),
+                "lenh_ai_trich_xuat": lenh[:300],
+            }))
+    scored.sort(key=lambda x: -x[0])
+    return [it for _, it in scored[:top_k]]
+
+
+def _search_method(query: str, top_k: int = 2) -> list[dict]:
+    lib = _load_method_library()
+    if not isinstance(lib, dict) or not lib:
+        return []
+    q_norm = _norm_kb_text(query)
+    stopwords = {"phuong", "phap", "la", "gi", "cua", "cach", "lam"}
+    words = [w for w in q_norm.split() if w not in stopwords and len(w) >= 2]
+    if not words:
+        return []
+    q_phrase = " ".join(words)
+    scored = []
+    for mid, item in lib.items():
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("ten_phuong_phap", "") or "")
+        kws = " ".join(str(x) for x in (item.get("tu_khoa_nhan_dien") or []))
+        tags = item.get("cau_truc_dau_ra") or {}
+        tags_str = ", ".join(tags.keys()) if isinstance(tags, dict) else ""
+        hay = _norm_kb_text(f"{mid.replace('_', ' ')} {name} {kws}")
+        score = 0
+        if q_phrase and _token_boundary_match(q_phrase, hay):
+            score += 14
+        for w in words:
+            if _token_boundary_match(w, hay):
+                score += 5
+        if score >= 8:
+            scored.append((score, {
+                "id": mid,
+                "ten_phuong_phap": name,
+                "tu_khoa_nhan_dien": item.get("tu_khoa_nhan_dien", []),
+                "tags": tags_str,
+            }))
+    scored.sort(key=lambda x: -x[0])
+    return [it for _, it in scored[:top_k]]
+
+
 def _detect_intent(query: str) -> str:
-    """Phân loại ý định: 'reagent' | 'sop' | 'system' | 'general'"""
+    """Phân loại ý định: 'reagent' | 'sop' | 'system' | 'general' (không để general_indicators chặn tra cứu KB dược điển)."""
     q = query.lower()
-    
-    # 0. Ưu tiên nhận dạng câu hỏi lý thuyết/tổng quát (General Q&A)
-    general_indicators = [
-        "tác dụng của", "tác dụng là gì", "vai trò của", "vai trò là gì",
-        "là gì", "là như thế nào", "tại sao", "cơ chế", "nguyên lý",
-        "nguyên nhân", "hiện tượng", "ưu điểm", "nhược điểm", "khác nhau",
-        "so sánh", "định nghĩa", "khái niệm", "ý nghĩa"
-    ]
-    for ind in general_indicators:
-        if ind in q:
-            return "general"
-            
+    q_norm = _norm_kb_text(query)
+
     reagent_kw = [
         "thuốc thử", "dung dịch", "hóa chất", "reagent", "solution", "acid",
         "pha chế", "pha loãng", "cách pha", "nồng độ", "mol", "buffer",
         "indicator", "chỉ thị", "acetic", "acetone", "ethanol", "methanol",
-        "sulfuric", "hydrochloric", "sodium", "potassium", "ammonia",
+        "sulfuric", "hydrochloric", "sodium", "potassium", "ammonia", "barium",
+        "thioacetamide", "phenolphthalein", "starch",
     ]
     sop_kw = [
         "sop", "phương pháp", "quy trình", "hplc", "uv-vis", "uvvis",
         "titrimetric", "karl fischer", "lod", "loi", "tro sulfat",
-        "kim loại nặng", "giới hạn",
+        "kim loại nặng", "giới hạn", "chỉ tiêu", "định lượng", "định tính",
+        "sắt", "sulfat", "sulfate", "clorid", "chloride", "arsenic", "asen",
+        "vi sinh", "nhiễm khuẩn", "chỉ số acid", "peroxide", "hydroxyl",
+        "xà phòng hóa", "assay", "identification", "heavy metals", "bp ", "usp ", "dđvn",
     ]
     system_kw = [
         "hệ thống", "bước", "chức năng", "tab", "lập hồ sơ", "training ai",
         "api key", "cấu hình", "sidebar", "workflow", "bước nào",
-        "làm thế nào", "how to", "giải thích", "hồ sơ kiểm nghiệm",
+        "làm thế nào", "how to", "hồ sơ kiểm nghiệm",
         "tiêu chuẩn nguyên liệu", "thư viện phương pháp", "training",
     ]
+
     for kw in reagent_kw:
-        if kw in q:
+        if kw in q or _norm_kb_text(kw) in q_norm:
             return "reagent"
     for kw in sop_kw:
-        if kw in q:
+        if kw in q or _norm_kb_text(kw) in q_norm:
             return "sop"
     for kw in system_kw:
         if kw in q:
             return "system"
     return "general"
 
+
 def _build_context_from_db(query: str, intent: str) -> str:
     parts = []
-    if intent == "reagent":
-        results = _search_reagent(query)
-        if results:
+    reagent_hits = _search_reagent(query)
+    sop_hits = _search_sop(query)
+    criteria_hits = _search_criteria(query)
+    method_hits = _search_method(query)
+
+    if intent == "reagent" or reagent_hits:
+        if reagent_hits:
             parts.append("=== DỮ LIỆU TỪ THƯ VIỆN THUỐC THỬ & DUNG DỊCH ===")
-            for r in results:
+            for r in reagent_hits:
                 parts.append(
                     f"\n📦 **{r['ten_tieng_anh']}** ({r['ten_tieng_viet']})\n"
                     f"- Loại: {r['loai']} | Dược điển: {r['duoc_dien']}\n"
                     f"- Chi tiết:\n{r['cach_pha']}"
                 )
-    elif intent == "sop":
-        results = _search_sop(query)
-        if results:
-            parts.append("=== DỮ LIỆU TỪ THƯ VIỆN SOP ===")
-            for r in results:
-                name    = r.get("ten", r.get("name", ""))
-                content = r.get("noi_dung", r.get("content", ""))[:500]
-                parts.append(f"\n📋 **{name}**\n{content}...")
+
+    if intent in ("sop", "reagent", "general") and sop_hits:
+        parts.append("=== DỮ LIỆU TỪ THƯ VIỆN SOP ===")
+        for r in sop_hits:
+            name = r.get("ten_hien_thi", r.get("ten", r.get("name", "")))
+            content = r.get("noi_dung_sop", r.get("noi_dung", r.get("content", "")))[:600]
+            parts.append(f"\n📋 **{name}**\n{content}...")
+
+    if criteria_hits:
+        parts.append("=== DỮ LIỆU TỪ DANH MỤC CHỈ TIÊU (criteria_master) ===")
+        for c in criteria_hits:
+            line = f"\n🏷️ **{c['ten_hien_thi']}** (`{c['id']}`)"
+            if c.get("tu_dien_dich"):
+                line += f"\n- Từ điển dịch: {c['tu_dien_dich']}"
+            if c.get("phuong_phap_ap_dung"):
+                line += f"\n- Phương pháp liên kết: {', '.join(c['phuong_phap_ap_dung'])}"
+            parts.append(line)
+
+    if method_hits:
+        parts.append("=== DỮ LIỆU TỪ THƯ VIỆN PHƯƠNG PHÁP (method_library) ===")
+        for m in method_hits:
+            parts.append(
+                f"\n🔬 **{m['ten_phuong_phap']}** (`{m['id']}`)\n"
+                f"- Tag cấu trúc: {m['tags']}"
+            )
+
     return "\n".join(parts)
+
+
+def _build_active_dossier_context(max_chars: int = 4000) -> str:
+    """Build compact <ACTIVE_DOSSIER_CONTEXT> (<= 4,000 chars) from open TCNL / HSNL session_state."""
+    sections: list[str] = []
+
+    # 1. Active TCNL dossier
+    tcnl_df = st.session_state.get("tcnl_comparison_df")
+    tcnl_mono = str(st.session_state.get("tcnl_monograph_name") or st.session_state.get("tcnl_ten_nl") or "").strip()
+    tcnl_std = str(st.session_state.get("tcnl_tieu_chuan") or "").strip()
+    tcnl_qc = st.session_state.get("tcnl_qc_results") or {}
+
+    if (isinstance(tcnl_df, pd.DataFrame) and not tcnl_df.empty) or tcnl_mono:
+        lines = [f"[HỒ SƠ TCNL ĐANG MỞ] Chuyên luận: {tcnl_mono or 'Chưa đặt tên'} | Tiêu chuẩn: {tcnl_std or '—'}"]
+        if isinstance(tcnl_df, pd.DataFrame) and not tcnl_df.empty:
+            exc_lines = []
+            norm_lines = []
+            for _, row in tcnl_df.iterrows():
+                cname = str(row.get("Tên Chỉ Tiêu") or "").strip()
+                gh_chot = str(row.get("Giới hạn chốt") or "").strip()
+                sc = str(row.get("_status_code") or "").strip()
+                dg = str(row.get("Đánh giá & Khuyến nghị") or "").strip()
+                dd_v = str(row.get("Dược điển") or "").strip()
+                coa_v = str(row.get("COA") or "").strip()
+                if sc in ("coa_looser", "dd_only", "coa_only", "diff_text", "coa_stricter"):
+                    exc_lines.append(f"  * [Ngoại lệ: {sc} / {dg}] {cname}: Chốt='{gh_chot}' (DĐ='{dd_v}' | COA='{coa_v}')")
+                else:
+                    norm_lines.append(f"  * {cname}: '{gh_chot}'")
+            if exc_lines:
+                lines.append("- Ngoại lệ đối chiếu:")
+                lines.extend(exc_lines[:12])
+            if norm_lines:
+                lines.append("- Chỉ tiêu khác đã chốt:")
+                lines.extend(norm_lines[:10])
+        if isinstance(tcnl_qc, dict) and tcnl_qc:
+            qc_warns = [
+                f"  * {k}: {v.get('badge', '')} — {'; '.join(v.get('issues') or [])}"
+                for k, v in tcnl_qc.items()
+                if isinstance(v, dict) and v.get("status") != "pass" and v.get("issues")
+            ]
+            if qc_warns:
+                lines.append("- Cảnh báo QC Bước 3:")
+                lines.extend(qc_warns[:8])
+        sections.append("\n".join(lines))
+
+    # 2. Active HSNL dossier
+    hs_df = st.session_state.get("ho_so_scan_df")
+    hs_nl = str(st.session_state.get("ho_so_ten_nl") or "").strip()
+    hs_std = str(st.session_state.get("ho_so_tieu_chuan") or "").strip()
+    hs_qc = st.session_state.get("ho_so_qc_results") or {}
+
+    if (isinstance(hs_df, pd.DataFrame) and not hs_df.empty) or hs_nl:
+        lines = [f"[HỒ SƠ HSNL ĐANG MỞ] Nguyên liệu: {hs_nl or 'Chưa đặt tên'} | Yêu cầu: {hs_std or '—'}"]
+        if isinstance(hs_df, pd.DataFrame) and not hs_df.empty:
+            exc_lines = []
+            norm_lines = []
+            for _, row in hs_df.iterrows():
+                cname = str(row.get("Tên Chỉ Tiêu") or "").strip()
+                gh_chot = str(row.get("Giới hạn chốt") or "").strip()
+                sc = str(row.get("_status_code") or "").strip()
+                dg = str(row.get("Đánh giá & Khuyến nghị") or "").strip()
+                dd_v = str(row.get("Dược điển") or "").strip()
+                coa_v = str(row.get("COA") or "").strip()
+                if sc in ("coa_looser", "dd_only", "coa_only", "diff_text", "coa_stricter"):
+                    exc_lines.append(f"  * [Ngoại lệ: {sc} / {dg}] {cname}: Chốt='{gh_chot}' (DĐ='{dd_v}' | COA='{coa_v}')")
+                else:
+                    norm_lines.append(f"  * {cname}: '{gh_chot}'")
+            if exc_lines:
+                lines.append("- Ngoại lệ đối chiếu:")
+                lines.extend(exc_lines[:12])
+            if norm_lines:
+                lines.append("- Chỉ tiêu khác đã chốt:")
+                lines.extend(norm_lines[:10])
+        if isinstance(hs_qc, dict) and hs_qc:
+            qc_warns = [
+                f"  * {k}: {v.get('badge', '')} — {'; '.join(v.get('issues') or [])}"
+                for k, v in hs_qc.items()
+                if isinstance(v, dict) and v.get("status") != "pass" and v.get("issues")
+            ]
+            if qc_warns:
+                lines.append("- Cảnh báo QC Bước 3:")
+                lines.extend(qc_warns[:8])
+        sections.append("\n".join(lines))
+
+    if not sections:
+        return ""
+
+    body = "\n\n".join(sections)
+    open_tag = "<ACTIVE_DOSSIER_CONTEXT>\n"
+    close_tag = "\n</ACTIVE_DOSSIER_CONTEXT>"
+    max_body = max(0, int(max_chars) - len(open_tag) - len(close_tag))
+    if len(body) > max_body:
+        body = body[: max(0, max_body - 3)] + "..."
+    return f"{open_tag}{body}{close_tag}"
 
 # ─── System Prompts ─────────────────────────────────────────────────────────────
 _SYSTEM_PROMPT_WITH_DB = """Bạn là Trợ lý QA/QC Co-pilot chuyên nghiệp tích hợp trong hệ thống Quản lý Hồ Sơ Kiểm Nghiệm AI của nhà máy Dược phẩm CPC1HN.
@@ -754,9 +1026,10 @@ def _render_assistant_fragment() -> None:
         if user_query:
             st.session_state.copilot_messages.append({"role": "user", "content": user_query})
 
-            # Phân loại intent & tìm dữ liệu DB
+            # Phân loại intent & tìm dữ liệu DB + ngữ cảnh hồ sơ đang mở
             intent     = _detect_intent(user_query)
             db_context = _build_context_from_db(user_query, intent)
+            active_dossier_ctx = _build_active_dossier_context(max_chars=4000)
 
             # Xây dựng lịch sử (10 tin nhắn gần nhất)
             context_lines = []
@@ -764,12 +1037,14 @@ def _render_assistant_fragment() -> None:
                 prefix = "Người dùng" if m["role"] == "user" else "Trợ lý"
                 context_lines.append(f"{prefix}: {m['content'][:400]}")
             history_str = "\n".join(context_lines)
+            dossier_prefix = f"{active_dossier_ctx}\n\n" if active_dossier_ctx else ""
 
             # ── Quyết định strategy ─────────────────────────────────────────
             if db_context:
                 # Có dữ liệu trong hệ thống → dùng dữ liệu DB + AI diễn giải
                 system_prompt = _SYSTEM_PROMPT_WITH_DB
                 user_content = (
+                    f"{dossier_prefix}"
                     f"{history_str}\n\n"
                     f"--- DỮ LIỆU TÌM ĐƯỢC TRONG HỆ THỐNG ---\n"
                     f"{db_context}\n"
@@ -779,16 +1054,18 @@ def _render_assistant_fragment() -> None:
                 )
                 source_label = "📖 Thư viện hệ thống CPC1HN"
             else:
-                # Không có trong DB → AI fallback với trích dẫn nguồn chuẩn
+                # Không có trong DB → AI fallback với trích dẫn nguồn chuẩn (kèm ngữ cảnh hồ sơ đang mở nếu có)
                 system_prompt = _SYSTEM_PROMPT_AI_FALLBACK
                 user_content = (
+                    f"{dossier_prefix}"
                     f"{history_str}\n\n"
                     f"Câu hỏi của người dùng: {user_query}\n\n"
-                    f"Hãy trả lời chính xác, có cấu trúc, trích dẫn nguồn cụ thể (tên Dược điển, phiên bản, chương/mục). "
+                    f"Hãy trả lời chính xác, có cấu trúc, trích dẫn nguồn cụ thể (tên Dược điển, phiên bản, chương/mục) "
+                    f"hoặc giải thích trực tiếp từ dữ liệu trong `<ACTIVE_DOSSIER_CONTEXT>` nếu có. "
                     f"Kết thúc bằng phần 📚 Nguồn tham khảo.\n"
                     f"Trợ lý:"
                 )
-                source_label = None  # AI sẽ tự liệt kê nguồn trong phần trả lời
+                source_label = "📋 Hồ sơ đang mở" if active_dossier_ctx else None  # AI sẽ tự liệt kê nguồn trong phần trả lời
 
             with chat_container:
                 with st.chat_message("user", avatar="🧑"):

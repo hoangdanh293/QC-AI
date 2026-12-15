@@ -26,6 +26,45 @@ _STYLE_EXAMPLES_CACHE = OrderedDict()
 _RELEVANT_METHOD_CACHE: OrderedDict[tuple, tuple[str, dict, dict]] = OrderedDict()
 
 
+_HPLC_LEVEL3_TAGS = frozenset({
+    "cot_hplc",
+    "toc_do_dong",
+    "detector",
+    "the_tich_tiem",
+    "tinh_thich_hop_he_thong",
+})
+
+_HPLC_CRITERIA_IDS = frozenset({
+    "dinh_luong",
+    "dinh_luong_hplc",
+    "tap_chat_lien_quan",
+    "tap_chat_hplc",
+    "dung_moi_ton_du",
+    "tap_chat_nitrosamine",
+    "do_tinh_khiet_quang_hoc",
+})
+
+_HPLC_NAME_HINTS = (
+    "hplc",
+    "sắc ký",
+    "sac ky",
+    "chromatograph",
+    "định lượng",
+    "dinh luong",
+    "assay",
+    "tạp chất",
+    "tap chat",
+    "related substance",
+    "impurit",
+    "định tính",
+    "dinh tinh",
+    "identification",
+    "tlc",
+    "gc",
+    "residual solvent",
+)
+
+
 def _get_base_dir() -> str:
     """Resolve repo root via core.doc_processor.__file__ when loaded (supports test patching)."""
     doc_proc = sys.modules.get("core.doc_processor")
@@ -238,16 +277,84 @@ def get_relevant_style_examples(target_criteria_ids=None, max_examples=5):
     if not entries:
         return ""
 
-    sorted_entries = sorted(
-        entries.items(),
-        key=lambda x: (
-            1 if x[1].get("la_mau_vang", False) else 0,
-            _parse_ngay_tao(x[1].get("ngay_tao", "")),
-        ),
-        reverse=True,
-    )
-    selected = sorted_entries[:max_examples]
-    if not selected:
+    target_set = set(target_criteria_ids) if target_criteria_ids else set()
+
+    def _collect_matched_examples(entry_data: dict) -> list[dict]:
+        vi_du_list = entry_data.get("vi_du_chi_tiet", [])
+        if not vi_du_list or not isinstance(vi_du_list, list):
+            return []
+        matched: list[dict] = []
+        for vi_du in vi_du_list:
+            if not isinstance(vi_du, dict):
+                continue
+            ten_ct = vi_du.get("ten_chi_tieu", "")
+            noi_dung_mau = vi_du.get("noi_dung_mau", "")
+            if not ten_ct or not noi_dung_mau:
+                continue
+            if not target_set:
+                matched.append(vi_du)
+                continue
+            ma_ct = vi_du.get("ma_chi_tieu")
+            if not ma_ct:
+                ma_ct = match_criteria_id_by_name(ten_ct, criteria_master)
+            is_match = False
+            if ma_ct in target_set:
+                is_match = True
+            elif ma_ct and str(ma_ct).startswith("dinh_tinh") and "dinh_tinh" in target_set:
+                is_match = True
+            elif "dinh_tinh" in target_set and any(
+                k in ten_ct.lower() for k in ("định tính", "identification")
+            ):
+                is_match = True
+            if is_match:
+                matched.append(vi_du)
+        return matched
+
+    if target_set:
+        matched_entries: list[tuple[str, dict, list[dict]]] = []
+        for entry_id, entry_data in entries.items():
+            m_list = _collect_matched_examples(entry_data)
+            if m_list:
+                matched_entries.append((entry_id, entry_data, m_list))
+
+        if matched_entries:
+            matched_entries.sort(
+                key=lambda item: (
+                    1 if item[1].get("la_mau_vang", False) else 0,
+                    len(item[2]),
+                    _parse_ngay_tao(item[1].get("ngay_tao", "")),
+                ),
+                reverse=True,
+            )
+            selected_with_examples = matched_entries[:max_examples]
+        else:
+            sorted_fallback = sorted(
+                entries.items(),
+                key=lambda x: (
+                    1 if x[1].get("la_mau_vang", False) else 0,
+                    _parse_ngay_tao(x[1].get("ngay_tao", "")),
+                ),
+                reverse=True,
+            )[:max_examples]
+            selected_with_examples = [
+                (eid, edata, (edata.get("vi_du_chi_tiet", []) or [])[:3])
+                for eid, edata in sorted_fallback
+            ]
+    else:
+        sorted_entries = sorted(
+            entries.items(),
+            key=lambda x: (
+                1 if x[1].get("la_mau_vang", False) else 0,
+                _parse_ngay_tao(x[1].get("ngay_tao", "")),
+            ),
+            reverse=True,
+        )[:max_examples]
+        selected_with_examples = [
+            (eid, edata, _collect_matched_examples(edata))
+            for eid, edata in sorted_entries
+        ]
+
+    if not selected_with_examples:
         return ""
 
     lines = []
@@ -258,54 +365,24 @@ def get_relevant_style_examples(target_criteria_ids=None, max_examples=5):
     lines.append("BẮT BUỘC học và áp dụng phong cách trình bày y hệt các mẫu này.")
     lines.append("")
 
-    for entry_id, entry_data in selected:
+    for entry_id, entry_data, matched_examples in selected_with_examples:
         ten_nl = entry_data.get("ten_nguyen_lieu", entry_id)
         loai_tl = entry_data.get("loai_tai_lieu", "")
         mo_ta = entry_data.get("mo_ta", "")
         la_mau_vang = entry_data.get("la_mau_vang", False)
-        vi_du_chi_tiet = entry_data.get("vi_du_chi_tiet", [])
 
         badge = "⭐ MẪU VÀNG" if la_mau_vang else "📄 Mẫu tham chiếu"
         lines.append(f"--- [{badge}] Hồ sơ: {ten_nl} ({loai_tl}) ---")
         if mo_ta:
             lines.append(f"Mô tả: {mo_ta}")
 
-        matched_examples = []
-        if vi_du_chi_tiet and isinstance(vi_du_chi_tiet, list):
-            for vi_du in vi_du_chi_tiet:
-                ten_ct = vi_du.get("ten_chi_tieu", "")
-                noi_dung_mau = vi_du.get("noi_dung_mau", "")
-                if not ten_ct or not noi_dung_mau:
-                    continue
-
-                ma_ct = vi_du.get("ma_chi_tieu")
-                if not ma_ct:
-                    ma_ct = match_criteria_id_by_name(ten_ct, criteria_master)
-
-                if target_criteria_ids:
-                    is_match = False
-                    if ma_ct in target_criteria_ids:
-                        is_match = True
-                    elif ma_ct and ma_ct.startswith("dinh_tinh") and "dinh_tinh" in target_criteria_ids:
-                        is_match = True
-                    elif "dinh_tinh" in target_criteria_ids and any(
-                        k in ten_ct.lower() for k in ("định tính", "identification")
-                    ):
-                        is_match = True
-
-                    if is_match:
-                        matched_examples.append(vi_du)
-                else:
-                    matched_examples.append(vi_du)
-
-        if target_criteria_ids and not matched_examples:
-            matched_examples = vi_du_chi_tiet[:3]
-
         if matched_examples:
             lines.append("Các ví dụ chỉ tiêu thực tế liên quan (HỌC PHONG CÁCH):")
             for vi_du in matched_examples:
                 ten_ct = vi_du.get("ten_chi_tieu", "")
                 noi_dung_mau = vi_du.get("noi_dung_mau", "")
+                if not ten_ct or not noi_dung_mau:
+                    continue
                 lines.append(f"  🔸 Chỉ tiêu [{ten_ct}]:")
                 if len(noi_dung_mau) > 3000:
                     cut_pos = noi_dung_mau.rfind("\n", 0, 3000)
@@ -328,6 +405,66 @@ def get_relevant_style_examples(target_criteria_ids=None, max_examples=5):
             while len(_STYLE_EXAMPLES_CACHE) > _STYLE_EXAMPLES_MAXSIZE:
                 _STYLE_EXAMPLES_CACHE.popitem(last=False)
     return result_str
+
+
+def get_reconciler_style_hints(max_examples: int = 2) -> str:
+    """
+    Trả về gợi ý phong cách gọn (<= 1000 ký tự) cho bước đối chiếu (tcnl_reconciler)
+    về cách viết giới hạn, kết luận, và thuật ngữ từ personal_style.json & style_examples_library.json.
+    """
+    if max_examples is not None and max_examples <= 0:
+        return ""
+    base_dir = _get_base_dir()
+    parts: list[str] = []
+
+    ps_path = os.path.join(base_dir, "personal_style.json")
+    try:
+        if os.path.exists(ps_path):
+            with open(ps_path, "r", encoding="utf-8") as f:
+                ps_data = json.load(f)
+            pc = ps_data.get("phong_cach_rut_ra", {}) if isinstance(ps_data, dict) else {}
+            cach_viet = str(pc.get("cach_viet_gioi_han", "") or "").strip()
+            mau_kl = str(pc.get("mau_ket_luan_chi_tieu", "") or "").strip()
+            if cach_viet:
+                parts.append(f"- Cách viết giới hạn chuẩn: {cach_viet[:300]}")
+            if mau_kl:
+                parts.append(f"- Mẫu kết luận: {mau_kl[:250]}")
+    except Exception as exc:
+        logger.debug("Could not read personal_style.json for reconciler hints: %s", exc)
+
+    lib_path = os.path.join(base_dir, "style_examples_library.json")
+    try:
+        if os.path.exists(lib_path):
+            with open(lib_path, "r", encoding="utf-8") as f:
+                lib_data = json.load(f)
+            entries = [
+                (k, v) for k, v in lib_data.items()
+                if k != "_meta" and isinstance(v, dict)
+            ]
+            entries.sort(
+                key=lambda x: (
+                    1 if x[1].get("la_mau_vang", False) else 0,
+                    _parse_ngay_tao(x[1].get("ngay_tao", "")),
+                ),
+                reverse=True,
+            )
+            for _, edata in entries[:max_examples]:
+                ten_nl = edata.get("ten_nguyen_lieu", "")
+                for vd in (edata.get("vi_du_chi_tiet") or [])[:2]:
+                    ten_ct = vd.get("ten_chi_tieu", "")
+                    nd = str(vd.get("noi_dung_mau", "") or "").strip()
+                    for line in nd.split("\n"):
+                        low = line.lower()
+                        if "yêu cầu" in low or "requirement" in low:
+                            parts.append(f"- Mẫu ({ten_nl} - {ten_ct}): {line.strip()[:180]}")
+                            break
+    except Exception as exc:
+        logger.debug("Could not read style_examples_library.json for reconciler hints: %s", exc)
+
+    if not parts:
+        return ""
+    header = "📌 GỢI Ý PHONG CÁCH VIẾT GIỚI HẠN CHUẨN (TỪ KHO MẪU):\n"
+    return (header + "\n".join(parts))[:1200]
 
 
 def _safe_cap_do_phan_muc(c_info) -> int:
@@ -484,10 +621,12 @@ def get_dynamic_method_instructions():
 def get_relevant_method_instructions(
     target_criteria_ids=None,
     target_criteria_names=None,
+    include_hplc_globals: bool | None = None,
 ) -> tuple[str, dict, dict]:
     """
     Lọc thông minh criteria_master & method_library theo đúng danh sách chỉ tiêu của lô hiện tại.
-    Luôn giữ 100% khái niệm toàn cục Mức 1 & Mức 3; chỉ giữ các mục Mức 2 & phương pháp liên quan.
+    Giữ khái niệm toàn cục Mức 1 & Mức 3 (chỉ chèn 5 tag Level-3 HPLC khi lô có chỉ tiêu sắc ký/định lượng/tạp/định tính);
+    chỉ giữ các mục Mức 2 & phương pháp liên quan.
     Khi có chỉ tiêu chưa map (__unmapped_ hoặc tên lạ), đính kèm tóm tắt ngắn các phương pháp còn lại.
     """
     if not target_criteria_ids and not target_criteria_names:
@@ -496,6 +635,7 @@ def get_relevant_method_instructions(
     cache_key = (
         tuple(sorted(str(x) for x in (target_criteria_ids or []))),
         tuple(sorted(str(x) for x in (target_criteria_names or []))),
+        include_hplc_globals,
     )
     with _CACHE_LOCK:
         if cache_key in _RELEVANT_METHOD_CACHE:
@@ -546,6 +686,23 @@ def get_relevant_method_instructions(
         matched_method_ids.update(
             {"dinh_tinh", "dinh_tinh_nhom_1", "dinh_tinh_nhom_2"} & set(method_library.keys())
         )
+
+    if include_hplc_globals is not None:
+        need_hplc = bool(include_hplc_globals)
+    else:
+        raw_inputs_lower = " ".join(
+            [str(x or "").lower() for x in (target_criteria_ids or [])]
+            + [str(x or "").lower() for x in (target_criteria_names or [])]
+        )
+        need_hplc = (
+            bool(matched_method_ids & {"dinh_luong_hplc", "sac_ky_lop_mong", "dien_di_mao_quan"})
+            or bool(matched_ids & _HPLC_CRITERIA_IDS)
+            or any(str(c_id).startswith("dinh_tinh") for c_id in matched_ids)
+            or any(tok in raw_inputs_lower for tok in _HPLC_NAME_HINTS)
+        )
+
+    if not need_hplc:
+        global_ids = global_ids - _HPLC_LEVEL3_TAGS
 
     dynamic_methods_desc = [
         _format_method_block(m_id, m_info)

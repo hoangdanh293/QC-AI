@@ -1,11 +1,15 @@
 import streamlit as st
 import base64
+from datetime import datetime
+import difflib
+import hashlib
 import html
 import json
 import os
 import time
 import traceback
 import uuid
+import fitz
 import pandas as pd
 import unicodedata
 import re
@@ -13,6 +17,10 @@ import concurrent.futures
 
 from core.custom_components import _drag_drop_reorder
 from core.doc_processor import (
+    CriteriaMatcher,
+    check_sop_qc,
+    extract_reagents_and_standards,
+    reconcile_multi_source_limits,
     tcnl_scan_criteria_and_limits,
     tcnl_ai_semantic_reconciliation,
     clean_bilingual_slashes_to_vietnamese,
@@ -22,7 +30,9 @@ from core.doc_processor import (
     safe_json_loads,
     invalidate_instruction_cache,
 )
-from core.processing.file_ingestion import render_pdf_pages_to_images
+from core.processing.file_ingestion import analyze_pdf_pages
+from core.processing.schemas import TCNL_SCAN_SCHEMA
+from core.processing.tcnl_scanner import _validate_scanned_criteria
 from core.processing.tcnl_ui_logic import (
     _extract_relevant_snippets,
     _find_matched_sop,
@@ -33,6 +43,7 @@ from core.processing.tcnl_ui_logic import (
     _normalize_name,
     extract_raw_docs_pages,
     load_sop_lib,
+    save_sop_lib,
 )
 from core.ai_runtime_status import get_runtime_snapshot
 from core.ui_theme import (
@@ -42,7 +53,7 @@ from core.ui_theme import (
     render_routing_session_badge,
     render_stepper_html,
 )
-from core.model_routing import load_routing_config, resolve_task_execution
+from core.model_routing import compute_complexity_score, load_routing_config, resolve_task_execution
 from core.token_tracker import get_session_token_total
 from core.word_exporter import node_4_generate_word
 from core.key_manager import get_active_keys, get_active_providers
@@ -65,6 +76,7 @@ def _ensure_ho_so_state() -> None:
         "final_io": None,
         "file_name": "KQ.docx",
         "ho_so_phase": 0,
+        "ho_so_pdf_mode": "auto_layout",
         "ho_so_chot_done": False,
         "ho_so_sop_done": False,
         "ho_so_exception_filter": "Tất cả",
@@ -72,10 +84,213 @@ def _ensure_ho_so_state() -> None:
         "ho_so_exception_cursor": 0,
         "ho_so_confirm_reset": False,
         "ho_so_raw_docs_images": {},
+        "ho_so_revision_audit": [],
+        "ho_so_deleted_keywords": [],
+        "ho_so_complexity_info": None,
+        "ho_so_monograph_slice": None,
+        "ho_so_initial_methods": {},
+        "ho_so_qc_results": {},
+        "ho_so_dual_insp_quote": "",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+def _render_ho_so_complexity_badge_html(info: dict | None) -> str:
+    if not isinstance(info, dict):
+        return ""
+    score = int(info.get("score", 0) or 0)
+    tier_rec = str(info.get("tier_recommendation", "standard") or "standard")
+    reasons = [str(r) for r in (info.get("reasons") or []) if r]
+    reason_str = ", ".join(reasons) if reasons else "Độ phức tạp thấp"
+    if tier_rec == "fast" and score <= 2:
+        bg, fg, bdr, lbl = "#ecfdf5", "#047857", "#a7f3d0", "Smart Routing: Tầng Nhanh"
+    else:
+        bg, fg, bdr, lbl = "#eff6ff", "#1d4ed8", "#bfdbfe", "Smart Routing: Giữ Tầng Chuẩn"
+    esc_lbl = html.escape(lbl, quote=True)
+    esc_reasons = html.escape(reason_str, quote=True)
+    return (
+        f"<div style='margin-top:6px;padding:6px 10px;border-radius:8px;background:{bg};"
+        f"border:1px solid {bdr};color:{fg};font-size:12px;'>"
+        f"<b>🧭 Complexity Scorer ({score} điểm · {esc_lbl}):</b> {esc_reasons}</div>"
+    )
+
+
+def _render_ho_so_revision_audit_notice(audit_list: list[dict] | None) -> None:
+    if not audit_list:
+        return
+    del_items = [a for a in audit_list if isinstance(a, dict) and a.get("directive") == "delete"]
+    if not del_items:
+        return
+    total_lines = sum(int(a.get("line_count", 0) or 0) for a in del_items)
+    st.info(
+        f"🛡️ **Bộ lọc Tu chính USP-NF:** Đã tự động loại bỏ **{len(del_items)} khối `Delete the following:`** "
+        f"(**{total_lines} dòng**) trước khi AI phân tích."
+    )
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def _render_ho_so_pdf_page_png(
+    pdf_sha256: str,
+    page_num: int,
+    quote_norm: str,
+    _pdf_bytes: bytes,
+    keywords_tuple: tuple[str, ...] = (),
+) -> bytes:
+    """Lazy per-page PDF renderer with PyMuPDF bbox highlight (cached by sha256 + page_num + quote_norm)."""
+    doc = fitz.open(stream=_pdf_bytes, filetype="pdf")
+    try:
+        if len(doc) == 0:
+            return b""
+        p_idx = max(0, min(len(doc) - 1, int(page_num) - 1))
+        page = doc[p_idx]
+
+        rects = []
+        q_clean = re.sub(r"\s+", " ", str(quote_norm or "")).strip()
+        if len(q_clean) >= 4:
+            rects = page.search_for(q_clean)
+            if not rects:
+                words = q_clean.split()
+                for n in (5, 4):
+                    if len(words) >= n:
+                        for i in range(0, len(words) - n + 1):
+                            ngram = " ".join(words[i : i + n])
+                            if len(ngram) >= 8:
+                                found = page.search_for(ngram)
+                                if found:
+                                    rects.extend(found[:4])
+                                    break
+                    if rects:
+                        break
+
+        if not rects and keywords_tuple:
+            for kw in keywords_tuple[:4]:
+                kw_s = str(kw or "").strip()
+                if len(kw_s) >= 4:
+                    found = page.search_for(kw_s)
+                    if found:
+                        rects.extend(found[:3])
+                        if len(rects) >= 6:
+                            break
+
+        if rects:
+            shape = page.new_shape()
+            for r in rects[:12]:
+                shape.draw_rect(r)
+            shape.finish(
+                color=(0.86, 0.15, 0.15),
+                fill=(1.0, 0.92, 0.23),
+                fill_opacity=0.35,
+                width=1.5,
+            )
+            shape.commit()
+
+        pix = page.get_pixmap(dpi=150)
+        return pix.tobytes("png")
+    finally:
+        doc.close()
+
+
+def _jump_to_ho_so_provenance(crit_name: str, src_name: str, page_num: int, quote: str) -> None:
+    st.session_state["ho_so_dual_inspector_selector"] = crit_name
+    st.session_state["ho_so_inspector_view_mode"] = "🖼️ Ảnh trang gốc (PDF/Scan)"
+    st.session_state["ho_so_dual_insp_quote"] = str(quote or "")
+    target_p = max(1, int(page_num or 1))
+    if src_name in ("Dược điển", "Tiêu chuẩn nguyên liệu"):
+        st.session_state["ho_so_insp_src_left"] = src_name
+        st.session_state[f"ho_so_insp_page_left_{src_name}"] = target_p
+    else:
+        st.session_state["ho_so_insp_src_right"] = src_name
+        st.session_state[f"ho_so_insp_page_right_{src_name}"] = target_p
+
+
+def _build_ho_so_provenance_lookup(source_results: dict, raw_docs_text: dict) -> dict[str, dict[str, dict]]:
+    lookup: dict[str, dict[str, dict]] = {}
+    for src_lbl, items in (source_results or {}).items():
+        src_map: dict[str, dict] = {}
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            cname = str(it.get("ten_chi_tieu", "") or "").strip()
+            if not cname:
+                continue
+            prov = {
+                "file": str(it.get("source_file") or ""),
+                "page": int(it.get("source_page") or 0) if str(it.get("source_page") or "").isdigit() else 0,
+                "section": str(it.get("source_section") or ""),
+                "quote": str(it.get("source_quote") or ""),
+            }
+            if prov["page"] <= 0 and raw_docs_text.get(src_lbl):
+                norm_c = _normalize_name(cname)
+                toks = [w for w in norm_c.split() if len(w) >= 3]
+                for p_info in raw_docs_text.get(src_lbl, []):
+                    ptxt = _normalize_name(p_info.get("text", ""))
+                    if toks and any(t in ptxt for t in toks):
+                        prov["page"] = int(p_info.get("page", 1) or 1)
+                        prov["file"] = prov["file"] or str(p_info.get("file", ""))
+                        break
+            src_map[_normalize_name(cname)] = prov
+        lookup[src_lbl] = src_map
+    return lookup
+
+
+def _resolve_ho_so_row_provenance(row, src_name: str, raw_docs_text: dict) -> dict | None:
+    prov_all = row.get("_provenance")
+    if isinstance(prov_all, dict) and isinstance(prov_all.get(src_name), dict):
+        p = dict(prov_all[src_name])
+        if p.get("page", 0) > 0 or p.get("quote"):
+            return p
+    cname = str(row.get("Tên Chỉ Tiêu") or "").strip()
+    src_val = str(row.get(src_name, "") or "").strip()
+    if not src_val or src_val == "Nhập thủ công":
+        return None
+    pages = raw_docs_text.get(src_name) or []
+    if not pages:
+        return None
+    toks = [w for w in _normalize_name(cname).split() if len(w) >= 3]
+    for p_info in pages:
+        ptxt = _normalize_name(p_info.get("text", ""))
+        if toks and any(t in ptxt for t in toks):
+            return {
+                "file": str(p_info.get("file", "")),
+                "page": int(p_info.get("page", 1) or 1),
+                "section": "",
+                "quote": cname,
+            }
+    return {"file": str(pages[0].get("file", "")), "page": int(pages[0].get("page", 1) or 1), "section": "", "quote": cname}
+
+
+def _extract_ho_so_deleted_keywords(audit_list: list[dict], monograph_slice) -> list[str]:
+    clean_low = str(getattr(monograph_slice, "clean_text", "") or "").lower()
+    candidates = [
+        "perchloric acid", "titrimetry", "titration", "titrimetric", "chuẩn độ",
+        "acid perchloric", "541", "methyl violet", "crystal violet",
+    ]
+    out: list[str] = []
+    for act in audit_list or []:
+        if not isinstance(act, dict) or act.get("directive") != "delete":
+            continue
+        prev = str(act.get("removed_preview", "") or "").lower()
+        for kw in candidates:
+            if kw in prev and kw not in clean_low and kw not in out:
+                out.append(kw)
+    return out
+
+
+def _build_ho_so_auto_keywords(criterion_name: str, criteria_master: dict) -> list[str]:
+    kws: list[str] = []
+    norm = _normalize_name(criterion_name)
+    if norm:
+        kws.append(norm)
+    for part in str(criterion_name or "").split("/"):
+        np = _normalize_name(part)
+        if np and np not in kws:
+            kws.append(np)
+    mid = CriteriaMatcher(criteria_master).match_id(criterion_name)
+    if mid and mid not in kws:
+        kws.append(mid.replace("_", " "))
+    return kws[:8]
 
 
 @st.fragment(run_every="2s")
@@ -83,6 +298,9 @@ def _render_ho_so_ai_monitor() -> None:
     """Realtime AI execution monitor for HSNL workflow."""
     snap = get_runtime_snapshot()
     st.markdown(render_realtime_ai_monitor_html(snap, compact=False), unsafe_allow_html=True)
+    comp_html = _render_ho_so_complexity_badge_html(st.session_state.get("ho_so_complexity_info"))
+    if comp_html:
+        st.markdown(comp_html, unsafe_allow_html=True)
     recent_calls = snap.get("recent_session_calls") or []
     with st.expander(f"📋 Nhật ký AI phiên ({min(len(recent_calls), 10)}/10)", expanded=False):
         if not recent_calls:
@@ -109,7 +327,7 @@ def _render_ho_so_ai_monitor() -> None:
 
 
 def _extract_raw_docs_images(source_buckets: dict) -> dict[str, list[dict]]:
-    """Render PDF pages and encode uploaded image files for Dual PDF Image Inspector."""
+    """Store lightweight PDF bytes/page counts and image files for lazy Dual PDF Image Inspector (no 6-page cap)."""
     images_by_source: dict[str, list[dict]] = {}
     ext_mime = {
         ".png": "image/png",
@@ -132,15 +350,25 @@ def _extract_raw_docs_images(source_buckets: dict) -> dict[str, list[dict]]:
                 if not content_bytes:
                     continue
                 if low.endswith(".pdf"):
-                    src_imgs.extend(
-                        render_pdf_pages_to_images(
-                            content_bytes, max_pages=6, dpi=150, file_name=fname
-                        )
-                    )
+                    sha = hashlib.sha256(content_bytes).hexdigest()
+                    doc = fitz.open(stream=content_bytes, filetype="pdf")
+                    try:
+                        p_cnt = len(doc)
+                    finally:
+                        doc.close()
+                    if p_cnt > 0:
+                        src_imgs.append({
+                            "kind": "pdf",
+                            "file_name": fname,
+                            "sha256": sha,
+                            "page_count": p_cnt,
+                            "bytes": content_bytes,
+                        })
                 else:
                     for ext, mime in ext_mime.items():
                         if low.endswith(ext):
                             src_imgs.append({
+                                "kind": "image",
                                 "file_name": fname,
                                 "page": 1,
                                 "mime_type": mime,
@@ -484,6 +712,7 @@ def render_ho_so_phase_1():
     if not st.session_state.ho_so_chot_done:
         st.markdown("<h3 style='color: #0071e3;'>📊 Bước 2a: Đối Chiếu, Đánh Giá & Chốt Giới Hạn</h3>", unsafe_allow_html=True)
         st.info("Hệ thống đã tự động đối chiếu ngữ nghĩa giữa các nguồn tài liệu. Bạn có thể sử dụng thanh công cụ chọn nhanh bên dưới hoặc xem đối chiếu trực tiếp văn bản gốc để đưa ra quyết định.")
+        _render_ho_so_revision_audit_notice(st.session_state.get("ho_so_revision_audit"))
         
         # ── 1. THỐNG KÊ MA TRẬN ĐÁNH GIÁ (Decision Summary Cards) ──
         if "Đánh giá & Khuyến nghị" in scan_df.columns:
@@ -585,10 +814,12 @@ QUY TẮC:
 3. Nếu phát hiện chỉ tiêu BỊ BỎ SÓT: trích xuất {{"ten_chi_tieu": "...", "gioi_han": "..."}} ({'Song ngữ Việt / Anh' if bilingual else 'Tiếng Việt chuẩn Dược điển'}).
 4. Nếu KHÔNG bỏ sót, trả về: []
 
-KẾT QUẢ: Trả về JSON Array:
-[
-  {{"ten_chi_tieu": "Tên chỉ tiêu bị sót", "gioi_han": "Giới hạn tương ứng"}}
-]
+KẾT QUẢ: Trả về JSON object:
+{{
+  "items": [
+    {{"ten_chi_tieu": "Tên chỉ tiêu bị sót", "gioi_han": "Giới hạn tương ứng"}}
+  ]
+}}
 """
                             aud_res_text = call_ai_engine(
                                 audit_prompt,
@@ -596,6 +827,7 @@ KẾT QUẢ: Trả về JSON Array:
                                 p2, m2, g_keys, o_keys, is_json=True,
                                 temperature=exec_ext.get("temperature", 0.0),
                                 files=f_data,
+                                response_schema=TCNL_SCAN_SCHEMA,
                                 thinking_level=exec_ext.get("thinking_level"),
                                 max_output_tokens=exec_ext.get("max_output_tokens"),
                                 task_tier="extraction",
@@ -603,8 +835,14 @@ KẾT QUẢ: Trả về JSON Array:
                                 task_label="Quét bù chỉ tiêu HSNL",
                             )
                             if aud_res_text:
-                                aud_list = safe_json_loads(aud_res_text, expected_type="list") or []
-                                if isinstance(aud_list, list):
+                                aud_parsed = safe_json_loads(aud_res_text, expected_type="dict")
+                                aud_list = (
+                                    aud_parsed.get("items")
+                                    if isinstance(aud_parsed, dict) and isinstance(aud_parsed.get("items"), list)
+                                    else (aud_parsed if isinstance(aud_parsed, list) else [])
+                                )
+                                if isinstance(aud_list, list) and aud_list:
+                                    aud_list = _validate_scanned_criteria(aud_list)
                                     for item in aud_list:
                                         if isinstance(item, dict) and item.get("ten_chi_tieu"):
                                             item["_source"] = src_label
@@ -905,6 +1143,26 @@ KẾT QUẢ: Trả về JSON Array:
                     )
                     
                     # Nút bấm hành động nhanh đặt gọn gàng phía dưới ô nhập liệu
+                    raw_docs_text_card = st.session_state.get("ho_so_raw_docs_text", {})
+                    prov_chips = []
+                    _chip_icons = {"Dược điển": "📘", "Tiêu chuẩn nguyên liệu": "📄", "COA": "📙", "MOA": "📗"}
+                    for _src_k in active_sources:
+                        _pv = _resolve_ho_so_row_provenance(row, _src_k, raw_docs_text_card)
+                        if _pv and _pv.get("page", 0) > 0:
+                            prov_chips.append((_src_k, _chip_icons.get(_src_k, "📑"), _pv))
+                    if prov_chips:
+                        _p_cols = st.columns(len(prov_chips) + 1)
+                        for _p_i, (_sk, _sic, _pv) in enumerate(prov_chips):
+                            _sec_txt = f" ({_pv['section']})" if _pv.get("section") else ""
+                            with _p_cols[_p_i]:
+                                st.button(
+                                    f"{_sic} {_sk} · Tr. {_pv['page']}{_sec_txt}",
+                                    key=f"btn_ho_so_prov_{row_id}_{_sk}",
+                                    help="Nhảy thẳng đến trang PDF & highlight câu trích dẫn trong Bộ Soi",
+                                    on_click=_jump_to_ho_so_provenance,
+                                    args=(ten_ct, _sk, _pv["page"], _pv.get("quote", "")),
+                                )
+
                     action_cols = st.columns(len(active_sources) + 2)
                     for s_idx, src_name in enumerate(active_sources):
                         val_src = str(row.get(src_name, "") or "").strip()
@@ -1016,6 +1274,26 @@ KẾT QUẢ: Trả về JSON Array:
                 matched_rows = scan_df[scan_df["Tên Chỉ Tiêu"] == selected_inspect_name]
                 if not matched_rows.empty:
                     target_row = matched_rows.iloc[0]
+                    target_row_id = str(target_row.get("_row_id", ""))
+
+                    _hs_insp_chips = []
+                    _hs_chip_icons = {"Dược điển": "📘", "Tiêu chuẩn nguyên liệu": "📄", "COA": "📙", "MOA": "📗"}
+                    for _sk_i in inspector_sources:
+                        _pv_i = _resolve_ho_so_row_provenance(target_row, _sk_i, raw_docs_text)
+                        if _pv_i and _pv_i.get("page", 0) > 0:
+                            _hs_insp_chips.append((_sk_i, _hs_chip_icons.get(_sk_i, "📑"), _pv_i))
+                    if _hs_insp_chips:
+                        _hs_ic_cols = st.columns(len(_hs_insp_chips) + 1)
+                        for _ii, (_sk_i, _sic_i, _pv_i) in enumerate(_hs_insp_chips):
+                            _sec_i = f" ({_pv_i['section']})" if _pv_i.get("section") else ""
+                            with _hs_ic_cols[_ii]:
+                                st.button(
+                                    f"🎯 Nhảy tới {_sic_i} {_sk_i} · Tr. {_pv_i['page']}{_sec_i}",
+                                    key=f"ho_so_insp_jump_{target_row_id}_{_sk_i}",
+                                    width="stretch",
+                                    on_click=_jump_to_ho_so_provenance,
+                                    args=(selected_inspect_name, _sk_i, _pv_i["page"], _pv_i.get("quote", "")),
+                                )
                     
                     keywords_to_highlight = []
                     name_parts = selected_inspect_name.replace("/", " ").replace("-", " ").replace("(", " ").replace(")", " ").split()
@@ -1057,25 +1335,72 @@ KẾT QUẢ: Trả về JSON Array:
                             if insp_view_mode == "🖼️ Ảnh trang gốc (PDF/Scan)":
                                 src_imgs = raw_docs_images.get(src_name, [])
                                 if src_imgs:
-                                    if len(src_imgs) > 1:
-                                        page_labels = [
-                                            f"Trang {im.get('page', i + 1)} — {im.get('file_name', '')}"
-                                            for i, im in enumerate(src_imgs)
-                                        ]
-                                        sel_lbl = st.selectbox(
-                                            f"Chọn trang ({src_name}):",
-                                            options=page_labels,
-                                            key=f"ho_so_insp_img_{side_key}_{src_name}",
+                                    lazy_pages: list[dict] = []
+                                    for item in src_imgs:
+                                        if item.get("kind") == "pdf" and item.get("bytes"):
+                                            p_total = int(item.get("page_count", 1) or 1)
+                                            for p_n in range(1, p_total + 1):
+                                                lazy_pages.append({
+                                                    "kind": "pdf",
+                                                    "file_name": item.get("file_name", ""),
+                                                    "page": p_n,
+                                                    "page_count": p_total,
+                                                    "sha256": item.get("sha256", ""),
+                                                    "bytes": item.get("bytes"),
+                                                })
+                                        else:
+                                            lazy_pages.append(item)
+
+                                    if not lazy_pages:
+                                        st.info(f"ℹ️ Chưa có ảnh trang gốc cho {src_name}.")
+                                        return
+
+                                    page_nums = list(range(1, len(lazy_pages) + 1))
+                                    page_lbl_map = {
+                                        idx_p: f"Trang {lazy_pages[idx_p - 1].get('page', idx_p)} — {lazy_pages[idx_p - 1].get('file_name', '')}"
+                                        for idx_p in page_nums
+                                    }
+                                    page_state_key = f"ho_so_insp_page_{side_key}_{src_name}"
+                                    if page_state_key not in st.session_state or st.session_state[page_state_key] not in page_nums:
+                                        _prov_hit = _resolve_ho_so_row_provenance(target_row, src_name, raw_docs_text)
+                                        _init_p = int((_prov_hit or {}).get("page", 1) or 1)
+                                        st.session_state[page_state_key] = _init_p if _init_p in page_nums else 1
+
+                                    if len(lazy_pages) > 1:
+                                        sel_pos = st.selectbox(
+                                            f"Chọn trang ({src_name} · {len(lazy_pages)} trang):",
+                                            options=page_nums,
+                                            format_func=lambda n: page_lbl_map.get(n, f"Trang {n}"),
+                                            key=page_state_key,
                                         )
-                                        sel_idx = page_labels.index(sel_lbl)
                                     else:
-                                        sel_idx = 0
-                                    img_item = src_imgs[sel_idx]
+                                        sel_pos = 1
+
+                                    img_item = lazy_pages[sel_pos - 1]
                                     try:
-                                        img_bytes = base64.b64decode(img_item.get("data", ""))
+                                        if img_item.get("kind") == "pdf":
+                                            _prov_for_src = _resolve_ho_so_row_provenance(target_row, src_name, raw_docs_text)
+                                            _q_quote = (
+                                                st.session_state.get("ho_so_dual_insp_quote")
+                                                or (_prov_for_src or {}).get("quote")
+                                                or selected_inspect_name
+                                            )
+                                            _kw_tup = tuple(
+                                                k for k in ([selected_inspect_name] + list(keywords_to_highlight[:4]))
+                                                if k and len(str(k).strip()) >= 4
+                                            )
+                                            img_bytes = _render_ho_so_pdf_page_png(
+                                                img_item["sha256"],
+                                                int(img_item.get("page", 1) or 1),
+                                                str(_q_quote or ""),
+                                                img_item["bytes"],
+                                                _kw_tup,
+                                            )
+                                        else:
+                                            img_bytes = base64.b64decode(img_item.get("data", ""))
                                         st.image(
                                             img_bytes,
-                                            caption=f"{src_name} — Trang {img_item.get('page', 1)} ({img_item.get('file_name', '')})",
+                                            caption=f"{src_name} — Trang {img_item.get('page', 1)}/{len(lazy_pages)} ({img_item.get('file_name', '')})",
                                             width="stretch",
                                         )
                                     except Exception as img_err:
@@ -1204,7 +1529,14 @@ KẾT QUẢ: Trả về JSON Array:
                     if ten_ct in st.session_state.ho_so_selected_sops:
                         st.session_state.ho_so_selected_sops[row_id] = st.session_state.ho_so_selected_sops[ten_ct]
                     else:
-                        auto_matched = _find_matched_sop(ten_ct, sop_library)
+                        _lim_hint = str(row.get("Giới hạn chốt", "") or row.get("Dược điển", "") or row.get("Tiêu chuẩn nguyên liệu", "") or "")
+                        _std_hint = f"{st.session_state.get('ho_so_tieu_chuan', '')} {row.get('Dược điển', '')} {row.get('Tiêu chuẩn nguyên liệu', '')}"
+                        auto_matched = _find_matched_sop(
+                            ten_ct,
+                            sop_library,
+                            limit_text=_lim_hint,
+                            standard_hint=_std_hint,
+                        )
                         st.session_state.ho_so_selected_sops[row_id] = auto_matched if auto_matched else "(AI tự bóc tách phương pháp)"
                     
                 current_sel = st.session_state.ho_so_selected_sops[row_id]
@@ -1399,6 +1731,7 @@ KẾT QUẢ: Trả về JSON Array:
                             task_tier="extraction",
                             task_label="Bóc tách chỉ tiêu HSNL",
                             fallback_models=exec_ext.get("fallback_models"),
+                            scanned_coa_criteria=st.session_state.get("ho_so_scanned_coa_criteria"),
                         )
                     else:
                         # Fallback kiến trúc cũ nếu không có files đã encode sẵn
@@ -1626,9 +1959,176 @@ def render_ho_so_phase_2():
         all_hsnl_keys = list(hsnl_raw_data.keys())
         st.session_state.ho_so_hsnl_order = all_hsnl_keys
 
+    _bilingual_mode = st.session_state.get("ho_so_bilingual", True)
+
+    # ── Phase 4.8: Limit lookup, SOP snapshot, QC Check & Reagent Linker (0 token) ──
+    _limit_by_row_id = {}
+    _limit_by_norm = {}
+    _scan_df_step3 = st.session_state.get("ho_so_scan_df")
+    if isinstance(_scan_df_step3, pd.DataFrame) and not _scan_df_step3.empty:
+        for _, _srow in _scan_df_step3.iterrows():
+            _rid = str(_srow.get("_row_id", "") or "").strip()
+            _cname = str(_srow.get("Tên Chỉ Tiêu", "") or "").strip()
+            _clim = str(_srow.get("Giới hạn chốt", "") or "").strip()
+            if _rid and _clim:
+                _limit_by_row_id[_rid] = _clim
+            if _cname and _clim:
+                _limit_by_norm[_normalize_name(_cname)] = _clim
+    for _sel_item in (st.session_state.get("ho_so_selected_criteria") or []):
+        if isinstance(_sel_item, dict):
+            _rid = str(_sel_item.get("_row_id", "") or "").strip()
+            _cname = str(_sel_item.get("Tên Chỉ Tiêu", "") or "").strip()
+            _clim = str(_sel_item.get("Giới hạn chốt", "") or "").strip()
+            if _rid and _clim:
+                _limit_by_row_id[_rid] = _clim
+            if _cname and _clim:
+                _limit_by_norm[_normalize_name(_cname)] = _clim
+
+    _selected_sops_s3 = st.session_state.get("ho_so_selected_sops", {})
+    _key_to_rid_s3 = st.session_state.get("ho_so_key_to_row_id", {})
+    _init_methods_s3 = st.session_state.get("ho_so_initial_methods")
+    if not isinstance(_init_methods_s3, dict):
+        _init_methods_s3 = {}
+    _need_init_snap = len(_init_methods_s3) == 0
+
+    _live_sop_map = {}
+    _qc_results = {}
+    _deleted_kws_s3 = st.session_state.get("ho_so_deleted_keywords") or []
+
+    for _k_s3 in run_ai_criteria.keys():
+        _v_s3 = extracted_json.get(_k_s3, "")
+        if _k_s3 == "dinh_tinh" or _v_s3 in ["XOA_HANG", "XOA_DONG", "DT_XOA", ""]:
+            continue
+        _cname_s3 = master_data.get(_k_s3, {}).get("ten_hien_thi", _k_s3)
+        if _k_s3.startswith("chi_tieu_khac_"):
+            _nkey_s3 = _k_s3.replace("chi_tieu_khac_", "ten_chi_tieu_khac_")
+            _alt_s3 = extracted_json.get(_nkey_s3, "")
+            if _alt_s3 and _alt_s3 not in ["XOA_HANG", ""]:
+                _cname_s3 = _alt_s3
+        _state_k3 = f"edit_crit_{_k_s3}"
+        if _state_k3 not in st.session_state:
+            _rid_s3 = _key_to_rid_s3.get(_k_s3, "")
+            if _rid_s3 and _rid_s3 in _selected_sops_s3:
+                _sop_ch = _selected_sops_s3[_rid_s3]
+            else:
+                _sop_ch = _selected_sops_s3.get(_cname_s3, "(AI tự bóc tách phương pháp)")
+            if _sop_ch != "(AI tự bóc tách phương pháp)" and _sop_ch in sop_library:
+                _lib_s = sop_library[_sop_ch].get("noi_dung_sop", "")
+                if not _bilingual_mode:
+                    _lib_s = clean_bilingual_slashes_to_vietnamese(_lib_s)
+                st.session_state[_state_k3] = _lib_s
+            else:
+                st.session_state[_state_k3] = _v_s3
+        _cur_txt3 = str(st.session_state.get(_state_k3, "") or "")
+        _snap_k3 = f"crit::{_k_s3}"
+        if _need_init_snap or _snap_k3 not in _init_methods_s3:
+            _init_methods_s3[_snap_k3] = _cur_txt3
+        _live_sop_map[_cname_s3] = _cur_txt3
+        _rid_lim = _key_to_rid_s3.get(_k_s3, "")
+        _lim_s3 = _limit_by_row_id.get(_rid_lim) or _limit_by_norm.get(_normalize_name(_cname_s3), "")
+        _qc_results[_snap_k3] = check_sop_qc(
+            _cname_s3,
+            _lim_s3,
+            _cur_txt3,
+            bilingual=_bilingual_mode,
+            deleted_keywords=_deleted_kws_s3,
+        )
+
+    for _hk_s3 in all_hsnl_keys:
+        _hdata_s3 = hsnl_raw_data.get(_hk_s3, {})
+        if not isinstance(_hdata_s3, dict):
+            continue
+        _hchot_s3 = _hdata_s3.get("chot", "")
+        if _hchot_s3 in ["XOA_HANG", ""]:
+            continue
+        _hten_s3 = str(_hdata_s3.get("ten", _hk_s3) or _hk_s3)
+        _hlabel_s3 = master_data.get(_hk_s3, {}).get("ten_hien_thi", _hten_s3) if _hk_s3 in hsnl_criteria else _hten_s3
+        _hstate_k3 = f"edit_hsnl_pp_{_hk_s3}"
+        if _hstate_k3 not in st.session_state:
+            _hrid_s3 = _hdata_s3.get("_row_id") or _key_to_rid_s3.get(_hk_s3, "")
+            if _hrid_s3 and _hrid_s3 in _selected_sops_s3:
+                _hsop_ch = _selected_sops_s3[_hrid_s3]
+            else:
+                _hsop_ch = _selected_sops_s3.get(_hlabel_s3, "(AI tự bóc tách phương pháp)")
+            if _hsop_ch != "(AI tự bóc tách phương pháp)" and _hsop_ch in sop_library:
+                _hlib_s = sop_library[_hsop_ch].get("noi_dung_sop", _hchot_s3)
+                if not _bilingual_mode:
+                    _hlib_s = clean_bilingual_slashes_to_vietnamese(_hlib_s)
+                st.session_state[_hstate_k3] = _hlib_s
+            else:
+                st.session_state[_hstate_k3] = _hchot_s3
+        _hcur_txt3 = str(st.session_state.get(_hstate_k3, "") or "")
+        _hsnap_k3 = f"hsnl::{_hk_s3}"
+        if _need_init_snap or _hsnap_k3 not in _init_methods_s3:
+            _init_methods_s3[_hsnap_k3] = _hcur_txt3
+        _disp_hname3 = str(st.session_state.get(f"edit_hsnl_ct_{_hk_s3}", _hlabel_s3) or _hlabel_s3)
+        _live_sop_map[_disp_hname3] = _hcur_txt3
+        _hrid_lim = _hdata_s3.get("_row_id") or _key_to_rid_s3.get(_hk_s3, "")
+        _hlim_s3 = (
+            _limit_by_row_id.get(_hrid_lim)
+            or _limit_by_norm.get(_normalize_name(_disp_hname3), "")
+            or str(_hdata_s3.get("gioi_han", "") or _hdata_s3.get("yeu_cau", "") or "")
+        )
+        _qc_results[_hsnap_k3] = check_sop_qc(
+            _disp_hname3,
+            _hlim_s3,
+            _hcur_txt3,
+            bilingual=_bilingual_mode,
+            deleted_keywords=_deleted_kws_s3,
+        )
+
+    st.session_state["ho_so_initial_methods"] = _init_methods_s3
+    st.session_state["ho_so_qc_results"] = _qc_results
+
+    if _qc_results:
+        _cnt_pass = sum(1 for _q in _qc_results.values() if _q.get("status") == "pass")
+        _cnt_warn = sum(1 for _q in _qc_results.values() if _q.get("status") == "warn")
+        _cnt_fail = sum(1 for _q in _qc_results.values() if _q.get("status") == "fail")
+        st.markdown(
+            "<div style='padding:10px 14px;border-radius:10px;background:#f8fafc;"
+            "border:1px solid #cbd5e1;margin-bottom:10px;font-size:13px;'>"
+            f"<b>🛡️ Kiểm định SOP QC (0 token):</b> "
+            f"<span style='color:#047857;font-weight:700;'>🟢 Đạt: {_cnt_pass}</span> · "
+            f"<span style='color:#b45309;font-weight:700;'>🟡 Cần xem: {_cnt_warn}</span> · "
+            f"<span style='color:#b91c1c;font-weight:700;'>🔴 Lệch giới hạn: {_cnt_fail}</span>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+    if _live_sop_map:
+        _reagent_res = extract_reagents_and_standards(_live_sop_map)
+        _rg_list = _reagent_res.get("reagents") or []
+        _std_list = _reagent_res.get("reference_standards") or []
+        _miss_list = _reagent_res.get("missing_reagents") or []
+        with st.expander(
+            f"🧪 Thuốc thử & Chất chuẩn đối chiếu (0 token) — {len(_rg_list)} thuốc thử, {len(_std_list)} chất chuẩn",
+            expanded=False,
+        ):
+            if _rg_list:
+                st.markdown("**🧪 Thuốc thử khớp trong Thư viện:**")
+                for _rg in _rg_list:
+                    _rg_name = str(_rg.get("name") or _rg.get("ten_tieng_viet") or _rg.get("ten_tieng_anh") or _rg.get("matched_term") or "")
+                    _rg_prep = str(_rg.get("cach_pha") or "").strip()
+                    _rg_crits = ", ".join(str(c) for c in (_rg.get("criteria") or [])[:4])
+                    _prep_snip = f" — *{_rg_prep[:180]}*" if _rg_prep else ""
+                    st.markdown(f"- **{_rg_name}** ({_rg_crits}){_prep_snip}")
+            else:
+                st.caption("Chưa phát hiện thuốc thử khớp trực tiếp trong thư viện cho các SOP hiện tại.")
+
+            if _std_list:
+                st.markdown("**🏅 Chất chuẩn đối chiếu (Reference Standards):**")
+                for _rs in _std_list:
+                    _rs_name = str(_rs.get("name") or _rs.get("type") or "")
+                    _rs_crits = ", ".join(str(c) for c in (_rs.get("criteria") or [])[:4])
+                    st.markdown(f"- **{_rs_name}** ({_rs_crits})")
+
+            if _miss_list:
+                st.warning(
+                    "⚠️ Thuốc thử/dung dịch có đề cập nhưng chưa có trong Thư viện Thuốc thử: "
+                    + ", ".join(str(m.get("name") if isinstance(m, dict) else m) for m in _miss_list[:10])
+                )
 
     # Hiển thị tiêu đề và nút dịch song ngữ toàn bộ
-    _bilingual_mode = st.session_state.get("ho_so_bilingual", True)
     _btn_label = "🤖 Dịch song ngữ toàn bộ" if _bilingual_mode else "🤖 Dịch sang Tiếng Việt"
     _btn_help = (
         "Dịch tự động tất cả các tên chỉ tiêu và nội dung phương pháp chưa có song ngữ sang Việt - Anh"
@@ -1791,11 +2291,28 @@ def render_ho_so_phase_2():
 
             with item_container:
                 esc_label = html.escape(str(label), quote=True)
+                _qc_k_item = _qc_results.get(f"crit::{k}")
+                _qc_badge_html = ""
+                if _qc_k_item:
+                    _qst = _qc_k_item.get("status", "pass")
+                    _qbg, _qfg = (("#ecfdf5", "#047857") if _qst == "pass" else ("#fffbeb", "#b45309") if _qst == "warn" else ("#fef2f2", "#b91c1c"))
+                    _qc_badge_html = f" <span style='padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;background:{_qbg};color:{_qfg};'>{html.escape(str(_qc_k_item.get('badge', '')), quote=True)}</span>"
+                _orig_k_txt = str(_init_methods_s3.get(f"crit::{k}", "") or "").strip()
+                _cur_k_txt = str(st.session_state.get(f"edit_crit_{k}", "") or "").strip()
+                _edit_badge_html = ""
+                if _orig_k_txt and _cur_k_txt and difflib.SequenceMatcher(None, _orig_k_txt, _cur_k_txt).ratio() < 0.95:
+                    _edit_badge_html = " <span style='padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;background:#ede9fe;color:#5b21b6;'>✏️ Đã chỉnh sửa</span>"
                 if not is_sub_dinh_tinh:
                     display_idx += 1
-                    st.markdown(f"<div style='margin-top: 25px; margin-bottom: 10px; font-weight: 600; font-size: 16px; color: {header_color};'>🔹 {display_idx}. {esc_label}{note_suffix}</div>", unsafe_allow_html=True)
+                    st.markdown(f"<div style='margin-top: 25px; margin-bottom: 10px; font-weight: 600; font-size: 16px; color: {header_color};'>🔹 {display_idx}. {esc_label}{note_suffix}{_qc_badge_html}{_edit_badge_html}</div>", unsafe_allow_html=True)
                 else:
-                    st.markdown(f"<div style='margin-top: 5px; margin-bottom: 10px; font-weight: 600; font-size: 15px; color: #2c3e50;'>🔸 {esc_label}{note_suffix}</div>", unsafe_allow_html=True)
+                    st.markdown(f"<div style='margin-top: 5px; margin-bottom: 10px; font-weight: 600; font-size: 15px; color: #2c3e50;'>🔸 {esc_label}{note_suffix}{_qc_badge_html}{_edit_badge_html}</div>", unsafe_allow_html=True)
+                if _qc_k_item and _qc_k_item.get("issues"):
+                    _iss_txt = " · ".join(str(x) for x in _qc_k_item["issues"])
+                    if _qc_k_item.get("status") == "fail":
+                        st.error(f"🔴 QC SOP: {_iss_txt}")
+                    else:
+                        st.warning(f"🟡 QC SOP: {_iss_txt}")
 
                 if k == "dinh_tinh":
                     # Đặt thành rỗng để giữ dòng Định tính trong Word
@@ -1944,7 +2461,24 @@ def render_ho_so_phase_2():
             h_header_color = "#ff3b30" if is_from_phu_luc_h else "#6c3483"
             
             esc_h_label = html.escape(str(h_label), quote=True)
-            st.markdown(f"<div style='margin-top: 25px; margin-bottom: 10px; font-weight: 600; font-size: 16px; color: {h_header_color};'>➡️ hsnl_{h_slot}: {esc_h_label}</div>", unsafe_allow_html=True)
+            _qc_h_item = _qc_results.get(f"hsnl::{hk}")
+            _hqc_badge_html = ""
+            if _qc_h_item:
+                _hqst = _qc_h_item.get("status", "pass")
+                _hqbg, _hqfg = (("#ecfdf5", "#047857") if _hqst == "pass" else ("#fffbeb", "#b45309") if _hqst == "warn" else ("#fef2f2", "#b91c1c"))
+                _hqc_badge_html = f" <span style='padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;background:{_hqbg};color:{_hqfg};'>{html.escape(str(_qc_h_item.get('badge', '')), quote=True)}</span>"
+            _horig_txt = str(_init_methods_s3.get(f"hsnl::{hk}", "") or "").strip()
+            _hcur_txt = str(st.session_state.get(f"edit_hsnl_pp_{hk}", "") or "").strip()
+            _hedit_badge_html = ""
+            if _horig_txt and _hcur_txt and difflib.SequenceMatcher(None, _horig_txt, _hcur_txt).ratio() < 0.95:
+                _hedit_badge_html = " <span style='padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;background:#ede9fe;color:#5b21b6;'>✏️ Đã chỉnh sửa</span>"
+            st.markdown(f"<div style='margin-top: 25px; margin-bottom: 10px; font-weight: 600; font-size: 16px; color: {h_header_color};'>➡️ hsnl_{h_slot}: {esc_h_label}{_hqc_badge_html}{_hedit_badge_html}</div>", unsafe_allow_html=True)
+            if _qc_h_item and _qc_h_item.get("issues"):
+                _hiss_txt = " · ".join(str(x) for x in _qc_h_item["issues"])
+                if _qc_h_item.get("status") == "fail":
+                    st.error(f"🔴 QC SOP: {_hiss_txt}")
+                else:
+                    st.warning(f"🟡 QC SOP: {_hiss_txt}")
             
             # 4 trường nhập liệu
             col_hsnl_1, col_hsnl_2 = st.columns(2)
@@ -2035,6 +2569,170 @@ def render_ho_so_phase_2():
                     on_change=on_sop_change_hsnl,
                     args=(hk,)
                 )
+
+    # ── Phase 4.8: Feedback Loop — Lưu cải tiến trực tiếp từ Bước 3 ──────────
+    _fb_candidates = []
+    for _fk in run_ai_criteria.keys():
+        _fv = extracted_json.get(_fk, "")
+        if _fk == "dinh_tinh" or _fv in ["XOA_HANG", "XOA_DONG", "DT_XOA", ""]:
+            continue
+        _fname = master_data.get(_fk, {}).get("ten_hien_thi", _fk)
+        if _fk.startswith("chi_tieu_khac_"):
+            _fnk = _fk.replace("chi_tieu_khac_", "ten_chi_tieu_khac_")
+            _falt = extracted_json.get(_fnk, "")
+            if _falt and _falt not in ["XOA_HANG", ""]:
+                _fname = _falt
+        _fcur = str(st.session_state.get(f"edit_crit_{_fk}", "") or "").strip()
+        _forig = str(_init_methods_s3.get(f"crit::{_fk}", "") or "").strip()
+        _fedited = bool(_forig and _fcur and difflib.SequenceMatcher(None, _forig, _fcur).ratio() < 0.95)
+        if _fcur:
+            _fb_candidates.append({
+                "id": f"crit::{_fk}",
+                "name": _fname,
+                "text": _fcur,
+                "edited": _fedited,
+            })
+    for _fhk in all_hsnl_keys:
+        _fhdata = hsnl_raw_data.get(_fhk, {})
+        if not isinstance(_fhdata, dict) or _fhdata.get("chot", "") in ["XOA_HANG", ""]:
+            continue
+        _fhname = str(st.session_state.get(f"edit_hsnl_ct_{_fhk}", _fhdata.get("ten", _fhk)) or _fhk).strip()
+        _fhcur = str(st.session_state.get(f"edit_hsnl_pp_{_fhk}", "") or "").strip()
+        _fhorig = str(_init_methods_s3.get(f"hsnl::{_fhk}", "") or "").strip()
+        _fhedited = bool(_fhorig and _fhcur and difflib.SequenceMatcher(None, _fhorig, _fhcur).ratio() < 0.95)
+        if _fhcur:
+            _fb_candidates.append({
+                "id": f"hsnl::{_fhk}",
+                "name": _fhname,
+                "text": _fhcur,
+                "edited": _fhedited,
+            })
+
+    if _fb_candidates:
+        _edited_cnt = sum(1 for _fc in _fb_candidates if _fc["edited"])
+        with st.expander(
+            f"💾 Lưu cải tiến vào Thư viện ({_edited_cnt} chỉ tiêu đã chỉnh sửa)",
+            expanded=False,
+        ):
+            _fb_map = {_fc["id"]: _fc for _fc in _fb_candidates}
+            _fb_ids = [_fc["id"] for _fc in sorted(_fb_candidates, key=lambda x: (not x["edited"], x["name"]))]
+            _sel_fb_id = st.selectbox(
+                "Chọn chỉ tiêu cần lưu vào Thư viện (văn bản sạch trước khi xuất Word):",
+                options=_fb_ids,
+                format_func=lambda fid: (
+                    f"{'✏️ [Đã sửa] ' if _fb_map[fid]['edited'] else ''}{_fb_map[fid]['name']}"
+                ),
+                key="ho_so_fb_crit_select",
+            )
+            _sel_fb_item = _fb_map[_sel_fb_id]
+            _fb_target = st.radio(
+                "Đích lưu trữ:",
+                options=[
+                    "📚 Lưu vào SOP Mẫu (sop_reference_library.json)",
+                    "✨ Lưu vào Ví dụ Phong cách (style_examples_library.json)",
+                ],
+                horizontal=True,
+                key="ho_so_fb_target_radio",
+            )
+            _fb_title = st.text_input(
+                "Tên hiển thị trong thư viện:",
+                value=_sel_fb_item["name"],
+                key=f"ho_so_fb_title_{_sel_fb_id}",
+            )
+            _fb_queue_rule = st.checkbox(
+                "💡 Đồng thời đề xuất từ khóa/quy tắc mới vào tab Quản lý Chỉ tiêu (chờ duyệt)",
+                value=_sel_fb_item["edited"],
+                key="ho_so_fb_queue_rule_chk",
+            )
+            _fb_rule_note = ""
+            if _fb_queue_rule:
+                _fb_rule_note = st.text_input(
+                    "Ghi chú quy tắc đề xuất (tùy chọn):",
+                    placeholder="VD: Chuẩn hóa cụm từ / bổ sung từ khóa nhận diện chỉ tiêu...",
+                    key="ho_so_fb_rule_note_input",
+                )
+            st.caption(f"Độ dài bản sạch sẽ lưu: {len(_sel_fb_item['text'])} ký tự (giới hạn 2.500 ký tự cho Ví dụ Phong cách).")
+            if st.button("💾 Lưu cải tiến vào Thư viện", key="btn_ho_so_save_feedback", type="secondary", width="stretch"):
+                _clean_fb_text = _sel_fb_item["text"]
+                _fb_name_final = str(_fb_title or _sel_fb_item["name"]).strip()
+                _master_fb = _core_load_master()
+                _auto_kws = _build_ho_so_auto_keywords(_fb_name_final, _master_fb)
+                _matcher_fb = CriteriaMatcher(_master_fb)
+                _matched_cid = _matcher_fb.match_id(_fb_name_final)
+
+                if "sop_reference_library.json" in _fb_target:
+                    _cur_sop_lib = load_sop_lib()
+                    _slug = re.sub(r"[^a-z0-9]+", "_", _normalize_name(_fb_name_final)).strip("_") or "sop_feedback"
+                    _sop_id_new = _slug
+                    if _sop_id_new in _cur_sop_lib:
+                        _sop_id_new = f"{_slug}_{datetime.now().strftime('%m%d%H%M')}"
+                    _cur_sop_lib[_sop_id_new] = {
+                        "ten_hien_thi": _fb_name_final,
+                        "tu_khoa_khoi_tao": _auto_kws,
+                        "noi_dung_sop": _clean_fb_text,
+                    }
+                    save_sop_lib(_cur_sop_lib)
+                    invalidate_instruction_cache()
+                    st.success(f"✅ Đã lưu SOP mới '{_fb_name_final}' ({_sop_id_new}) với từ khóa: {', '.join(_auto_kws)}.")
+                else:
+                    _style_path = resolve_repo_path("style_examples_library.json")
+                    _cur_style_lib, _s_meta = safe_read_json(
+                        _style_path,
+                        default_factory=lambda: {"_meta": {}},
+                        expected_type=dict,
+                        allow_overwrite_on_corrupt=False,
+                    )
+                    if not _s_meta["ok"]:
+                        st.error(f"❌ Không thể đọc style_examples_library.json: {_s_meta['error']}")
+                    else:
+                        _nl_name = str(
+                            st.session_state.get("ho_so_ten_nl")
+                            or (st.session_state.get("ho_so_admin_data") or {}).get("ten_thuong_mai")
+                            or "HSNL"
+                        ).strip()
+                        _slug_nl = re.sub(r"[^a-z0-9]+", "_", _normalize_name(_nl_name)).strip("_")[:30] or "hsnl"
+                        _entry_id = f"{_slug_nl}_{datetime.now().strftime('%m%d%H%M%S')}"
+                        _cur_style_lib[_entry_id] = {
+                            "ten_nguyen_lieu": _nl_name,
+                            "loai_tai_lieu": str(
+                                st.session_state.get("ho_so_tieu_chuan")
+                                or (st.session_state.get("ho_so_admin_data") or {}).get("tieu_chuan")
+                                or "HSNL"
+                            ),
+                            "mo_ta": "Cải tiến lưu trực tiếp từ Bước 3 HSNL",
+                            "la_mau_vang": True,
+                            "ngay_tao": datetime.now().strftime("%d/%m/%Y %H:%M"),
+                            "noi_dung_tom_tat": f"Hồ sơ {_nl_name} — 1 chỉ tiêu cải tiến",
+                            "vi_du_chi_tiet": [{
+                                "ma_chi_tieu": _matched_cid,
+                                "ten_chi_tieu": _fb_name_final,
+                                "noi_dung_mau": _clean_fb_text[:2500],
+                            }],
+                        }
+                        atomic_write_json(_style_path, _cur_style_lib, indent=4)
+                        invalidate_instruction_cache()
+                        st.success(f"✅ Đã lưu Ví dụ Phong cách cho '{_fb_name_final}' (mã: {_matched_cid or 'tự do'}).")
+
+                if _fb_queue_rule:
+                    _pending_rules = st.session_state.setdefault("pending_criteria_rule_suggestions", [])
+                    _sug_id = _matched_cid or re.sub(r"[^a-z0-9_]+", "_", _normalize_name(_fb_name_final)).strip("_")[:40]
+                    _nl_ctx = str(
+                        st.session_state.get("ho_so_ten_nl")
+                        or (st.session_state.get("ho_so_admin_data") or {}).get("ten_thuong_mai")
+                        or ""
+                    ).strip()
+                    _note_s = str(_fb_rule_note or "").strip()
+                    _pending_rules.append({
+                        "source": "HSNL Bước 3",
+                        "criterion_name": _fb_name_final,
+                        "suggested_id": _sug_id,
+                        "suggested_keywords": _auto_kws,
+                        "tu_dien_dich": f"Chuẩn hóa thuật ngữ từ HSNL ({_nl_ctx})" + (f" — {_note_s}" if _note_s else ""),
+                        "lenh_ai_trich_xuat": _note_s or f"Trích xuất đầy đủ phương pháp và giới hạn cho '{_fb_name_final}'.",
+                        "sample_excerpt": _clean_fb_text[:400],
+                        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    })
+                    st.info("💡 Đã đưa đề xuất từ khóa/quy tắc vào hàng chờ duyệt tại tab **Quản lý Chỉ tiêu**.")
 
     st.divider()
     c_p2_back, c_p2_next = st.columns([1, 2.2])
@@ -2660,10 +3358,12 @@ def render_ho_so_phase_3():
                             else:
                                 ten_ct = master_data.get(ct_id, {}).get("ten_hien_thi", ct_id) or ct_id
                             chot = str(ct_val or "").strip()
+                        _matcher_sample = CriteriaMatcher(master_data)
                         if chot and chot not in ["XOA_HANG", "XOA_DONG", "DT_XOA", ""] and len(chot) > 20:
                             vi_du_list.append({
                                 "ten_chi_tieu": ten_ct,
-                                "noi_dung_mau": chot[:1200]
+                                "ma_chi_tieu": _matcher_sample.match_id(ten_ct),
+                                "noi_dung_mau": chot[:2500]
                             })
 
                     hsnl_raw = st.session_state.get("ho_so_hsnl_raw_data", {})
@@ -2680,7 +3380,8 @@ def render_ho_so_phase_3():
                             ten_ct = str(st.session_state.get(f"edit_hsnl_ct_{hk}", h_item.get("ten", hk)) or hk).strip()
                             vi_du_list.append({
                                 "ten_chi_tieu": ten_ct,
-                                "noi_dung_mau": chot[:1200]
+                                "ma_chi_tieu": _matcher_sample.match_id(ten_ct),
+                                "noi_dung_mau": chot[:2500]
                             })
                     
                     # Tạo entry mới
@@ -2766,6 +3467,25 @@ def render_ho_so():
         c1_5, c2_5 = st.columns([1.5, 2])
         c1_5.markdown("🌐 **Dịch song ngữ:**")
         bilingual = c2_5.checkbox("Dịch song ngữ Việt - Anh", value=True, key="ho_so_bilingual_toggle_checkbox")
+
+        c1_6, c2_6 = st.columns([1.5, 2])
+        c1_6.markdown("🧭 **Chế độ đọc PDF:**")
+        c2_6.radio(
+            "Chế độ đọc PDF",
+            options=["auto_layout", "raw"],
+            format_func=lambda m: (
+                "🧭 Tự động nhận diện bố cục (Khuyên dùng)"
+                if m == "auto_layout"
+                else "📄 Văn bản thô (Bỏ qua cắt cột/tu chính)"
+            ),
+            horizontal=True,
+            key="ho_so_pdf_mode",
+            label_visibility="collapsed",
+        )
+        _comp_badge_html = _render_ho_so_complexity_badge_html(st.session_state.get("ho_so_complexity_info"))
+        if _comp_badge_html:
+            st.markdown(_comp_badge_html, unsafe_allow_html=True)
+        _render_ho_so_revision_audit_notice(st.session_state.get("ho_so_revision_audit"))
 
         # ─── THÔNG TIN HÀNH CHÍNH ────────────────────────────────────────────────
         st.markdown("<h4 style='margin-top: 25px; color: #1d1d1f !important; font-weight: 600;'>Hành chính & Lô sản xuất</h4>", unsafe_allow_html=True)
@@ -2863,6 +3583,8 @@ def render_ho_so():
                 if coa_files: source_buckets["COA"] = coa_files
                 if moa_files: source_buckets["MOA"] = moa_files
 
+                cur_pdf_mode = st.session_state.get("ho_so_pdf_mode", "auto_layout")
+
                 # Trích xuất văn bản thô & ảnh trang gốc theo nguồn để phục vụ Dual Document Inspector
                 raw_docs_text = extract_raw_docs_pages(source_buckets)
                 raw_docs_images = _extract_raw_docs_images(source_buckets)
@@ -2870,6 +3592,7 @@ def render_ho_so():
                 draw_node(ph_node, "running", "Node 1: AI đang quét từng rổ tài liệu...", f"Đang xử lý {len(source_buckets)} nguồn song song.")
 
                 source_results = {}
+                audit_info_map = {lbl: {} for lbl in source_buckets}
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(source_buckets)) as executor:
                     future_map = {}
                     for label, files in source_buckets.items():
@@ -2884,6 +3607,8 @@ def render_ho_so():
                             task_tier="extraction",
                             task_label="Quét thông tin HSNL",
                             fallback_models=exec_ext.get("fallback_models"),
+                            pdf_mode=cur_pdf_mode,
+                            audit_info_out=audit_info_map[label],
                         )
                         future_map[future] = label
                     
@@ -2894,6 +3619,66 @@ def render_ho_so():
                         except Exception as e:
                             source_results[label] = []
                             st.warning(f"⚠️ Lỗi quét nguồn '{label}': {str(e)}")
+
+                all_rev_audits = []
+                monograph_slice_obj = None
+                for _albl, _ainfo in audit_info_map.items():
+                    if not isinstance(_ainfo, dict):
+                        continue
+                    if _ainfo.get("monograph_slice") is not None and monograph_slice_obj is None:
+                        monograph_slice_obj = _ainfo.get("monograph_slice")
+                    for _r_act in (_ainfo.get("revisions") or []):
+                        all_rev_audits.append({
+                            "source": _albl,
+                            "directive": getattr(_r_act, "directive", ""),
+                            "section": getattr(_r_act, "section", ""),
+                            "line_count": int(getattr(_r_act, "line_count", 0) or 0),
+                            "removed_preview": str(getattr(_r_act, "removed_preview", "") or ""),
+                        })
+                all_deleted_kws = _extract_ho_so_deleted_keywords(all_rev_audits, monograph_slice_obj)
+
+                _has_usp_rev = any(a.get("directive") in ("delete", "add", "change_to_read") for a in all_rev_audits)
+                _total_crit_est = max((len(v or []) for v in source_results.values()), default=0)
+                _has_hplc_kw = any(
+                    any(kw in f"{it.get('ten_chi_tieu', '')} {it.get('gioi_han', '')}".lower() for kw in ("hplc", "sắc ký", "procedure 1", "procedure 2", "gradient"))
+                    for items in source_results.values()
+                    for it in (items or [])
+                    if isinstance(it, dict)
+                )
+                _has_scanned_ocr = any(
+                    isinstance(entry, dict) and entry.get("kind") == "image"
+                    for entries in raw_docs_images.values()
+                    for entry in (entries or [])
+                )
+                if not _has_scanned_ocr:
+                    for _lbl_s, _flist_s in source_buckets.items():
+                        for _f_s in _flist_s or []:
+                            _fn_s = str(getattr(_f_s, "name", "") or "")
+                            if _fn_s.lower().endswith(".pdf"):
+                                try:
+                                    if hasattr(_f_s, "seek"):
+                                        _f_s.seek(0)
+                                    _pb_s = _f_s.getvalue() if hasattr(_f_s, "getvalue") else _f_s.read()
+                                    if hasattr(_f_s, "seek"):
+                                        _f_s.seek(0)
+                                    if _pb_s and any(a.classification == "scanned_or_garbage_ocr" for a in analyze_pdf_pages(_pb_s, file_name=_fn_s)):
+                                        _has_scanned_ocr = True
+                                        break
+                                except Exception:
+                                    pass
+                        if _has_scanned_ocr:
+                            break
+                pre_complexity = compute_complexity_score(
+                    has_usp_revision=_has_usp_rev,
+                    has_hplc_or_multiproc=_has_hplc_kw or (len(source_buckets) >= 3),
+                    criteria_count=_total_crit_est,
+                    has_scanned_or_noisy_ocr=_has_scanned_ocr,
+                )
+                st.session_state["ho_so_revision_audit"] = all_rev_audits
+                st.session_state["ho_so_monograph_slice"] = monograph_slice_obj
+                st.session_state["ho_so_deleted_keywords"] = all_deleted_kws
+                st.session_state["ho_so_complexity_info"] = pre_complexity
+                st.session_state["ho_so_scanned_coa_criteria"] = source_results.get("COA", [])
 
                 draw_progress(ph_progress, 70, "Đang đối chiếu ngữ nghĩa & đánh giá ma trận quyết định...")
 
@@ -2918,52 +3703,87 @@ def render_ho_so():
                         task_tier="reasoning",
                         task_label="Đối chiếu pháp quy TCNL",
                         fallback_models=exec_rec.get("fallback_models"),
+                        complexity_score=pre_complexity,
                     )
                 except Exception as e:
                     ai_reconciled = []
                 
                 source_labels = list(source_buckets.keys())
+                _prov_lookup = _build_ho_so_provenance_lookup(source_results, raw_docs_text)
                 if ai_reconciled and isinstance(ai_reconciled, list) and len(ai_reconciled) > 0:
                     rows = []
                     for idx, item in enumerate(ai_reconciled, 1):
                         name = item.get("ten_chi_tieu", f"Chỉ tiêu {idx}")
                         src_vals = item.get("gia_tri_theo_nguon", {})
                         row = {"_row_id": str(uuid.uuid4()), "STT": idx, "Tên Chỉ Tiêu": name}
+                        row_prov = {}
                         for src in source_labels:
                             row[src] = src_vals.get(src, "")
+                            _p_hit = (_prov_lookup.get(src) or {}).get(_normalize_name(name))
+                            if _p_hit:
+                                row_prov[src] = _p_hit
                         
                         badge = item.get("danh_gia", "")
                         rec = item.get("khuyen_nghi", "")
                         chosen_val = item.get("gioi_han_chot", "")
                         st_code = item.get("status_code", "none")
+
+                        _src_for_det = {src: str(src_vals.get(src, "") or "").strip() for src in source_labels if str(src_vals.get(src, "") or "").strip()}
+                        if len(_src_for_det) >= 2:
+                            _det_cmp = reconcile_multi_source_limits(src_vals, criterion_name=name)
+                            if _det_cmp.confidence >= 0.7 or not badge or not chosen_val:
+                                badge = _det_cmp.danh_gia
+                                rec = _det_cmp.khuyen_nghi
+                                chosen_val = _det_cmp.gioi_han_chot
+                                st_code = _det_cmp.status_code
                         
                         row["Đánh giá & Khuyến nghị"] = badge
                         row["_recommendation"] = rec
                         row["_tightest_limit"] = chosen_val
                         row["_status_code"] = st_code
+                        row["_provenance"] = row_prov
                         row["✅ Chọn"] = True
                         row["Giới hạn chốt"] = chosen_val
                         rows.append(row)
                     scan_df = pd.DataFrame(rows)
                 else:
-                    # Fallback gộp hợp nhất
+                    # Fallback gộp hợp nhất + deterministic Limit Comparator
                     unified_names, source_map = _merge_criteria_union(source_results)
                     rows = []
                     for idx, name in enumerate(unified_names, 1):
-                        limit_val = (source_map.get(name, {}).get("Tiêu chuẩn nguyên liệu", "") or
-                                     source_map.get(name, {}).get("Dược điển", "") or
-                                     source_map.get(name, {}).get("COA", "") or
-                                     source_map.get(name, {}).get("MOA", ""))
+                        _src_for_det = {
+                            src: str(source_map.get(name, {}).get(src, "") or "")
+                            for src in source_labels
+                            if source_map.get(name, {}).get(src, "")
+                        }
+                        _row_prov = {}
+                        for src in source_labels:
+                            _p_hit = (_prov_lookup.get(src) or {}).get(_normalize_name(name))
+                            if _p_hit:
+                                _row_prov[src] = _p_hit
+                        _det_cmp = reconcile_multi_source_limits(_src_for_det, criterion_name=name)
+                        limit_val = _det_cmp.gioi_han_chot
+                        if not limit_val:
+                            limit_val = (
+                                source_map.get(name, {}).get("Tiêu chuẩn nguyên liệu", "")
+                                or source_map.get(name, {}).get("Dược điển", "")
+                                or source_map.get(name, {}).get("COA", "")
+                                or source_map.get(name, {}).get("MOA", "")
+                            )
+                        _det_badge = _det_cmp.danh_gia or "🟢 Tương đương"
+                        _det_code = _det_cmp.status_code or "equivalent"
+                        _det_rec = _det_cmp.khuyen_nghi or ""
                         row = {
                             "_row_id": str(uuid.uuid4()),
                             "STT": idx,
                             "Tên Chỉ Tiêu": name,
                             "✅ Chọn": True,
                             "Giới hạn chốt": limit_val,
-                            "Đánh giá & Khuyến nghị": "🟢 Tương đương",
-                            "_recommendation": "",
+                            "Đánh giá & Khuyến nghị": _det_badge,
+                            "_recommendation": _det_rec,
                             "_tightest_limit": limit_val,
-                            "_status_code": "equivalent"
+                            "_status_code": _det_code,
+                            "_provenance": _row_prov,
                         }
                         for src in source_labels:
                             row[src] = source_map.get(name, {}).get(src, "")
@@ -2999,10 +3819,16 @@ def render_ho_so():
                 
                 # Encode file theo từng nguồn và lưu vào session (dùng cho Bước 2 v2, tránh encode lại)
                 draw_progress(ph_progress, 85, "Đang chuẩn bị tài liệu cho bóc tách...")
+                def _prep_files_with_mode(_f_list):
+                    try:
+                        return prepare_file_for_ai(_f_list, pdf_mode=cur_pdf_mode)
+                    except TypeError:
+                        return prepare_file_for_ai(_f_list)
+
                 files_by_source = {}
                 with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(source_buckets))) as enc_exec:
                     enc_futures = {
-                        enc_exec.submit(prepare_file_for_ai, files): label
+                        enc_exec.submit(_prep_files_with_mode, files): label
                         for label, files in source_buckets.items()
                     }
                     for enc_future in concurrent.futures.as_completed(enc_futures):
@@ -3012,7 +3838,7 @@ def render_ho_so():
                         except Exception:
                             files_by_source[enc_label] = []
 
-                extra_files_data_enc = prepare_file_for_ai(extra_docs) if extra_docs else []
+                extra_files_data_enc = _prep_files_with_mode(extra_docs) if extra_docs else []
                 st.session_state.ho_so_files_by_source = files_by_source
                 st.session_state.ho_so_extra_files_data = extra_files_data_enc
 

@@ -2,9 +2,13 @@ import streamlit as st
 import json
 import os
 from core.custom_components import _drag_drop_reorder
-from core.doc_processor import invalidate_instruction_cache
+from core.doc_processor import invalidate_instruction_cache, safe_json_loads
 from core.key_manager import get_active_providers
 from core.model_routing import resolve_task_execution
+from core.processing.schemas import (
+    CRITERIA_EXAMPLES_SUGGEST_SCHEMA,
+    CRITERIA_RULES_SUGGEST_SCHEMA,
+)
 from core.storage import atomic_write_json, resolve_repo_path, safe_read_json
 
 
@@ -127,6 +131,7 @@ def callback_suggest_rules_edit(editing_id):
                 exec_fast["provider"],
                 exec_fast["model"],
                 is_json=True,
+                response_schema=CRITERIA_RULES_SUGGEST_SCHEMA,
                 fallback_models=exec_fast.get("fallback_models"),
                 task_tier="fast",
                 thinking_level=exec_fast.get("thinking_level"),
@@ -134,12 +139,14 @@ def callback_suggest_rules_edit(editing_id):
                 temperature=exec_fast.get("temperature", 0.0),
                 task_label="Gợi ý chỉ tiêu",
             )
-            import json
-            rules_json = json.loads(suggestion)
-            st.session_state[f"edit_training_val_{editing_id}"] = rules_json.get("Training", "")
-            st.session_state[f"edit_coa_val_{editing_id}"] = rules_json.get("COA", "")
-            st.session_state[f"edit_dd_val_{editing_id}"] = rules_json.get("Duoc_dien", "")
-            st.session_state[f"edit_moa_val_{editing_id}"] = rules_json.get("MOA", "")
+            rules_json = safe_json_loads(suggestion, expected_type="dict")
+            if isinstance(rules_json, dict):
+                st.session_state[f"edit_training_val_{editing_id}"] = rules_json.get("Training", "")
+                st.session_state[f"edit_coa_val_{editing_id}"] = rules_json.get("COA", "")
+                st.session_state[f"edit_dd_val_{editing_id}"] = rules_json.get("Duoc_dien", "")
+                st.session_state[f"edit_moa_val_{editing_id}"] = rules_json.get("MOA", "")
+            else:
+                st.session_state[f"edit_chi_tieu_error_{editing_id}"] = "AI trả về JSON quy tắc không hợp lệ."
         except Exception as e:
             st.session_state[f"edit_chi_tieu_error_{editing_id}"] = f"Lỗi gọi hoặc phân tích AI: {str(e)}"
     else:
@@ -208,6 +215,7 @@ def callback_suggest_rules_add():
                 exec_fast["provider"],
                 exec_fast["model"],
                 is_json=True,
+                response_schema=CRITERIA_RULES_SUGGEST_SCHEMA,
                 fallback_models=exec_fast.get("fallback_models"),
                 task_tier="fast",
                 thinking_level=exec_fast.get("thinking_level"),
@@ -215,12 +223,14 @@ def callback_suggest_rules_add():
                 temperature=exec_fast.get("temperature", 0.0),
                 task_label="Gợi ý chỉ tiêu",
             )
-            import json
-            rules_json = json.loads(suggestion)
-            st.session_state["add_training_val"] = rules_json.get("Training", "")
-            st.session_state["add_coa_val"] = rules_json.get("COA", "")
-            st.session_state["add_dd_val"] = rules_json.get("Duoc_dien", "")
-            st.session_state["add_moa_val"] = rules_json.get("MOA", "")
+            rules_json = safe_json_loads(suggestion, expected_type="dict")
+            if isinstance(rules_json, dict):
+                st.session_state["add_training_val"] = rules_json.get("Training", "")
+                st.session_state["add_coa_val"] = rules_json.get("COA", "")
+                st.session_state["add_dd_val"] = rules_json.get("Duoc_dien", "")
+                st.session_state["add_moa_val"] = rules_json.get("MOA", "")
+            else:
+                st.session_state["add_chi_tieu_error"] = "AI trả về JSON quy tắc không hợp lệ."
         except Exception as e:
             st.session_state["add_chi_tieu_error"] = f"Lỗi gọi hoặc phân tích AI: {str(e)}"
     else:
@@ -231,14 +241,15 @@ def callback_suggest_examples_edit(editing_id):
     if ten_val:
         try:
             from core.ai_handler import call_ai_engine
-            prompt = f"Đề xuất 3 cặp ví dụ Few-Shot (Văn bản gốc bằng tiếng Anh/Việt & Kết quả mong muốn dạng song ngữ Việt-Anh chốt) để dạy AI cách bóc tách chỉ tiêu/định nghĩa '{ten_val}' (mã '{editing_id}'). Trả về định dạng JSON array chứa các đối tượng có 2 trường: van_ban_goc, ket_qua_mong_muon."
+            prompt = f"Đề xuất 3 cặp ví dụ Few-Shot (Văn bản gốc bằng tiếng Anh/Việt & Kết quả mong muốn dạng song ngữ Việt-Anh chốt) để dạy AI cách bóc tách chỉ tiêu/định nghĩa '{ten_val}' (mã '{editing_id}'). Trả về định dạng JSON object {{\"items\": [{{\"van_ban_goc\": \"...\", \"ket_qua_mong_muon\": \"...\"}}]}}."
             exec_fast = resolve_task_execution("fast", active_providers=get_active_providers())
             suggestion = call_ai_engine(
-                "Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT một JSON array.",
+                "Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT JSON object theo schema items.",
                 prompt,
                 exec_fast["provider"],
                 exec_fast["model"],
                 is_json=True,
+                response_schema=CRITERIA_EXAMPLES_SUGGEST_SCHEMA,
                 fallback_models=exec_fast.get("fallback_models"),
                 task_tier="fast",
                 thinking_level=exec_fast.get("thinking_level"),
@@ -246,8 +257,12 @@ def callback_suggest_examples_edit(editing_id):
                 temperature=exec_fast.get("temperature", 0.0),
                 task_label="Gợi ý chỉ tiêu",
             )
-            import json
-            examples_json = json.loads(suggestion)
+            parsed = safe_json_loads(suggestion, expected_type="dict")
+            examples_json = (
+                parsed.get("items")
+                if isinstance(parsed, dict) and isinstance(parsed.get("items"), list)
+                else (parsed if isinstance(parsed, list) else None)
+            )
             if isinstance(examples_json, list):
                 st.session_state[f"edit_examples_val_{editing_id}"] = examples_json
         except Exception as e:
@@ -260,14 +275,15 @@ def callback_suggest_examples_add():
     if ten_val:
         try:
             from core.ai_handler import call_ai_engine
-            prompt = f"Đề xuất 3 cặp ví dụ Few-Shot (Văn bản gốc bằng tiếng Anh/Việt & Kết quả mong muốn dạng song ngữ Việt-Anh chốt) để dạy AI cách bóc tách chỉ tiêu/định nghĩa '{ten_val}'. Trả về định dạng JSON array chứa các đối tượng có 2 trường: van_ban_goc, ket_qua_mong_muon."
+            prompt = f"Đề xuất 3 cặp ví dụ Few-Shot (Văn bản gốc bằng tiếng Anh/Việt & Kết quả mong muốn dạng song ngữ Việt-Anh chốt) để dạy AI cách bóc tách chỉ tiêu/định nghĩa '{ten_val}'. Trả về định dạng JSON object {{\"items\": [{{\"van_ban_goc\": \"...\", \"ket_qua_mong_muon\": \"...\"}}]}}."
             exec_fast = resolve_task_execution("fast", active_providers=get_active_providers())
             suggestion = call_ai_engine(
-                "Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT một JSON array.",
+                "Bạn là chuyên gia QA/QC Dược. Trả về DUY NHẤT JSON object theo schema items.",
                 prompt,
                 exec_fast["provider"],
                 exec_fast["model"],
                 is_json=True,
+                response_schema=CRITERIA_EXAMPLES_SUGGEST_SCHEMA,
                 fallback_models=exec_fast.get("fallback_models"),
                 task_tier="fast",
                 thinking_level=exec_fast.get("thinking_level"),
@@ -275,8 +291,12 @@ def callback_suggest_examples_add():
                 temperature=exec_fast.get("temperature", 0.0),
                 task_label="Gợi ý chỉ tiêu",
             )
-            import json
-            examples_json = json.loads(suggestion)
+            parsed = safe_json_loads(suggestion, expected_type="dict")
+            examples_json = (
+                parsed.get("items")
+                if isinstance(parsed, dict) and isinstance(parsed.get("items"), list)
+                else (parsed if isinstance(parsed, list) else None)
+            )
             if isinstance(examples_json, list):
                 st.session_state["add_examples_val"] = examples_json
         except Exception as e:
@@ -324,6 +344,53 @@ def render_chi_tieu():
     
     criteria_data = load_json(CRITERIA_FILE)
     method_lib = load_json(METHOD_FILE)
+
+    pending_suggestions = st.session_state.get("pending_criteria_rule_suggestions") or []
+    if pending_suggestions:
+        with st.expander(f"💡 Đề xuất quy tắc thuật ngữ mới từ Bước 3 ({len(pending_suggestions)} mục chờ duyệt)", expanded=True):
+            st.caption("Các quy tắc dưới đây được đề xuất từ chỉnh sửa của kiểm nghiệm viên ở Bước 3. Chỉ lưu vào `criteria_master.json` sau khi bạn duyệt.")
+            for s_idx, sug in enumerate(list(pending_suggestions)):
+                if not isinstance(sug, dict):
+                    continue
+                sug_id = str(sug.get("suggested_id") or "").strip()
+                crit_name = str(sug.get("criterion_name") or sug_id or f"Mục {s_idx + 1}").strip()
+                with st.container(border=True):
+                    st.markdown(f"**🔹 {crit_name}** (`{sug_id or 'chua_dat_id'}`)")
+                    s_id_inp = st.text_input("Mã chỉ tiêu (ID)", value=sug_id, key=f"pend_sug_id_{s_idx}")
+                    s_dict_inp = st.text_input("Quy tắc thuật ngữ / từ điển dịch", value=str(sug.get("tu_dien_dich") or ""), key=f"pend_sug_dict_{s_idx}")
+                    s_lenh_inp = st.text_area("Lệnh AI trích xuất (nếu thêm mới)", value=str(sug.get("lenh_ai_trich_xuat") or f"Trích xuất đầy đủ quy trình và yêu cầu cho chỉ tiêu {crit_name}."), key=f"pend_sug_lenh_{s_idx}", height=80)
+                    sc1, sc2 = st.columns(2)
+                    with sc1:
+                        if st.button("✅ Duyệt & Lưu vào criteria_master.json", key=f"btn_approve_sug_{s_idx}", type="primary", width="stretch"):
+                            target_id = s_id_inp.strip()
+                            if not target_id:
+                                st.error("Mã chỉ tiêu (ID) không được để trống.")
+                            else:
+                                if target_id in criteria_data and isinstance(criteria_data[target_id], dict):
+                                    old_dict = str(criteria_data[target_id].get("tu_dien_dich") or "").strip()
+                                    if s_dict_inp.strip() and s_dict_inp.strip() not in old_dict:
+                                        criteria_data[target_id]["tu_dien_dich"] = f"{old_dict}; {s_dict_inp.strip()}".strip("; ")
+                                else:
+                                    criteria_data[target_id] = {
+                                        "ten_hien_thi": crit_name,
+                                        "tu_dien_dich": s_dict_inp.strip(),
+                                        "loai_khai_bao": "Chỉ tiêu",
+                                        "cap_do_phan_muc": 2,
+                                        "lenh_ai_trich_xuat": s_lenh_inp.strip(),
+                                        "phuong_phap_ap_dung": [],
+                                        "quy_tac_ngu_canh": {"Dạy AI (Training)": "", "COA": "", "Dược điển": "", "MOA": ""},
+                                        "vi_du_mau": [],
+                                    }
+                                save_json(CRITERIA_FILE, criteria_data)
+                                pending_suggestions.pop(s_idx)
+                                st.session_state["pending_criteria_rule_suggestions"] = pending_suggestions
+                                st.session_state["edit_chi_tieu_success"] = f"✅ Đã duyệt và lưu quy tắc cho '{target_id}'!"
+                                st.rerun()
+                    with sc2:
+                        if st.button("❌ Bỏ qua", key=f"btn_reject_sug_{s_idx}", width="stretch"):
+                            pending_suggestions.pop(s_idx)
+                            st.session_state["pending_criteria_rule_suggestions"] = pending_suggestions
+                            st.rerun()
     
     method_options = list(method_lib.keys())
     def format_method_func(m_key):
