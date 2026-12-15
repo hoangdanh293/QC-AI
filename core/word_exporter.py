@@ -2,6 +2,7 @@ import copy
 import io
 import logging
 import re
+from xml.sax.saxutils import escape as xml_escape
 
 import docx
 from docx.oxml.ns import qn
@@ -10,7 +11,13 @@ from docxtpl import DocxTemplate, RichText
 logger = logging.getLogger(__name__)
 
 _INLINE_TAG_RE = re.compile(r'<(/?)(red|b|strong|i|em|u|sub|sup)>', re.IGNORECASE)
+_INVALID_XML_CHARS_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]')
 _SENTINEL_BLOCK_TOKEN = "LỖI_HỆ_THỐNG:"
+
+
+def _strip_invalid_xml_chars(text: str) -> str:
+    """Remove XML 1.0 illegal control characters while preserving tab/LF/CR."""
+    return _INVALID_XML_CHARS_RE.sub("", str(text))
 _SENTINEL_REPLACEMENT = "[Lỗi trích xuất - cần kiểm tra thủ công]"
 _INACTIVE_HSNL_MARKERS = {"", "XOA_HANG", "XOA_DONG"}
 
@@ -770,8 +777,11 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
     # Format lại ngắt dòng, áp dụng chuẩn Typography hóa dược và chống lỗi XML
     for k, v in data.items():
         if isinstance(v, str):
-            v_formatted = smart_format_hskn_text(v)
-            normalized_text = str(v_formatted).replace("\\n", "\n").replace("\uf0fc", "✓")
+            clean_v = _strip_invalid_xml_chars(v)
+            v_formatted = smart_format_hskn_text(clean_v)
+            normalized_text = _strip_invalid_xml_chars(
+                str(v_formatted).replace("\\n", "\n").replace("\uf0fc", "✓")
+            )
             if k in hf_vars:
                 _, pairs = _match_inline_tags(normalized_text)
                 has_inline = bool(pairs)
@@ -783,7 +793,7 @@ def node_4_generate_word(json_data, template_file, admin_data, bilingual=False):
                             has_bilingual_split = True
                             break
                 if not has_inline and not has_bilingual_split:
-                    data[k] = normalized_text
+                    data[k] = xml_escape(normalized_text)
                     continue
             if bilingual:
                 data[k] = convert_to_bilingual_richtext(v_formatted)

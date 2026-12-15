@@ -544,7 +544,7 @@ class TestTokenTrackerAndBudgetAlerts(unittest.TestCase):
         self.assertEqual(len(raw_json["recent_events"]), token_tracker.RECENT_EVENTS_MAX)
 
         # 90-day daily pruning
-        base_day = datetime.date(2026, 12, 9)
+        base_day = datetime.date.today()
         for offset in (100, 95, 90, 89, 1, 0):
             d = (base_day - datetime.timedelta(days=offset)).strftime("%Y-%m-%d")
             token_tracker.record_token_usage(
@@ -561,7 +561,7 @@ class TestTokenTrackerAndBudgetAlerts(unittest.TestCase):
         self.assertNotIn((base_day - datetime.timedelta(days=100)).strftime("%Y-%m-%d"), after_prune["daily"])
         self.assertNotIn((base_day - datetime.timedelta(days=90)).strftime("%Y-%m-%d"), after_prune["daily"])
         self.assertIn((base_day - datetime.timedelta(days=89)).strftime("%Y-%m-%d"), after_prune["daily"])
-        self.assertIn("2026-12-09", after_prune["daily"])
+        self.assertIn(base_day.strftime("%Y-%m-%d"), after_prune["daily"])
 
         # CSV export
         csv_txt = token_tracker.export_usage_csv(usage_file=self.usage_path)

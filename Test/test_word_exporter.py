@@ -592,6 +592,61 @@ class TestWordExporter(unittest.TestCase):
                     f"(expected subset of {sorted(expected_sz_set)})",
                 )
 
+    def test_header_footer_special_xml_chars_and_control_chars_do_not_crash(self):
+        """Regression (3.19): '&', '<', '>' in Header/Footer plain vars and XML control chars must not raise XMLSyntaxError."""
+        for bilingual_flag in (False, True):
+            tcnl_data = {
+                "ten_thuong_mai": "Sodium & Potassium <Grade A>\x00\x0b\x0c",
+                "ten_nguyen_lieu": "Potassium Sorbate & Co.",
+                "nha_san_xuat": "R&D Pharma <VN> & Partners\x1f",
+                "ma_hang": "MH&01<2>",
+                "tieu_chuan": "USP & EP",
+                "lan_bh": "01 & 02",
+                "ngay_soan_thao": "15/12/2026",
+                "ngay_hieu_luc": "15/12/2026",
+                "han_ra_soat": "15/12/2028",
+                "tcnl_ct_1": "Tính chất & Cảm quan",
+                "tcnl_yc_1": "Bột trắng < 0.5% & đạt\x0c",
+                "tcnl_pp_1": "Quan sát mẫu\x0b dưới ánh sáng.",
+            }
+            for idx in range(2, 51):
+                tcnl_data[f"tcnl_ct_{idx}"] = "XOA_HANG"
+                tcnl_data[f"tcnl_yc_{idx}"] = "XOA_HANG"
+                tcnl_data[f"tcnl_pp_{idx}"] = "XOA_HANG"
+
+            with open(TEMPLATE_TCNL, "rb") as f:
+                tcnl_tpl = io.BytesIO(f.read())
+            out_tcnl = node_4_generate_word(tcnl_data, tcnl_tpl, {}, bilingual=bilingual_flag)
+            doc_tcnl = docx.Document(out_tcnl)
+            hf_text_tcnl = "\n".join(
+                "".join(t.text or "" for t in hf._element.findall(f".//{{{NS_W}}}t"))
+                for sec in doc_tcnl.sections
+                for hf in (sec.header, sec.footer)
+                if hf is not None
+            )
+            self.assertIn("Sodium & Potassium <Grade A>", hf_text_tcnl)
+            self.assertIn("R&D Pharma <VN> & Partners", hf_text_tcnl)
+            self.assertNotIn("&amp;amp;", hf_text_tcnl)
+
+        knnl_json, knnl_admin = self._build_knnl_base_payload()
+        knnl_admin.update({
+            "ten_thuong_mai": "Excipients & Salts <USP>\x0c",
+            "so_bm": "BM&01",
+            "ngay_bh": "15/12/2026",
+        })
+        with open(TEMPLATE_KNNL, "rb") as f:
+            knnl_tpl = io.BytesIO(f.read())
+        out_knnl = node_4_generate_word(knnl_json, knnl_tpl, knnl_admin, bilingual=False)
+        doc_knnl = docx.Document(out_knnl)
+        hf_text_knnl = "\n".join(
+            "".join(t.text or "" for t in hf._element.findall(f".//{{{NS_W}}}t"))
+            for sec in doc_knnl.sections
+            for hf in (sec.header, sec.footer)
+            if hf is not None
+        )
+        self.assertIn("Excipients & Salts <USP>", hf_text_knnl)
+        self.assertNotIn("&amp;amp;", hf_text_knnl)
+
 
 if __name__ == "__main__":
     unittest.main()

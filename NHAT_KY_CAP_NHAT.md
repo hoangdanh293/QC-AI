@@ -1,7 +1,7 @@
 # NHẬT KÝ CẬP NHẬT & KẾ HOẠCH NÂNG CẤP THEO GIAI ĐOẠN — QC AI CPC1HN
 
 > [!IMPORTANT]
-> **Trạng thái hiện tại:** **Đã hoàn thành & push lên `origin/main` trọn gói Giai đoạn 0 (`0.1`–`0.13`), Giai đoạn 1 (`1.1`–`1.14`), Giai đoạn 2 (`2.1`–`2.11`) và Giai đoạn 3 (`3.1`–`3.18`) (`2026-12-09`, commits `fb5b363`, `66137fe`, `885bbbd`, `e1dfa0b`, `a5738c6`, `24066c5`, `cacf396`, `3b9a735`, `5a85f43`, `e97bd6e` và đợt tối ưu `3.14`–`3.18`)** — **`75 / 75` mã lỗi kiểm toán đã đóng 100%** (cộng 16 hạng mục tính năng & tối ưu mở rộng `0.12`–`0.13` & `3.5`–`3.18` + gia cố chống `ImportError` khi hot-reload), **`233 / 233` unit tests offline PASS** & **`63 / 63` file Python `py_compile` OK**. Chỉ còn Giai đoạn 4 ở trạng thái mở rộng tùy chọn dài hạn.  
+> **Trạng thái hiện tại:** **Đã hoàn thành & push lên `origin/main` trọn gói Giai đoạn 0 (`0.1`–`0.13`), Giai đoạn 1 (`1.1`–`1.14`), Giai đoạn 2 (`2.1`–`2.11`), Giai đoạn 3 (`3.1`–`3.18`) và Giai đoạn 3.5 (`3.19`) (`2026-12-09` → `2026-12-15`)** — **`75 / 75` mã lỗi kiểm toán đã đóng 100%** (cộng 17 hạng mục tính năng, tối ưu & vá lỗi vận hành), **`234 / 234` unit tests offline PASS** & **`63 / 63` file Python `py_compile` OK**. Chỉ còn Giai đoạn 4 ở trạng thái mở rộng tùy chọn dài hạn.  
 > **Ngày lập & đối chiếu tài liệu Google AI chính thức:** `2026-12-09`  
 > **Môi trường nền tảng:** Python `3.14` · Streamlit `1.58.0` (port `2903`) · `google-genai==2.7.0` · `openai==2.40.0` · `docxtpl==0.20.2` · `python-docx==1.2.0` · `pymupdf==1.27.2.3` · `cryptography==48.0.0`.
 
@@ -23,8 +23,9 @@
 | **Giai đoạn 1** | Ổn định Logic Cốt lõi, Xuất Word OOXML, SDK `google-genai` & Bộ Test Offline | **24 mã kiểm toán** (`16 P1 · 8 P2` — tổng `44/75` đã đóng) | **Cao** | `✅ Hoàn thành` | `2026-12-09` |
 | **Giai đoạn 2** | Tái cấu trúc Kiến trúc, Mã hóa DPAPI, Updater Rollback, Gỡ API Sắp hết hạn & Context Caching | **26 mã kiểm toán** (`1 P0 · 9 P1 · 11 P2 · 5 P3` — tổng `70/75` đã đóng) | **Cao (trước `2026-06-01`)** | `✅ Hoàn thành` | `2026-12-09` |
 | **Giai đoạn 3** | Nâng cấp UX Kiểm nghiệm viên, Cài đặt Định tuyến + DeepSeek, Đo Token, Realtime AI Monitor, Key theo Provider, Auto-Restart, Thông báo bản mới & Tối ưu Chi phí Token (`3.14`–`3.18`) | **5 mã kiểm toán** + **14 tính năng & tối ưu mới** (`3.5`–`3.18` — tổng `75/75` đã đóng) | **Trung bình – Cao** | `✅ Hoàn thành` | `2026-12-09` |
+| **Giai đoạn 3.5** | Bảo trì & Vá lỗi Vận hành (XML-escape Header/Footer Word, lọc ký tự điều khiển XML & sửa test ngày động `3.19`) | **1 hotfix vận hành** (`3.19`) | **Khẩn cấp** | `✅ Hoàn thành` | `2026-12-15` |
 | **Giai đoạn 4** | Kiến trúc Nội bộ CPC1HN Thế hệ Mới (On-Premise FastAPI + ALCOA+ Audit Trail + Batch COA) | Định hướng mở rộng | **Dài hạn (tùy chọn)** | `⬜ Chưa thực hiện` | — |
-| **TỔNG CỘNG** | **Toàn bộ hệ thống Desktop Hardened (`3.8/10` → `≥ 8.5/10`)** | **75 / 75 lỗi kiểm toán (100%)** + 16 tính năng & tối ưu mới | — | `4 / 5 Giai đoạn` | `2026-12-09` |
+| **TỔNG CỘNG** | **Toàn bộ hệ thống Desktop Hardened (`3.8/10` → `≥ 8.5/10`)** | **75 / 75 lỗi kiểm toán (100%)** + 17 tính năng, tối ưu & vá lỗi | — | `5 / 6 Giai đoạn` | `2026-12-15` |
 
 ```mermaid
 flowchart LR
@@ -370,7 +371,7 @@ python -B -m unittest discover -s Test -p "test_*.py" -v
 
 ## GIAI ĐOẠN 3 — Nâng cấp UX Kiểm nghiệm viên, Cài đặt Định tuyến Mô hình (Ưu tiên/Dự phòng), Đo Token, Realtime Monitor, Auto-Restart, Benchmark Chuẩn & Tối ưu Chi phí Token
 
-- **Trạng thái:** `✅ Hoàn thành (2026-12-09)` — Commits `24066c5`, `cacf396`, `3b9a735`, `5a85f43`, `e97bd6e` và đợt tối ưu `3.14`–`3.18` đã hoàn tất & push lên `origin/main`
+- **Trạng thái:** `✅ Hoàn thành (2026-12-09)` — Commits `24066c5`, `cacf396`, `3b9a735`, `5a85f43`, `e97bd6e`, `cce50e0` đã push lên `origin/main`
 - **Điều kiện tiên quyết:** Đã nghiệm thu **Giai đoạn 2** (`a5738c6`).
 - **Mục tiêu cốt lõi:**
   1. Đưa quy trình kiểm duyệt **Review-by-Exception 3 Màu** và **Visual Row-Matcher (xem ảnh trang PDF gốc song song)** vào ứng dụng Desktop Python hiện tại (kế thừa các điểm sáng UX mà không cần viết lại sang Cloudflare).
@@ -531,13 +532,28 @@ python -B -m unittest discover -s Test -p "test_*.py" -v
     - `cacf396`: `feat(phase3): provider-level keys, realtime AI monitor, auto-restart updates, global update banner & simplified Step 1 (3.8-3.13)` (`24 files changed, 4107 insertions(+), 1105 deletions(-)` — gồm [core/ai_runtime_status.py](core/ai_runtime_status.py) & [Test/test_phase3_38_313.py](Test/test_phase3_38_313.py)).
     - `3b9a735` & `5a85f43`: Gia cố chống `ImportError` khi Streamlit hot-reload sau cập nhật — tự re-exec [run_app.py](run_app.py) (`QC_AI_NO_OPEN_BROWSER=1`), tự `_reload_stale_app_modules()` (`importlib.reload`) trong [main.py](main.py), và cô lập test banner trong [Test/test_phase3_38_313.py](Test/test_phase3_38_313.py) (`41/41` targeted tests PASS, live server `127.0.0.1:2903` `HEALTH: 200 ok`).
     - `e97bd6e`: Đồng bộ nhật ký `NHAT_KY_CAP_NHAT.md` qua đợt `3.1`–`3.13`.
-    - Đợt tối ưu `3.14`–`3.18` (`Test/test_cost_optimization.py` mới +22 tests, tối ưu chi phí token, Implicit Prefix Caching & Preset A2/B2 — **233/233 tests PASS**).
+    - `cce50e0`: `feat(phase3): optimize token cost, implicit cache prefixing, presets and tests (3.14-3.18)` (`21 files changed, +2080 / -281` — gồm [Test/test_cost_optimization.py](Test/test_cost_optimization.py) +22 tests, **233/233 tests PASS**).
   - **Kết quả kiểm định độc lập (Gate 1 + Gate 2 Reviewers/Challenger + Post-Push Audit):**
     - `git rev-list --left-right --count main...origin/main` → **`0 0`** (đồng bộ hoàn toàn).
     - `TrackedSensitiveCount` = **0**; `py_compile` trên **63/63** file Python → **0 lỗi**; `core/doc_processor.py` đạt **78 dòng** (`<150`, `0` định nghĩa `def` trùng lặp ở top-level).
     - Kiểm tra AST & Hygiene: **`0` circular imports**, **`0` cross-UI imports**, **`0` `use_container_width`**, **`0` `st.components.v1.html`**, **`0` `gemini-`/`gemma-`/`deepseek-`/`api_dek`/`ui_cache.dat`** và **`0` `time.sleep(...)`** trong `ui_modules/*.py`.
     - `python -B -m unittest discover -s Test -p "test_*.py" -v` → **233/233 tests OK** (`34.264s`, 100% offline).
     - `reagent_library.json` nguyên vẹn **568** mục; `api_key.json` cục bộ nguyên vẹn.
+
+---
+
+## GIAI ĐOẠN 3.5 — Bảo trì & Vá lỗi Vận hành (`2026-12-15`)
+
+- **Trạng thái:** `✅ Hoàn thành (2026-12-15)`
+- **Checklist Chi tiết:**
+  - [x] **3.19 `[HOTFIX-WORD-XML]` Vá lỗi `Node 4: XMLSyntaxError: xmlParseEntityRef: no name` khi xuất Word có `&`, `<`, `>` ở Header/Footer & lọc ký tự điều khiển XML bất hợp lệ**
+    - **File:** [core/word_exporter.py](core/word_exporter.py), [Test/test_word_exporter.py](Test/test_word_exporter.py), [Test/test_model_routing_and_tokens.py](Test/test_model_routing_and_tokens.py)
+    - **Nguyên nhân gốc:** Nhánh `if k in hf_vars:` trong `node_4_generate_word()` gán chuỗi thuần `str` để giữ nguyên cỡ chữ/font Header/Footer, nhưng `DocxTemplate.render()` mặc định tắt `autoescape`. Khi các biến Header/Footer (như `ten_thuong_mai`, `nha_san_xuat`, `ma_hang`, `lan_bh`, `so_bm`, `ngay_*`) chứa `&`, `<`, `>`, Jinja2 chèn thô vào `word/header*.xml` / `word/footer*.xml` làm `lxml.etree.fromstring` ném `XMLSyntaxError: xmlParseEntityRef: no name`.
+    - **Hành động đã thực hiện:**
+      1. Bổ sung `_INVALID_XML_CHARS_RE` và `_strip_invalid_xml_chars()` lọc bỏ ký tự điều khiển XML 1.0 bất hợp lệ (`\x00–\x08`, `\x0b`, `\x0c`, `\x0e–\x1f`, `\ufffe`, `\uffff`) cho toàn bộ chuỗi đầu vào trước khi format/render.
+      2. Áp dụng `xml.sax.saxutils.escape(normalized_text)` cho nhánh `hf_vars` chuỗi thuần để render chính xác `&`, `<`, `>` ở cả Header/Footer và Body mà không làm mất định dạng gốc hay bị double-escape (`&amp;amp;`).
+      3. Bổ sung test hồi quy `test_header_footer_special_xml_chars_and_control_chars_do_not_crash` trên cả `Template_Form_TCNL.docx` và `Template_Form_KNNL.docx` (`bilingual=False` & `True`), đồng thời sửa `test_16_thread_concurrency_90d_pruning_ring_buffer_csv_and_reset` dùng `datetime.date.today()` thay vì ngày cố định `2026-12-09`.
+    - **Kiểm chứng:** `python -B -m unittest discover -s Test -p "test_*.py" -v` → **234/234 tests OK**; `py_compile` **63/63** file Python **0 lỗi**.
 
 ---
 
